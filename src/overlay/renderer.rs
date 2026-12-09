@@ -95,6 +95,7 @@ impl DirectCompositionRenderer {
             "tr-TR",
             false,
             "tr",
+            "Ctrl+Alt+P",
         )
     }
 
@@ -109,6 +110,7 @@ impl DirectCompositionRenderer {
         target_locale: &str,
         is_rtl: bool,
         ui_lang: &str,
+        pause_hotkey: &str,
     ) -> Result<Self, RenderError> {
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut d3d_device: Option<ID3D11Device> = None;
@@ -220,9 +222,9 @@ impl DirectCompositionRenderer {
         let mut target_locale_utf16: Vec<u16> = target_locale.encode_utf16().collect();
         target_locale_utf16.push(0);
         let paused_label = if ui_lang.eq_ignore_ascii_case("en") {
-            "VELOX PAUSED (Ctrl+Alt+P)".to_string()
+            format!("VELOX PAUSED ({pause_hotkey})")
         } else {
-            "VELOX DURAKLATILDI (Ctrl+Alt+P)".to_string()
+            format!("VELOX DURAKLATILDI ({pause_hotkey})")
         };
 
         Ok(Self {

@@ -7,6 +7,8 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 
 use crate::app::{OverlayControlSignals, run_overlay_with_signals};
+use crate::audio::whisper_onnx::{WhisperModelPaths, ensure_whisper_model};
+use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::capture::monitors::{MonitorDescriptor, list_monitors};
 use crate::config::{AppConfig, ByokProvider, CaptureRegion, TranslatorMode};
 use crate::error::AppError;
@@ -29,6 +31,7 @@ pub struct EngineStatusDto {
     pub visible: bool,
     pub paused: bool,
     pub subtitle_mode: bool,
+    pub audio_caption_mode: bool,
     pub ram_mb: f64,
     pub active_blocks: u64,
     pub cache_hits: u64,
@@ -44,6 +47,8 @@ pub struct EngineStatusDto {
     pub paddle_ocr_ready: bool,
     pub paddle_ocr_pack: String,
     pub manga_ocr_ready: bool,
+    pub whisper_model_ready: bool,
+    pub autostart_enabled: bool,
     pub active_region: Option<CaptureRegion>,
     pub byok_key_status: ByokKeyStatus,
     pub last_error: Option<String>,
@@ -66,6 +71,7 @@ pub struct OverlayController {
     visible: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     subtitle_mode: Arc<AtomicBool>,
+    audio_caption_mode: Arc<AtomicBool>,
     force_rescan: Arc<AtomicBool>,
     active_region: Arc<RwLock<Option<RectF>>>,
     telemetry: Arc<TelemetryCounters>,
@@ -85,6 +91,7 @@ impl OverlayController {
 
         let initial_region = cfg.capture_region.map(CaptureRegion::to_rect_f);
         let initial_subtitle = cfg.subtitle_mode;
+        let initial_audio = cfg.audio_caption_mode;
 
         Self {
             config: RwLock::new(cfg),
@@ -92,6 +99,7 @@ impl OverlayController {
             visible: Arc::new(AtomicBool::new(true)),
             paused: Arc::new(AtomicBool::new(false)),
             subtitle_mode: Arc::new(AtomicBool::new(initial_subtitle)),
+            audio_caption_mode: Arc::new(AtomicBool::new(initial_audio)),
             force_rescan: Arc::new(AtomicBool::new(false)),
             active_region: Arc::new(RwLock::new(initial_region)),
             telemetry: Arc::new(TelemetryCounters::default()),
@@ -113,6 +121,8 @@ impl OverlayController {
         *self.active_region.write() = next.capture_region.map(CaptureRegion::to_rect_f);
         self.subtitle_mode
             .store(next.subtitle_mode, Ordering::Release);
+        self.audio_caption_mode
+            .store(next.audio_caption_mode, Ordering::Release);
         *self.config.write() = next.clone();
 
         if was_running {
@@ -138,6 +148,8 @@ impl OverlayController {
         self.paused.store(false, Ordering::Release);
         self.subtitle_mode
             .store(cfg.subtitle_mode, Ordering::Release);
+        self.audio_caption_mode
+            .store(cfg.audio_caption_mode, Ordering::Release);
         *self.last_error.write() = None;
 
         let signals = OverlayControlSignals {
@@ -145,6 +157,7 @@ impl OverlayController {
             enabled: Arc::clone(&self.visible),
             paused: Arc::clone(&self.paused),
             subtitle_mode: Arc::clone(&self.subtitle_mode),
+            audio_caption_mode: Arc::clone(&self.audio_caption_mode),
             force_rescan: Arc::clone(&self.force_rescan),
             active_region: Arc::clone(&self.active_region),
             telemetry: Arc::clone(&self.telemetry),
@@ -203,6 +216,8 @@ impl OverlayController {
         let paddle_pack = paddle_pack_for_lang(&cfg.source_lang);
         let paddle_ready = PaddlePackPaths::for_pack(&cfg.ocr_model_dir, paddle_pack).is_ready();
         let manga_ready = MangaOcrPaths::from_dir(&cfg.ocr_model_dir).is_ready();
+        let whisper_ready = WhisperModelPaths::from_dir(&cfg.audio_model_dir).is_ready();
+        let autostart = is_autostart_enabled();
         let active_region = self.active_region.read().map(CaptureRegion::from_rect_f);
         let byok_key_status = ByokSecretStore::status(cfg.byok_provider);
 
@@ -211,6 +226,7 @@ impl OverlayController {
             visible: self.visible.load(Ordering::Acquire),
             paused: self.paused.load(Ordering::Acquire),
             subtitle_mode: self.subtitle_mode.load(Ordering::Acquire),
+            audio_caption_mode: self.audio_caption_mode.load(Ordering::Acquire),
             ram_mb: current_working_set_mb(),
             active_blocks: snap.active_blocks,
             cache_hits: snap.cache_hits,
@@ -226,6 +242,8 @@ impl OverlayController {
             paddle_ocr_ready: paddle_ready,
             paddle_ocr_pack: paddle_pack.to_string(),
             manga_ocr_ready: manga_ready,
+            whisper_model_ready: whisper_ready,
+            autostart_enabled: autostart,
             active_region,
             byok_key_status,
             last_error: self.last_error.read().clone(),
@@ -307,6 +325,16 @@ impl OverlayController {
         let cfg = self.config.read().clone();
         let paths = ensure_manga_ocr_model(&cfg.ocr_model_dir, true)?;
         Ok(paths.encoder_onnx.display().to_string())
+    }
+
+    pub fn download_whisper_model(&self) -> Result<String, AppError> {
+        let cfg = self.config.read().clone();
+        let paths = ensure_whisper_model(&cfg.audio_model_dir, true)?;
+        Ok(paths.encoder_onnx.display().to_string())
+    }
+
+    pub fn set_autostart(&self, enabled: bool) -> Result<bool, AppError> {
+        set_autostart_enabled(enabled)
     }
 
     pub fn list_monitors(&self) -> Vec<MonitorDescriptor> {

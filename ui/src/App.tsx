@@ -10,8 +10,10 @@ import {
   EyeOff,
   Film,
   Globe,
+  Headphones,
   Info,
   KeyRound,
+  Keyboard,
   Languages,
   LayoutDashboard,
   Maximize2,
@@ -20,6 +22,8 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -31,6 +35,7 @@ import type {
   AppConfig,
   ByokProvider,
   EngineStatus,
+  HotkeyConfig,
   LanguageCatalog,
   MonitorDescriptor,
   OcrEngineMode,
@@ -38,14 +43,26 @@ import type {
   TranslatorMode,
 } from "./types/ipc";
 
-type NavTab = "overview" | "languages" | "settings";
+type NavTab = "overview" | "media" | "languages" | "settings";
 type ThemeMode = "light" | "dark";
+type HotkeyField = keyof HotkeyConfig;
+
+const DEFAULT_HOTKEYS: HotkeyConfig = {
+  toggle: "Ctrl+Alt+T",
+  region: "Ctrl+Alt+S",
+  subtitle: "Ctrl+Alt+G",
+  audio: "Ctrl+Alt+A",
+  pause: "Ctrl+Alt+P",
+  rescan: "Ctrl+Alt+R",
+  quit: "Ctrl+Alt+Q",
+};
 
 const INITIAL_STATUS: EngineStatus = {
   running: false,
   visible: true,
   paused: false,
   subtitle_mode: false,
+  audio_caption_mode: false,
   ram_mb: 0,
   active_blocks: 0,
   cache_hits: 0,
@@ -55,12 +72,14 @@ const INITIAL_STATUS: EngineStatus = {
   last_flow_us: 0,
   render_fps: 0,
   active_ocr_lang: "—",
-  active_engine: "Beklemede",
+  active_engine: "Idle",
   offline_model_ready: false,
   offline_pair_supported: true,
   paddle_ocr_ready: false,
   paddle_ocr_pack: "english",
   manga_ocr_ready: false,
+  whisper_model_ready: false,
+  autostart_enabled: false,
   active_region: null,
   byok_key_status: {
     provider: "deepl_free",
@@ -85,6 +104,29 @@ const BYOK_DEFAULTS: Record<ByokProvider, { model: string; endpoint: string }> =
   },
 };
 
+const OLLAMA_PRESETS = ["qwen2.5:3b", "gemma3:4b", "llama3.2:3b", "mistral:7b"] as const;
+
+function formatRecordedHotkey(e: KeyboardEvent): string | null {
+  const key = e.key;
+  if (key === "Control" || key === "Alt" || key === "Shift" || key === "Meta") {
+    return null;
+  }
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (mods.length === 0) return "NEED_MOD";
+
+  let normalizedKey: string | null = null;
+  if (/^[a-zA-Z0-9]$/.test(key)) {
+    normalizedKey = key.toUpperCase();
+  } else if (/^F([1-9]|1[0-2])$/i.test(key)) {
+    normalizedKey = key.toUpperCase();
+  }
+  if (!normalizedKey) return null;
+  return [...mods, normalizedKey].join("+");
+}
+
 export default function App() {
   const [tab, setTab] = useState<NavTab>("overview");
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -104,7 +146,7 @@ export default function App() {
   const [busyAction, setBusyAction] = useState(false);
 
   const [previewInput, setPreviewInput] = useState(
-    "Scroll down to continue reading this document in Turkish.",
+    "Scroll down to continue reading this document in your target language.",
   );
   const [previewResult, setPreviewResult] = useState<PreviewTranslation | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -114,7 +156,10 @@ export default function App() {
   const [downloadingModel, setDownloadingModel] = useState(false);
   const [downloadingPaddle, setDownloadingPaddle] = useState(false);
   const [downloadingManga, setDownloadingManga] = useState(false);
+  const [downloadingWhisper, setDownloadingWhisper] = useState(false);
   const [selectingRegion, setSelectingRegion] = useState(false);
+  const [togglingAutostart, setTogglingAutostart] = useState(false);
+  const [recordingHotkey, setRecordingHotkey] = useState<HotkeyField | null>(null);
 
   // Write-only BYOK API key draft (never loaded in plaintext from backend).
   const [apiKeyDraft, setApiKeyDraft] = useState("");
@@ -183,6 +228,49 @@ export default function App() {
     }
   }, []);
 
+  const uiLang: UiLang = config ? (config.ui_lang === "en" ? "en" : "tr") : localUiLang;
+  const t = useMemo(() => getUiStrings(uiLang), [uiLang]);
+
+  const handleSetUiLang = useCallback(
+    (nextLang: UiLang) => {
+      setLocalUiLang(nextLang);
+      window.localStorage.setItem("velox-ui-lang", nextLang);
+      if (config && config.ui_lang !== nextLang) {
+        void persistConfig({ ...config, ui_lang: nextLang });
+      }
+    },
+    [config, persistConfig],
+  );
+
+  // Interactive global hotkey recorder listener when user clicks a shortcut pill.
+  useEffect(() => {
+    if (!recordingHotkey || !config) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingHotkey(null);
+        return;
+      }
+      const combo = formatRecordedHotkey(e);
+      if (combo === null) return;
+      if (combo === "NEED_MOD") {
+        setErrorMsg(t.hotkeyNeedMod);
+        return;
+      }
+      setRecordingHotkey(null);
+      void persistConfig({
+        ...config,
+        hotkeys: {
+          ...config.hotkeys,
+          [recordingHotkey]: combo,
+        },
+      });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [config, persistConfig, recordingHotkey, t.hotkeyNeedMod]);
+
   const handleStartStop = useCallback(async () => {
     setBusyAction(true);
     setErrorMsg(null);
@@ -249,20 +337,6 @@ export default function App() {
     }
   }, [config, previewInput]);
 
-  const uiLang: UiLang = config ? (config.ui_lang === "en" ? "en" : "tr") : localUiLang;
-  const t = useMemo(() => getUiStrings(uiLang), [uiLang]);
-
-  const handleSetUiLang = useCallback(
-    (nextLang: UiLang) => {
-      setLocalUiLang(nextLang);
-      window.localStorage.setItem("velox-ui-lang", nextLang);
-      if (config && config.ui_lang !== nextLang) {
-        void persistConfig({ ...config, ui_lang: nextLang });
-      }
-    },
-    [config, persistConfig],
-  );
-
   const handleCopyOcrCmd = useCallback(
     async (code: string, capability: string) => {
       const cmd = `Add-WindowsCapability -Online -Name ${capability}`;
@@ -317,6 +391,32 @@ export default function App() {
       setDownloadingManga(false);
     }
   }, []);
+
+  const handleDownloadWhisper = useCallback(async () => {
+    setDownloadingWhisper(true);
+    setErrorMsg(null);
+    try {
+      await veloxApi.downloadWhisperModel();
+      setStatus(await veloxApi.getStatus());
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingWhisper(false);
+    }
+  }, []);
+
+  const handleToggleAutostart = useCallback(async () => {
+    setTogglingAutostart(true);
+    setErrorMsg(null);
+    try {
+      await veloxApi.setAutostart(!status.autostart_enabled);
+      setStatus(await veloxApi.getStatus());
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingAutostart(false);
+    }
+  }, [status.autostart_enabled]);
 
   const handleSelectRegion = useCallback(async () => {
     setSelectingRegion(true);
@@ -433,10 +533,22 @@ export default function App() {
     });
   };
 
+  const activeHotkeys = config?.hotkeys ?? DEFAULT_HOTKEYS;
+
+  const hotkeyRows: { field: HotkeyField; label: string }[] = [
+    { field: "toggle", label: t.hkToggle },
+    { field: "region", label: t.hkRegion },
+    { field: "subtitle", label: t.hkSubtitle },
+    { field: "audio", label: t.hkAudio },
+    { field: "pause", label: t.hkPause },
+    { field: "rescan", label: t.hkRescan },
+    { field: "quit", label: t.hkQuit },
+  ];
+
   return (
     <div className="app-shell">
       {/* Left Navigation Sidebar */}
-      <aside className="sidebar" aria-label="Ana menü">
+      <aside className="sidebar" aria-label="Main navigation">
         <div>
           <div className="brand">
             <div className="brand-mark" aria-hidden="true">
@@ -456,6 +568,14 @@ export default function App() {
             >
               <LayoutDashboard size={17} />
               <span>{t.navOverview}</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-btn ${tab === "media" ? "active" : ""}`}
+              onClick={() => setTab("media")}
+            >
+              <Film size={17} />
+              <span>{t.navMedia}</span>
             </button>
             <button
               type="button"
@@ -515,6 +635,8 @@ export default function App() {
             {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
             <span>{theme === "light" ? t.themeDark : t.themeLight}</span>
           </button>
+
+          <div className="sidebar-version">v0.5.0 • Rust + DComp</div>
         </div>
       </aside>
 
@@ -536,6 +658,12 @@ export default function App() {
                 <p>{t.overviewSub}</p>
               </div>
               <div className="btn-row">
+                {(config.audio_caption_mode || status.audio_caption_mode) && (
+                  <span className="badge badge-success">
+                    <Headphones size={12} />
+                    <span>{t.badgeAudioMode}</span>
+                  </span>
+                )}
                 {(config.subtitle_mode || status.subtitle_mode) && (
                   <span className="badge badge-success">
                     <Film size={12} />
@@ -554,7 +682,7 @@ export default function App() {
               </div>
             </header>
 
-            <section className="card hero-bar">
+            <section className={`card hero-bar ${status.running ? "live" : ""}`}>
               <div className="hero-meta">
                 <div className={`hero-icon ${status.running ? "active" : ""}`}>
                   <Sparkles size={20} />
@@ -575,7 +703,7 @@ export default function App() {
                   className="btn"
                   disabled={selectingRegion}
                   onClick={() => void handleSelectRegion()}
-                  title={t.regionSelectTitle}
+                  title={`${t.regionSelectTitle} (${activeHotkeys.region})`}
                 >
                   <Crop size={14} />
                   <span>
@@ -583,7 +711,7 @@ export default function App() {
                       ? t.regionSelecting
                       : status.active_region
                         ? `${Math.round(status.active_region.width)}×${Math.round(status.active_region.height)}`
-                        : t.regionSelectBtn}
+                        : `${(t.hkRegion.split("(")[0] ?? t.regionSelectBtn).trim()} (${activeHotkeys.region})`}
                   </span>
                 </button>
 
@@ -606,7 +734,7 @@ export default function App() {
                       className="btn btn-icon"
                       onClick={() => void handleToggleVisible()}
                       aria-label={t.hkToggle}
-                      title={`${t.hkToggle} (Ctrl+Alt+T)`}
+                      title={`${t.hkToggle} (${activeHotkeys.toggle})`}
                     >
                       {status.visible ? <Eye size={16} /> : <EyeOff size={16} />}
                     </button>
@@ -615,7 +743,7 @@ export default function App() {
                       className="btn btn-icon"
                       onClick={() => void handleTogglePause()}
                       aria-label={t.hkPause}
-                      title={`${t.hkPause} (Ctrl+Alt+P)`}
+                      title={`${t.hkPause} (${activeHotkeys.pause})`}
                     >
                       {status.paused ? <Play size={16} /> : <Pause size={16} />}
                     </button>
@@ -624,7 +752,7 @@ export default function App() {
                       className="btn btn-icon"
                       onClick={() => void handleRescan()}
                       aria-label={t.hkRescan}
-                      title={`${t.hkRescan} (Ctrl+Alt+R)`}
+                      title={`${t.hkRescan} (${activeHotkeys.rescan})`}
                     >
                       <RefreshCw size={16} />
                     </button>
@@ -652,7 +780,7 @@ export default function App() {
               </div>
             </section>
 
-            {/* Language Pair + Quick Target Chips + Subtitle & Manga Quick Toggles */}
+            {/* Language Pair + Quick Target Chips + Quick Mode Pills */}
             <section className="card">
               <h2 className="card-title">
                 <span>{t.langPairTitle}</span>
@@ -736,38 +864,43 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="toggle-row" style={{ marginTop: 14 }}>
-                <div>
-                  <div className="toggle-title">{t.subtitleModeTitle}</div>
-                  <div className="toggle-desc">{t.subtitleModeDesc}</div>
-                </div>
+              {/* 1-Click Quick Active Mode Pills */}
+              <div className="quick-mode-pills" role="group" aria-label={t.quickModeBarTitle}>
                 <button
                   type="button"
-                  role="switch"
-                  aria-checked={config.subtitle_mode}
-                  aria-label={t.subtitleModeTitle}
-                  className={`switch ${config.subtitle_mode ? "on" : ""}`}
+                  className={`mode-pill ${config.subtitle_mode ? "on" : ""}`}
                   onClick={() =>
                     void persistConfig({ ...config, subtitle_mode: !config.subtitle_mode })
                   }
-                />
-              </div>
-
-              <div className="toggle-row" style={{ paddingBottom: 0 }}>
-                <div>
-                  <div className="toggle-title">{t.mangaModeTitle}</div>
-                  <div className="toggle-desc">{t.mangaModeDesc}</div>
-                </div>
+                >
+                  <Film size={14} />
+                  <span>{t.badgeSubtitleMode}</span>
+                  <kbd>{activeHotkeys.subtitle}</kbd>
+                </button>
                 <button
                   type="button"
-                  role="switch"
-                  aria-checked={config.manga_mode}
-                  aria-label={t.mangaModeTitle}
-                  className={`switch ${config.manga_mode ? "on" : ""}`}
+                  className={`mode-pill ${config.audio_caption_mode ? "on" : ""}`}
+                  onClick={() =>
+                    void persistConfig({
+                      ...config,
+                      audio_caption_mode: !config.audio_caption_mode,
+                    })
+                  }
+                >
+                  <Headphones size={14} />
+                  <span>{t.badgeAudioMode}</span>
+                  <kbd>{activeHotkeys.audio}</kbd>
+                </button>
+                <button
+                  type="button"
+                  className={`mode-pill ${config.manga_mode ? "on" : ""}`}
                   onClick={() =>
                     void persistConfig({ ...config, manga_mode: !config.manga_mode })
                   }
-                />
+                >
+                  <BookOpen size={14} />
+                  <span>{t.badgeMangaMode}</span>
+                </button>
               </div>
             </section>
 
@@ -850,7 +983,185 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 2: LANGUAGES & OCR */}
+        {/* TAB 2: MOVIES, GAMES & LIVE AUDIO */}
+        {tab === "media" && config && (
+          <div className="stack">
+            <header className="page-header">
+              <div>
+                <h1>{t.mediaPageTitle}</h1>
+                <p>{t.mediaPageSub}</p>
+              </div>
+              <span className="badge badge-success">
+                <ShieldCheck size={12} />
+                <span>{t.audioLocalBadge}</span>
+              </span>
+            </header>
+
+            {/* Live WASAPI Audio Loopback + Whisper ONNX Card */}
+            <section className="card">
+              <h2 className="card-title">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Headphones size={16} />
+                  <span>{t.audioModeTitle}</span>
+                </span>
+                <span
+                  className={`badge ${
+                    status.whisper_model_ready ? "badge-success" : "badge-warning"
+                  }`}
+                >
+                  Whisper-Tiny: {status.whisper_model_ready ? t.ready : t.missing}
+                </span>
+              </h2>
+
+              <div className="toggle-row" style={{ paddingTop: 0 }}>
+                <div>
+                  <div className="toggle-title">
+                    {t.badgeAudioMode} ({activeHotkeys.audio})
+                  </div>
+                  <div className="toggle-desc">{t.audioModeDesc}</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={config.audio_caption_mode}
+                  aria-label={t.audioModeTitle}
+                  className={`switch ${config.audio_caption_mode ? "on" : ""}`}
+                  onClick={() =>
+                    void persistConfig({
+                      ...config,
+                      audio_caption_mode: !config.audio_caption_mode,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="btn-row" style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={downloadingWhisper || status.whisper_model_ready}
+                  onClick={() => void handleDownloadWhisper()}
+                >
+                  <Download size={15} />
+                  <span>
+                    {status.whisper_model_ready
+                      ? t.dlWhisperReady
+                      : downloadingWhisper
+                        ? t.dlWhisperBusy
+                        : t.dlWhisperAction}
+                  </span>
+                </button>
+              </div>
+            </section>
+
+            {/* Fullscreen Game/Movie Subtitle Mode + Manga RTL Mode */}
+            <section className="card">
+              <div className="toggle-row" style={{ paddingTop: 0 }}>
+                <div>
+                  <div className="toggle-title">
+                    {t.subtitleModeTitle} ({activeHotkeys.subtitle})
+                  </div>
+                  <div className="toggle-desc">{t.subtitleModeDesc}</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={config.subtitle_mode}
+                  aria-label={t.subtitleModeTitle}
+                  className={`switch ${config.subtitle_mode ? "on" : ""}`}
+                  onClick={() =>
+                    void persistConfig({ ...config, subtitle_mode: !config.subtitle_mode })
+                  }
+                />
+              </div>
+
+              <div className="toggle-row" style={{ paddingBottom: 0 }}>
+                <div>
+                  <div className="toggle-title">{t.mangaModeTitle}</div>
+                  <div className="toggle-desc">{t.mangaModeDesc}</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={config.manga_mode}
+                  aria-label={t.mangaModeTitle}
+                  className={`switch ${config.manga_mode ? "on" : ""}`}
+                  onClick={() =>
+                    void persistConfig({ ...config, manga_mode: !config.manga_mode })
+                  }
+                />
+              </div>
+            </section>
+
+            {/* Multi-Monitor & Region Selector Card */}
+            <section className="card">
+              <h2 className="card-title">
+                <span>{t.monitorsTitle}</span>
+                <span className="badge">{t.monitorsDetected(monitors.length)}</span>
+              </h2>
+              <div className="mode-grid-2">
+                {monitors.map((mon) => (
+                  <button
+                    key={mon.index}
+                    type="button"
+                    className={`mode-option ${
+                      config.monitor_index === mon.index ? "selected" : ""
+                    }`}
+                    onClick={() =>
+                      void persistConfig({
+                        ...config,
+                        monitor_index: mon.index,
+                        capture_region: null,
+                      })
+                    }
+                  >
+                    <div className="mode-title">
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <Monitor size={15} />
+                        <span>Monitor {mon.index + 1}</span>
+                      </span>
+                      {mon.is_primary && (
+                        <span className="badge badge-success">{t.primaryBadge}</span>
+                      )}
+                    </div>
+                    <div className="mode-desc">
+                      {mon.width} × {mon.height} px • {Math.round((mon.dpi_scale || 1) * 100)}% DPI
+                      {" • "}({mon.left}, {mon.top})
+                    </div>
+                  </button>
+                ))}
+              </div>
+              <div className="btn-row" style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={selectingRegion}
+                  onClick={() => void handleSelectRegion()}
+                >
+                  <Crop size={14} />
+                  <span>
+                    {t.regionSelectBtn.replace("Ctrl+Alt+S", activeHotkeys.region)}
+                  </span>
+                </button>
+                {status.active_region && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleClearRegion()}
+                  >
+                    <Maximize2 size={14} />
+                    <span>
+                      {t.resetFullscreen} ({Math.round(status.active_region.width)}×
+                      {Math.round(status.active_region.height)})
+                    </span>
+                  </button>
+                )}
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* TAB 3: LANGUAGES & OCR */}
         {tab === "languages" && config && (
           <div className="stack">
             <header className="page-header">
@@ -1067,7 +1378,7 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 3: PERFORMANCE & SETTINGS */}
+        {/* TAB 4: SETTINGS & HOTKEYS */}
         {tab === "settings" && config && (
           <div className="stack">
             <header className="page-header">
@@ -1077,6 +1388,7 @@ export default function App() {
               </div>
             </header>
 
+            {/* Interface Language & Windows Startup Card */}
             <section className="card">
               <h2 className="card-title">
                 <span>{t.interfaceLangTitle}</span>
@@ -1115,8 +1427,25 @@ export default function App() {
                   </div>
                 </button>
               </div>
+
+              <div className="toggle-row" style={{ marginTop: 14, paddingBottom: 0 }}>
+                <div>
+                  <div className="toggle-title">{t.autostartTitle}</div>
+                  <div className="toggle-desc">{t.autostartDesc}</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={togglingAutostart}
+                  aria-checked={status.autostart_enabled}
+                  aria-label={t.autostartTitle}
+                  className={`switch ${status.autostart_enabled ? "on" : ""}`}
+                  onClick={() => void handleToggleAutostart()}
+                />
+              </div>
             </section>
 
+            {/* Translation Engine Profile */}
             <section className="card">
               <h2 className="card-title">
                 <span>{t.translatorProfileTitle}</span>
@@ -1226,6 +1555,31 @@ export default function App() {
                     />
                   </div>
 
+                  {config.byok_provider === "ollama" && (
+                    <div style={{ gridColumn: "1 / -1" }}>
+                      <span className="field-label">{t.ollamaPresetsLabel}</span>
+                      <div className="chip-row">
+                        {OLLAMA_PRESETS.map((model) => (
+                          <button
+                            key={model}
+                            type="button"
+                            className={`chip-btn ${config.byok_model === model ? "active" : ""}`}
+                            onClick={() =>
+                              void persistConfig({
+                                ...config,
+                                byok_provider: "ollama",
+                                byok_model: model,
+                                byok_endpoint: "http://localhost:11434/v1/chat/completions",
+                              })
+                            }
+                          >
+                            {model}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {(config.byok_provider === "open_ai_compatible" ||
                     config.byok_provider === "ollama") && (
                     <div style={{ gridColumn: "1 / -1" }}>
@@ -1309,6 +1663,7 @@ export default function App() {
               </section>
             )}
 
+            {/* FPS Target Card */}
             <section className="card">
               <h2 className="card-title">
                 <span>{t.fpsTitle}</span>
@@ -1316,24 +1671,9 @@ export default function App() {
               </h2>
               <div className="mode-grid">
                 {[
-                  {
-                    fps: 60,
-                    title: "60 FPS",
-                    tag: t.fps60Tag,
-                    desc: t.fps60Desc,
-                  },
-                  {
-                    fps: 120,
-                    title: "120 FPS",
-                    tag: t.fps120Tag,
-                    desc: t.fps120Desc,
-                  },
-                  {
-                    fps: 144,
-                    title: "144 FPS",
-                    tag: t.fps144Tag,
-                    desc: t.fps144Desc,
-                  },
+                  { fps: 60, title: "60 FPS", tag: t.fps60Tag, desc: t.fps60Desc },
+                  { fps: 120, title: "120 FPS", tag: t.fps120Tag, desc: t.fps120Desc },
+                  { fps: 144, title: "144 FPS", tag: t.fps144Tag, desc: t.fps144Desc },
                 ].map((opt) => (
                   <button
                     key={opt.fps}
@@ -1353,6 +1693,7 @@ export default function App() {
               </div>
             </section>
 
+            {/* Appearance & Low-End PC Tuning */}
             <section className="card">
               <h2 className="card-title">
                 <span>{t.tuningTitle}</span>
@@ -1464,7 +1805,7 @@ export default function App() {
                   />
                 </div>
 
-                <div className="toggle-row">
+                <div className="toggle-row" style={{ paddingBottom: 0 }}>
                   <div>
                     <div className="toggle-title">{t.gpuFlowTitle}</div>
                     <div className="toggle-desc">{t.gpuFlowDesc}</div>
@@ -1473,7 +1814,7 @@ export default function App() {
                     type="button"
                     role="switch"
                     aria-checked={config.enable_gpu_optical_flow}
-                    aria-label="GPU optik akış"
+                    aria-label={t.gpuFlowTitle}
                     className={`switch ${config.enable_gpu_optical_flow ? "on" : ""}`}
                     onClick={() =>
                       void persistConfig({
@@ -1486,99 +1827,45 @@ export default function App() {
               </div>
             </section>
 
-            {/* Multi-Monitor & Region Selector Card */}
+            {/* Interactive Customizable Hotkey Recorder Card */}
             <section className="card">
               <h2 className="card-title">
-                <span>{t.monitorsTitle}</span>
-                <span className="badge">{t.monitorsDetected(monitors.length)}</span>
-              </h2>
-              <div className="mode-grid-2">
-                {monitors.map((mon) => (
-                  <button
-                    key={mon.index}
-                    type="button"
-                    className={`mode-option ${
-                      config.monitor_index === mon.index ? "selected" : ""
-                    }`}
-                    onClick={() =>
-                      void persistConfig({
-                        ...config,
-                        monitor_index: mon.index,
-                        capture_region: null,
-                      })
-                    }
-                  >
-                    <div className="mode-title">
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <Monitor size={15} />
-                        <span>Monitor {mon.index + 1}</span>
-                      </span>
-                      {mon.is_primary && (
-                        <span className="badge badge-success">{t.primaryBadge}</span>
-                      )}
-                    </div>
-                    <div className="mode-desc">
-                      {mon.width} × {mon.height} px • {Math.round((mon.dpi_scale || 1) * 100)}% DPI
-                      {" • "}({mon.left}, {mon.top})
-                    </div>
-                  </button>
-                ))}
-              </div>
-              <div className="btn-row" style={{ marginTop: 12 }}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Keyboard size={16} />
+                  <span>{t.hotkeysTitle}</span>
+                </span>
                 <button
                   type="button"
                   className="btn"
-                  disabled={selectingRegion}
-                  onClick={() => void handleSelectRegion()}
+                  style={{ padding: "5px 10px", fontSize: 12 }}
+                  onClick={() => {
+                    setRecordingHotkey(null);
+                    void persistConfig({ ...config, hotkeys: { ...DEFAULT_HOTKEYS } });
+                  }}
                 >
-                  <Crop size={14} />
-                  <span>{t.regionSelectBtn}</span>
+                  <RotateCcw size={13} />
+                  <span>{t.hotkeyResetBtn}</span>
                 </button>
-                {status.active_region && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleClearRegion()}
-                  >
-                    <Maximize2 size={14} />
-                    <span>
-                      {t.resetFullscreen} ({Math.round(status.active_region.width)}×
-                      {Math.round(status.active_region.height)})
-                    </span>
-                  </button>
-                )}
-              </div>
-            </section>
-
-            <section className="card">
-              <h2 className="card-title">
-                <span>{t.hotkeysTitle}</span>
               </h2>
+              <p className="hero-desc" style={{ marginBottom: 12 }}>
+                {t.hotkeyRecordHint}
+              </p>
               <div className="kbd-grid">
-                <div className="kbd-item">
-                  <span>{t.hkToggle}</span>
-                  <kbd>Ctrl + Alt + T</kbd>
-                </div>
-                <div className="kbd-item">
-                  <span>{t.hkRegion}</span>
-                  <kbd>Ctrl + Alt + S</kbd>
-                </div>
-                <div className="kbd-item">
-                  <span>{t.hkSubtitle}</span>
-                  <kbd>Ctrl + Alt + G</kbd>
-                </div>
-                <div className="kbd-item">
-                  <span>{t.hkPause}</span>
-                  <kbd>Ctrl + Alt + P</kbd>
-                </div>
-                <div className="kbd-item">
-                  <span>{t.hkRescan}</span>
-                  <kbd>Ctrl + Alt + R</kbd>
-                </div>
-                <div className="kbd-item">
-                  <span>{t.hkQuit}</span>
-                  <kbd>Ctrl + Alt + Q</kbd>
-                </div>
+                {hotkeyRows.map(({ field, label }) => {
+                  const isRec = recordingHotkey === field;
+                  return (
+                    <div key={field} className="kbd-item">
+                      <span>{label}</span>
+                      <button
+                        type="button"
+                        className={`kbd-btn ${isRec ? "recording" : ""}`}
+                        onClick={() => setRecordingHotkey(isRec ? null : field)}
+                      >
+                        {isRec ? t.hotkeyListening : activeHotkeys[field]}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             </section>
           </div>

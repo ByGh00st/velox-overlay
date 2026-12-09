@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 320" width="1160" height="320" role="img" aria-label="Velox Overlay Live Scenarios: Scroll-Locked Web, Fullscreen Games and Movies, Manga Bubbles">
+  <rect width="1160" height="320" rx="18" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+  <text x="28" y="36" fill="#F8FAFC" font-family="'Segoe UI Variable', 'Segoe UI', sans-serif" font-size="16" font-weight="700">Real-World Overlay Modes in Action</text>
+  <text x="28" y="55" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="12">One native DirectComposition engine adapts seamlessly across scrolling pages, fullscreen games/movies, and narrow manga bubbles.</text>
+
+  <!-- Scenario 1: Scroll-Locked Web & Docs -->
+  <g transform="translate(28, 76)">
+    <rect width="352" height="216" rx="14" fill="#1E293B" stroke="#334155"/>
+    <rect width="352" height="34" rx="14" fill="#0F172A"/>
+    <rect y="20" width="352" height="14" fill="#0F172A"/>
+    <circle cx="18" cy="17" r="4.5" fill="#3B82F6"/>
+    <text x="32" y="21" fill="#E2E8F0" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">1. Web &amp; Docs (144 Hz Scroll Lock)</text>
+
+    <rect x="16" y="48" width="320" height="150" rx="10" fill="#F8FAFC"/>
+    <text x="28" y="72" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600">DOCS.EXAMPLE.DEV</text>
+    <rect x="28" y="84" width="296" height="44" rx="6" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="38" y="102" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">Donanım hızlandırmalı çeviri, kaydırma</text>
+    <text x="38" y="119" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">sırasında metne 144 Hz kilitli kalır.</text>
+    <rect x="28" y="140" width="212" height="24" rx="6" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="38" y="156" fill="#1D4ED8" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600">HLSL BG Match + WCAG 4.5:1</text>
+    <text x="28" y="184" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="10.5">0.0% idle GPU • &lt; 0.01 ms scroll-back cache</text>
+  </g>
+
+  <!-- Scenario 2: Fullscreen Games & Movies + WASAPI Audio -->
+  <g transform="translate(404, 76)">
+    <rect width="352" height="216" rx="14" fill="#1E293B" stroke="#334155"/>
+    <rect width="352" height="34" rx="14" fill="#0F172A"/>
+    <rect y="20" width="352" height="14" fill="#0F172A"/>
+    <circle cx="18" cy="17" r="4.5" fill="#10B981"/>
+    <text x="32" y="21" fill="#E2E8F0" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">2. Games, Movies &amp; WASAPI Audio</text>
+
+    <!-- Stylized Cinema Frame -->
+    <rect x="16" y="48" width="320" height="150" rx="10" fill="#0B1120"/>
+    <path d="M 16 146 L 110 92 L 198 134 L 274 84 L 336 126 L 336 198 L 16 198 Z" fill="#1E293B"/>
+    <rect x="26" y="58" width="142" height="22" rx="11" fill="#064E3B" stroke="#10B981" stroke-opacity="0.7"/>
+    <text x="97" y="73" text-anchor="middle" fill="#A7F3D0" font-family="'Segoe UI', sans-serif" font-size="10.5" font-weight="700">HWND_TOPMOST • 200ms</text>
+    <!-- Cinema Subtitle Pill -->
+    <rect x="28" y="138" width="296" height="48" rx="8" fill="#090D16" fill-opacity="0.95" stroke="#475569"/>
+    <text x="176" y="159" text-anchor="middle" fill="#F8FAFC" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">Bekle! Gün doğmadan önce tahliye</text>
+    <text x="176" y="176" text-anchor="middle" fill="#F8FAFC" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">noktasına ulaşmamız gerekiyor.</text>
+  </g>
+
+  <!-- Scenario 3: Manga & Webtoon Overflow-Free Bubbles -->
+  <g transform="translate(780, 76)">
+    <rect width="352" height="216" rx="14" fill="#1E293B" stroke="#334155"/>
+    <rect width="352" height="34" rx="14" fill="#0F172A"/>
+    <rect y="20" width="352" height="14" fill="#0F172A"/>
+    <circle cx="18" cy="17" r="4.5" fill="#818CF8"/>
+    <text x="32" y="21" fill="#E2E8F0" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">3. Manga / Webtoon Auto-Fit</text>
+
+    <rect x="16" y="48" width="320" height="150" rx="10" fill="#111827"/>
+    <!-- Panel frame -->
+    <rect x="28" y="60" width="128" height="126" rx="6" fill="#FFFFFF" stroke="#0F172A" stroke-width="2"/>
+    <text x="92" y="88" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">Işık zerresi sessizlik</text>
+    <text x="92" y="106" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">içinde yükseldi ve</text>
+    <text x="92" y="124" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">karanlık girdabı</text>
+    <text x="92" y="142" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">delip geçti!</text>
+    <text x="92" y="172" text-anchor="middle" fill="#2563EB" font-family="'Segoe UI', sans-serif" font-size="10" font-weight="700">fits=true (0 clipping)</text>
+
+    <rect x="172" y="60" width="152" height="126" rx="8" fill="#1E293B" stroke="#475569"/>
+    <text x="184" y="84" fill="#C7D2FE" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="700">Manga Pipeline</text>
+    <text x="184" y="106" fill="#CBD5E1" font-family="'Segoe UI', sans-serif" font-size="11">• RTL vertical clustering</text>
+    <text x="184" y="126" fill="#CBD5E1" font-family="'Segoe UI', sans-serif" font-size="11">• MangaOCR + PP-OCRv5</text>
+    <text x="184" y="146" fill="#CBD5E1" font-family="'Segoe UI', sans-serif" font-size="11">• ALL-CAPS case fixing</text>
+    <text x="184" y="166" fill="#34D399" font-family="'Segoe UI', sans-serif" font-size="11">• Edge-clamped expand</text>
+  </g>
+</svg>

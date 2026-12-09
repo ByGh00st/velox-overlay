@@ -377,6 +377,7 @@ fn live_manga_webtoon_long_turkish_bubble_fits_without_overflow() {
         "tr-TR",
         false,
         "tr",
+        "Ctrl+Alt+P",
     )
     .expect("DirectCompositionRenderer init failed");
 

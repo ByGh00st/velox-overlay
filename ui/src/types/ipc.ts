@@ -45,11 +45,23 @@ export interface ByokKeyStatus {
   key_required: boolean;
 }
 
+export interface HotkeyConfig {
+  toggle: string;
+  region: string;
+  subtitle: string;
+  audio: string;
+  pause: string;
+  rescan: string;
+  quit: string;
+}
+
 export interface AppConfig {
   translator_mode: TranslatorMode;
   ocr_engine: OcrEngineMode;
   manga_mode: boolean;
   subtitle_mode: boolean;
+  audio_caption_mode: boolean;
+  hotkeys: HotkeyConfig;
   source_lang: string;
   target_lang: string;
   ui_lang: "tr" | "en";
@@ -75,6 +87,7 @@ export interface AppConfig {
   fade_in_ms: number;
   model_dir: string;
   ocr_model_dir: string;
+  audio_model_dir: string;
   auto_download_model: boolean;
   preferred_ocr_lang: string;
   block_ttl_ms: number;
@@ -85,6 +98,7 @@ export interface EngineStatus {
   visible: boolean;
   paused: boolean;
   subtitle_mode: boolean;
+  audio_caption_mode: boolean;
   ram_mb: number;
   active_blocks: number;
   cache_hits: number;
@@ -100,6 +114,8 @@ export interface EngineStatus {
   paddle_ocr_ready: boolean;
   paddle_ocr_pack: string;
   manga_ocr_ready: boolean;
+  whisper_model_ready: boolean;
+  autostart_enabled: boolean;
   active_region: CaptureRegion | null;
   byok_key_status: ByokKeyStatus;
   last_error: string | null;

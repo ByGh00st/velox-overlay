@@ -3,6 +3,7 @@ export type UiLang = "tr" | "en";
 export interface UiStrings {
   brandSub: string;
   navOverview: string;
+  navMedia: string;
   navLanguages: string;
   navSettings: string;
   themeDark: string;
@@ -129,13 +130,32 @@ export interface UiStrings {
   fps144Tag: string;
   fps144Desc: string;
   uiLangLabel: string;
+  mediaPageTitle: string;
+  mediaPageSub: string;
+  audioModeTitle: string;
+  audioModeDesc: string;
+  audioLocalBadge: string;
+  badgeAudioMode: string;
+  dlWhisperReady: string;
+  dlWhisperBusy: string;
+  dlWhisperAction: string;
+  autostartTitle: string;
+  autostartDesc: string;
+  hotkeyRecordHint: string;
+  hotkeyListening: string;
+  hotkeyResetBtn: string;
+  hotkeyNeedMod: string;
+  hkAudio: string;
+  ollamaPresetsLabel: string;
+  quickModeBarTitle: string;
 }
 
 const TR: UiStrings = {
   brandSub: "Çoklu Dil Ekran Çeviri",
   navOverview: "Genel Bakış",
+  navMedia: "Film, Oyun & Ses",
   navLanguages: "Diller & OCR",
-  navSettings: "Performans & Ayarlar",
+  navSettings: "Ayarlar & Kısayollar",
   themeDark: "Koyu Tema",
   themeLight: "Açık Tema",
   uiLangToggle: "Interface: English",
@@ -271,13 +291,35 @@ const TR: UiStrings = {
   fps144Tag: "Ultra Akıcı",
   fps144Desc: "144 Hz oyun monitörlerinde sıfır gecikmeli Condvar uyandırmalı takip.",
   uiLangLabel: "Arayüz Dili",
+  mediaPageTitle: "Film, Oyun & Canlı Ses Çevirisi",
+  mediaPageSub:
+    "Tam ekran oyun altyazıları, altyazısız videolar için %100 yerel WASAPI + Whisper canlı ses yakalama, Manga dikey modu ve çoklu monitör kontrolleri.",
+  audioModeTitle: "Canlı Sistem Sesi Altyazısı (WASAPI Loopback + Whisper ONNX)",
+  audioModeDesc:
+    "Hiç altyazısı olmayan İngilizce/Japonca/Almanca film, anime ve oyunların sistem sesini %100 yerel olarak yakalayıp anında seçili hedef dile çevirir. Ses bilgisayarınızdan asla dışarı çıkmaz.",
+  audioLocalBadge: "%100 Yerel Ses STT (SHA-256)",
+  badgeAudioMode: "Canlı Ses Çevirisi",
+  dlWhisperReady: "Whisper-Tiny ONNX Kurulu (~98 MB)",
+  dlWhisperBusy: "Whisper Ses Modeli İndiriliyor (~98 MB)...",
+  dlWhisperAction: "Whisper Ses Modelini İndir (~98 MB)",
+  autostartTitle: "Windows Açılışında Otomatik Başlat",
+  autostartDesc:
+    "Oturum açıldığında WebView açmadan sessizce sistem tepsisinde (--minimized) başlar ve canlı katmanı hazır tutar.",
+  hotkeyRecordHint: "Değiştirmek için herhangi bir kısayol kutusuna tıklayıp yeni tuş kombinasyonuna basın.",
+  hotkeyListening: "Tuşa basın (Ctrl/Alt/Shift + Harf)...",
+  hotkeyResetBtn: "Varsayılanlara Sıfırla",
+  hotkeyNeedMod: "Kısayol en az bir değiştirici tuş (Ctrl, Alt veya Shift) içermelidir.",
+  hkAudio: "Canlı Sistem Sesi Altyazısını Aç / Kapat (WASAPI)",
+  ollamaPresetsLabel: "1-Tık Yerel Ollama Offline Modelleri:",
+  quickModeBarTitle: "Aktif Modlar",
 };
 
 const EN: UiStrings = {
   brandSub: "Multi-Language Screen Translator",
   navOverview: "Overview",
+  navMedia: "Media, Games & Audio",
   navLanguages: "Languages & OCR",
-  navSettings: "Performance & Settings",
+  navSettings: "Settings & Hotkeys",
   themeDark: "Dark Theme",
   themeLight: "Light Theme",
   uiLangToggle: "Arayüz: Türkçe",
@@ -413,6 +455,27 @@ const EN: UiStrings = {
   fps144Tag: "Ultra Smooth",
   fps144Desc: "Zero-latency Condvar-driven tracking for 144 Hz gaming monitors.",
   uiLangLabel: "UI Language",
+  mediaPageTitle: "Movies, Games & Live Audio",
+  mediaPageSub:
+    "Fullscreen game/movie subtitle band tracking, 100% local WASAPI + Whisper live system audio captions, Manga vertical RTL mode, and multi-monitor region lock.",
+  audioModeTitle: "Live System Audio Captions (WASAPI Loopback + Whisper ONNX)",
+  audioModeDesc:
+    "Captures desktop audio from subtitle-free movies, anime, or games 100% locally via WASAPI Loopback + Whisper-Tiny ONNX and translates speech into your target language in real time.",
+  audioLocalBadge: "100% Local Audio STT (SHA-256)",
+  badgeAudioMode: "Live Audio Captions",
+  dlWhisperReady: "Whisper-Tiny ONNX Installed (~98 MB)",
+  dlWhisperBusy: "Downloading Whisper Model (~98 MB)...",
+  dlWhisperAction: "Download Whisper Model (~98 MB)",
+  autostartTitle: "Launch on Windows Startup",
+  autostartDesc:
+    "Starts silently in the system tray (--minimized, zero WebView RAM) when you sign in to Windows.",
+  hotkeyRecordHint: "Click any shortcut pill and press a new modifier + key combination to rebind.",
+  hotkeyListening: "Press keys (Ctrl/Alt/Shift + Key)...",
+  hotkeyResetBtn: "Reset Defaults",
+  hotkeyNeedMod: "Shortcuts must include at least one modifier (Ctrl, Alt, or Shift).",
+  hkAudio: "Toggle Live System Audio Captions (WASAPI)",
+  ollamaPresetsLabel: "1-Click Local Offline Ollama Presets:",
+  quickModeBarTitle: "Active Modes",
 };
 
 export function getUiStrings(lang: UiLang): UiStrings {

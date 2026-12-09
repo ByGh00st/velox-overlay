@@ -2,46 +2,50 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [0.5.0] - 2026-12-09
+
+### Added
+- **100% Local Live System Audio Captions (`Ctrl + Alt + A` / `--audio-captions`):** Pure-Rust Windows CoreAudio **WASAPI Loopback (`eRender`)** capture + 16 kHz linear resampler + RMS Voice Activity Detector (VAD) + 80-bin Slaney Log-Mel radix-2 FFT + SHA-256 pinned **Whisper-Tiny ONNX** (INT8 encoder + merged Q4 decoder, ~98 MB, 20s idle RAM unload) for real-time translation of subtitle-free movies, anime, and games.
+- **Customizable Global Hotkeys & Interactive Key Recorder:** Persisted `hotkeys` config (`toggle`, `region`, `subtitle`, `audio`, `pause`, `rescan`, `quit`) with modifier-enforced validation, live key-recording buttons in Settings, and one-click Reset Defaults.
+- **Launch on Windows Startup (`HKCU\...\Run`):** Zero-admin Windows Startup registry toggle in Settings launching `velox-desktop.exe --minimized` silently in the system tray with zero WebView2 RAM overhead.
+- **Redesigned 4-Tab Studio Desktop Control Center (`velox-desktop`):** Reorganized into *Overview*, *Media, Games & Audio*, *Languages & OCR*, and *Settings & Hotkeys* with live-glow hero card, quick active mode pills, 1-click Local Ollama offline presets (`qwen2.5:3b`, `gemma3:4b`, `llama3.2:3b`, `mistral:7b`), and 100% bilingual `Türkçe | English` coverage.
+- **Official Windows Installer Bundles (NSIS `.exe` & `.msi`) in Release CI:** Upgraded `.github/workflows/release.yml` to build and publish Tauri NSIS/MSI installers alongside portable binaries and `SHA256SUMS.txt`.
+- **Refreshed Studio SVG Assets & `CONTRIBUTING.md`:** Rebuilt `banner.svg`, `ui-preview.svg`, `architecture.svg`, and added `showcase.svg` plus contributor FFI guidelines in `CONTRIBUTING.md`.
+
+### Fixed
+- **`WinEventMotionMonitor` Restart State Isolation:** Deterministically resets process-global `ACCUM_DX/DY` and `LAST_HWND/X/Y` state on `start()` and `Drop` to prevent a stale 1-frame jump on Stop → Start restarts.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added
-- **Cinema & Fullscreen Game Subtitle Mode (`Ctrl + Alt + G` / `--subtitle-mode`):** Decouples OCR from continuous video/3D camera motion (`0.0%` HLSL flow GPU usage), polls the lower subtitle band (or custom `Ctrl + Alt + S` region) every 200 ms, renders a stable high-contrast dark cinema backdrop, and merges centered 2-line movie subtitles into cohesive sentences.
-- **Fullscreen `HWND_TOPMOST` Z-Order Lock:** Periodically re-asserts `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` so borderless fullscreen games and video players cannot bury the translation overlay without stealing input focus.
-- **100% Bilingual Desktop UI (`Türkçe | English`):** Full i18n dictionary across all tabs, BYOK settings, model downloads, system tray menus, and overlay status pills, with a segmented `Türkçe | English` switcher persisted in `config.json` (`ui_lang`).
-- **1-Click Multi-Target Language Switching & Dynamic DirectWrite Locale/RTL:** Quick target-language chips across 19 target languages (20 total with Auto Detect), per-language `Set Target` / `Set Source` actions, authentic BCP-47 DirectWrite locales (`ja-JP`, `zh-CN`, `zh-TW`, `ko-KR`, `ar-SA`, `de-DE`, `tr-TR`, etc.), and automatic Arabic RTL layout (`DWRITE_READING_DIRECTION_RIGHT_TO_LEFT`).
-- **Streaming SHA-256 Model Download Verification:** Pinned SHA-256 verification for offline ONNX NMT weights and Hugging Face LFS `X-Linked-Etag` SHA-256 verification for PP-OCRv5 & MangaOCR downloads before atomic rename.
-- **Automated Windows Release Workflow (`.github/workflows/release.yml`):** Tag-triggered GitHub Actions builder publishing `velox-desktop-windows-x64.exe`, `velox-overlay-cli-windows-x64.exe`, portable `.zip`, and `SHA256SUMS.txt`.
+- **Cinema & Fullscreen Game Subtitle Mode (`Ctrl + Alt + G` / `--subtitle-mode`):** Decouples OCR from continuous video/3D camera motion (`0.0%` HLSL flow GPU usage), polls the lower subtitle band every 200 ms, renders a stable high-contrast cinema backdrop, and merges centered 2-line movie subtitles into cohesive sentences.
+- **Fullscreen `HWND_TOPMOST` Z-Order Lock:** Periodically re-asserts `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` so borderless fullscreen games and video players cannot bury the overlay.
+- **Bilingual Desktop UI (`Türkçe | English`) & Dynamic DirectWrite Locale/RTL:** Segmented `TR | EN` switcher, 1-click target language chips across 19 target languages (20 total with Auto Detect), BCP-47 DirectWrite locales (`ja-JP`, `zh-CN`, `zh-TW`, `ko-KR`, `ar-SA`, etc.), and automatic Arabic RTL rendering.
+- **Streaming SHA-256 Model Download Verification:** Pinned SHA-256 digests for offline NMT ONNX files and Hugging Face LFS `X-Linked-Etag` SHA-256 checks for PP-OCRv5 & MangaOCR packs.
 
 ### Changed & Fixed
-- **Conflict-Free Global Hotkeys:** Migrated all shortcuts to `Ctrl + Alt + T / S / G / P / R / Q` to eliminate clashes with NVIDIA App / GeForce Experience (`Alt + R`), AMD Adrenalin (`Alt + R`), and application menu accelerators.
-- **WebView2 Destroy-on-Close-to-Tray:** Closing the Settings window while the live overlay runs now destroys `msedgewebview2.exe` completely (reclaiming WebView RAM) and recreates it on demand from the tray icon.
-- **Multi-DPI (`125%` / `150%`) & Dual-Monitor Alignment:** Enforced `PerMonitorAwareV2` and `GetDpiForMonitor` inside `list_monitors()`, exposed `dpi_scale` in the UI, and matched DXGI outputs by physical `DesktopCoordinates` / `DeviceName` instead of raw GPU port index.
-- **DXGI / DirectComposition Driver Synchronization:** Added `ID3D11DeviceContext::Flush()` before `ReleaseFrame()`, full driver reset recovery (`DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` / `SESSION_DISCONNECTED`), and graceful `DXGI_STATUS_OCCLUDED` / `DXGI_ERROR_WAS_STILL_DRAWING` + `Commit()` handling.
-- **Overflow-Free Manga/Webtoon Bubble Fitting:** Long agglutinative translations (e.g. Turkish in narrow speech bubbles) now auto-expand gently within screen bounds when `min_font_size` is reached, preventing clipped lines.
-- **Hero Banner & Documentation Sync:** Resolved SVG pill overlap in `banner.svg`, aligned `architecture.svg` with Triple OCR + Triple NMT, fixed README anchor links, and enriched `unsafe` Win32/DXGI/DirectComposition FFI comments.
+- **Conflict-Free Default Hotkeys:** Migrated defaults to `Ctrl + Alt + *` to avoid NVIDIA App / GeForce Experience and AMD Adrenalin `Alt + R` clashes.
+- **WebView2 Destroy-on-Close-to-Tray:** Closing Settings while the live overlay runs destroys `msedgewebview2.exe` completely and recreates it on demand from the tray icon.
+- **Multi-DPI (`125%` / `150%`) & Dual-Monitor Alignment:** Enforced `PerMonitorAwareV2` + `GetDpiForMonitor` in `list_monitors()`, matched DXGI outputs by physical `DesktopCoordinates`/`DeviceName`, added `Flush()` before `ReleaseFrame()`, full DXGI reset recovery, and overflow-free Turkish Manga/Webtoon bubble auto-expansion.
 
 ## [0.3.0] - 2026-12-09
 
 ### Added
-- **Dedicated MangaOCR Furigana ONNX Engine:** Quantized `ViT (224×224) + 2-layer Japanese BERT` (`onnx-community/manga-ocr-base-ONNX`, ~111 MB) paired with PP-OCRv5 DBNet detection for dense furigana, brush fonts, and screentone manga bubbles.
-- **Interactive Region-Select Capture (`Ctrl + Alt + S`, formerly `Alt + S`):** Native Win32 dimmed crosshair drag selector locking capture, optical flow, and OCR strictly to a chosen manga panel or game dialogue box, with one-click reset to full screen.
-- **Multi-Monitor Enumeration & Selector UI:** `EnumDisplayMonitors` physical coordinate discovery, per-monitor `OverlayWindow::create_for_monitor`, and visual monitor switcher cards in Tauri v2.
+- **Dedicated MangaOCR Furigana ONNX Engine:** Quantized `ViT (224×224) + 2-layer Japanese BERT` (`onnx-community/manga-ocr-base-ONNX`, ~111 MB) paired with PP-OCRv5 DBNet detection.
+- **Interactive Region-Select Capture (`Ctrl + Alt + S`):** Native Win32 dimmed crosshair drag selector locking capture, optical flow, and OCR strictly to a chosen region.
+- **Multi-Monitor Enumeration & Selector UI:** `EnumDisplayMonitors` physical coordinate discovery and per-monitor overlay placement.
 
 ## [0.2.0] - 2026-12-09
 
 ### Added
-- **Manga Vertical RTL Mode:** Right-to-left vertical CJK column clustering per speech bubble with automatic horizontal bubble widening for readable output.
-- **Context-Aware BYOK Translator:** DeepL Free/Pro, Google Gemini (`x-goog-api-key` header), OpenAI-compatible APIs, and local Ollama with configurable 0–12 line rolling dialogue memory and write-only masked secret storage (`secrets.json`).
-- **PaddleOCR PP-OCRv5 ONNX Backend:** DBNet detection, automatic 90° CCW vertical rotation, and SVTR greedy CTC decoding with one-click language-pack download.
+- **Manga Vertical RTL Mode:** Right-to-left vertical CJK column clustering per speech bubble with automatic horizontal bubble widening.
+- **Context-Aware BYOK Translator:** DeepL Free/Pro, Google Gemini (`x-goog-api-key` header), OpenAI-compatible APIs, and local Ollama with 0–12 line rolling dialogue memory and write-only masked secret storage (`secrets.json`).
+- **PaddleOCR PP-OCRv5 ONNX Backend:** DBNet detection, automatic 90° CCW vertical rotation, and SVTR greedy CTC decoding.
 
 ## [0.1.0] - 2026-12-09
 
 ### Added
 - **Zero-Feedback In-Place Overlay:** DirectComposition + Direct2D/DirectWrite premultiplied-alpha renderer with `WDA_EXCLUDEFROMCAPTURE`, HLSL perimeter color sampling, WCAG 4.5:1 contrast guard, and binary-search font auto-fit.
-- **3-Layer Hybrid Scroll Tracking:** Win32 `SetWinEventHook` foreground window drag tracking, DXGI `GetFrameMoveRects`, and D3D11 HLSL Compute Shader 16×16 SAD optical flow with a 90 ms velocity gate.
-- **Dual-Engine Low-RAM Translation:**
-  - `Ultra-Lite` mode (~16 MB total RAM, 0% CPU burst, single-request batched keep-alive, 20 languages).
-  - `Offline` mode (local ONNX `opus-mt-tc-big-en-tr` INT8 encoder + merged Q4 decoder with disabled memory arena, disabled thread spinning, and 20s idle working-set eviction down to ~0.1 MB).
-- **Zero-FPS-Impact Design:** Event-driven dirty rendering (0% GPU when screen is steady), Windows EcoQoS + `THREAD_PRIORITY_BELOW_NORMAL` scheduling, and automatic WARP software fallback for legacy GPUs.
-- **Multi-Language Module:** 20-language catalog (19 target languages + Auto Detect), Unicode script-aware filtering (Latin, Cyrillic, Japanese, Chinese, Korean, Arabic, Greek, Devanagari), and Windows WinRT OCR pack detection.
-- **Modern Tauri v2 Desktop Control Center (`velox-desktop`):** Clean light/dark UI (Overview, Languages & OCR, Performance & Settings) with strict CSP and least-privilege IPC.
+- **3-Layer Hybrid Scroll Tracking:** Win32 `SetWinEventHook`, DXGI `GetFrameMoveRects`, and D3D11 HLSL 16×16 SAD optical flow with 95 ms velocity gate.
+- **Dual-Engine Low-RAM Translation:** `Ultra-Lite` (~16 MB RAM, 20 languages) and `Offline` ONNX INT8+Q4 (20s idle working-set eviction down to ~0.1 MB).
+- **Zero-FPS-Impact Design:** Event-driven dirty rendering (0% idle GPU), Windows EcoQoS, and automatic WARP software fallback.

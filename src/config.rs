@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::hotkeys::HotkeyConfig;
 use crate::lang::{is_valid_source_lang, is_valid_target_lang};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -82,6 +83,13 @@ pub struct AppConfig {
     /// games and movies.
     #[serde(default)]
     pub subtitle_mode: bool,
+    /// Enables 100% local WASAPI System Audio Loopback + Whisper-Tiny ONNX live speech captions
+    /// for subtitle-free movies, anime, and fullscreen games.
+    #[serde(default)]
+    pub audio_caption_mode: bool,
+    /// Customizable global hotkeys (default conflict-free `Ctrl+Alt+*`).
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
     /// Source language code (`"auto"`, `"en"`, `"ja"`, `"ru"`, `"de"`, etc.).
     #[serde(default = "default_source_lang")]
     pub source_lang: String,
@@ -138,9 +146,12 @@ pub struct AppConfig {
     pub fade_in_ms: u64,
     /// Directory storing downloaded offline ONNX NMT model files.
     pub model_dir: PathBuf,
-    /// Directory storing optional PaddleOCR PP-OCRv5 ONNX files.
+    /// Directory storing optional PaddleOCR PP-OCRv5 / MangaOCR ONNX files.
     #[serde(default = "default_ocr_model_dir")]
     pub ocr_model_dir: PathBuf,
+    /// Directory storing optional local Whisper-Tiny ONNX audio captioning weights.
+    #[serde(default = "default_audio_model_dir")]
+    pub audio_model_dir: PathBuf,
     /// Whether to auto-download the EN->TR ONNX model if missing.
     pub auto_download_model: bool,
     /// Preferred OCR BCP-47 language tag (auto-falls back to profile language if missing).
@@ -162,6 +173,8 @@ impl Default for AppConfig {
             ocr_engine: OcrEngineMode::WinRt,
             manga_mode: false,
             subtitle_mode: false,
+            audio_caption_mode: false,
+            hotkeys: HotkeyConfig::default(),
             source_lang: default_source_lang(),
             target_lang: default_target_lang(),
             ui_lang: default_ui_lang(),
@@ -187,6 +200,7 @@ impl Default for AppConfig {
             fade_in_ms: 80,
             model_dir: base_dir.join("models").join("opus-mt-tc-big-en-tr"),
             ocr_model_dir: default_ocr_model_dir(),
+            audio_model_dir: default_audio_model_dir(),
             auto_download_model: true,
             preferred_ocr_lang: "en-US".to_string(),
             block_ttl_ms: 15_000,
@@ -236,6 +250,7 @@ impl AppConfig {
         if !matches!(self.ui_lang.as_str(), "tr" | "en") {
             self.ui_lang = default_ui_lang();
         }
+        self.hotkeys.sanitize();
         if let Some(reg) = self.capture_region
             && (!reg.to_rect_f().is_valid() || reg.width < 24.0 || reg.height < 24.0)
         {
@@ -283,6 +298,10 @@ fn default_context_window() -> usize {
 
 fn default_ocr_model_dir() -> PathBuf {
     default_app_data_dir().join("ocr-models").join("ppocr-v5")
+}
+
+fn default_audio_model_dir() -> PathBuf {
+    default_app_data_dir().join("audio-models")
 }
 
 pub fn default_app_data_dir() -> PathBuf {

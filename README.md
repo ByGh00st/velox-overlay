@@ -12,10 +12,11 @@
   ![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)
 
   <p>
-    <strong>Velox Overlay</strong> translates on-screen text directly in place—matching the original background and text contrast—while staying locked to scrolling pages and moving windows with near-zero RAM and zero idle FPS impact.
+    <strong>Velox Overlay</strong> translates on-screen text and live desktop audio directly in place—matching the original background and text contrast—while staying locked to 60/120/144 Hz scrolling pages, fullscreen games, movies, and manga bubbles with near-zero RAM and zero idle FPS impact.
   </p>
 
   <p>
+    <a href="#desktop-control-center">Control Center</a> •
     <a href="#honest-comparison-with-market-alternatives-paid--open-source">Honest Comparison</a> •
     <a href="#how-it-works">Architecture</a> •
     <a href="#measured-performance">Benchmarks</a> •
@@ -28,10 +29,16 @@
 
 ## Desktop Control Center
 
-Clean, modern Windows 11 desktop interface built with **Tauri v2 + React 19 + strict TypeScript** (light & dark themes, **bilingual English / Turkish UI**, and 1-click target language switching across 19 target languages *(20 total with Auto Detect)* including automatic DirectWrite CJK locales and Arabic RTL rendering), while the actual screen overlay renders natively in **Rust + DirectComposition + Direct2D/DirectWrite** with zero WebView overhead on your screen.
+Clean, modern 4-tab Windows 11 desktop interface built with **Tauri v2 + React 19 + strict TypeScript** (light & dark themes, **100% bilingual English / Turkish UI**, 1-click target language switching across 19 target languages *(20 total with Auto Detect)* with authentic DirectWrite CJK locales & Arabic RTL rendering, interactive custom hotkey recorder, and Windows Startup toggle), while the actual screen overlay renders natively in **Rust + DirectComposition + Direct2D/DirectWrite** with zero WebView overhead on your screen.
 
 <div align="center">
-  <img src="docs/assets/ui-preview.svg" alt="Velox Overlay Desktop UI Preview" width="92%" />
+  <img src="docs/assets/ui-preview.svg" alt="Velox Overlay Desktop UI Preview" width="94%" />
+</div>
+
+<br />
+
+<div align="center">
+  <img src="docs/assets/showcase.svg" alt="Velox Overlay Real-World Overlay Modes" width="96%" />
 </div>
 
 ---
@@ -50,35 +57,37 @@ There are both paid commercial and open-source screen translators on Windows. He
 | **Typical RAM** | **16–45 MB** | 150–400 MB | 250–900 MB | 200–700 MB | 450–950 MB | 180–350 MB |
 | **Idle GPU** | **0.0%** | Low–Med | Low–Med | Low–Med | Medium | 0.0% |
 | **Offline Mode** | **EN→TR / Ollama** | ❌ Cloud | OCR Only | ✅ Plugins | OCR + Local | ❌ Cloud |
-| **Games & Movies** | **✅ 200ms Band + Topmost** | ⚠️ Manual Box | ✅ Box Mode | ✅ Hook + Box | ⚠️ Manual Box | ❌ No |
+| **Games & Audio** | **✅ Sub + WASAPI** | ⚠️ Manual Box | ✅ Box Mode | ✅ Hook + Box | ⚠️ Manual Box | ❌ No |
 | **Prose Quality** | **✅ BYOK + Lite** | ✅ High | ✅ API | ✅ High | ✅ High | ✅ Best |
 
 ### Where Competitors Beat Velox Overlay Today (Being 100% Honest)
 - **Visual Novel Memory Hooking & Japanese Dictionaries:** **LunaTranslator** and **YomiNinja** (with Yomitan) remain unbeatable for Japanese visual novels with direct engine memory hooks and interactive furigana dictionary popups.
-- **Hand-Painted SFX & Heavily Warped Art Text:** Velox ships three selectable local OCR backends (**WinRT OCR**, **PaddleOCR PP-OCRv5 ONNX** with 90° vertical rotation, and dedicated **MangaOCR ViT+BERT ONNX** for Japanese furigana/vertical bubbles), though heavily warped or hand-painted manga sound effects can still challenge any open-source local OCR compared to frontier vision LLMs.
-- **100% Offline Multi-Language:** Velox's local ONNX NMT engine currently ships **English → Turkish**; for offline multi-language prose, pair Velox's **BYOK Ollama** mode with a local LLM (e.g., `qwen2.5:3b`) or use `Ultra-Lite` mode.
-- **Where Velox Overlay Wins:** **Architecture, resource efficiency, and live scroll/video UX.** Almost no paid or open-source Windows translator combines **in-place background-matched rendering**, **`WDA_EXCLUDEFROMCAPTURE` zero-flicker capture**, **HLSL GPU optical-flow scroll locking**, **Cinema & Game Subtitle Mode (`Ctrl+Alt+G`)**, **built-in WinRT + PP-OCRv5 + MangaOCR**, **rolling-context BYOK (DeepL/Gemini/OpenAI/Ollama)**, **0.0% idle GPU**, and **~16–45 MB RAM** in a single MIT-licensed native Rust codebase.
+- **Hand-Painted SFX & Heavily Warped Art Text:** Velox ships three selectable local OCR backends (**WinRT OCR**, **PaddleOCR PP-OCRv5 ONNX** with 90° vertical rotation, and dedicated **MangaOCR ViT+BERT ONNX** for Japanese furigana/vertical bubbles), though heavily warped or hand-painted manga sound effects can still challenge any local OCR compared to frontier vision LLMs.
+- **100% Offline Multi-Language NMT:** Velox's built-in local ONNX NMT engine currently ships **English → Turkish**; for 100% offline multi-language prose, use the **1-click Local Ollama presets** (`qwen2.5:3b`, `gemma3:4b`, `llama3.2:3b`) inside BYOK mode.
+- **Where Velox Overlay Wins:** **Native Rust architecture, resource efficiency, live scroll locking, and built-in local audio captions.** Almost no paid or open-source Windows translator combines **in-place background-matched rendering**, **`WDA_EXCLUDEFROMCAPTURE` zero-flicker capture**, **144 Hz HLSL GPU optical-flow scroll locking**, **Cinema & Game Subtitle Mode (`Ctrl+Alt+G`)**, **100% local WASAPI Loopback + Whisper-Tiny ONNX live audio captions (`Ctrl+Alt+A`)**, **Triple Local OCR (WinRT / PP-OCRv5 / MangaOCR)**, **0.0% idle GPU**, and **~16–45 MB RAM** in a single MIT-licensed codebase.
 
 ---
 
 ## How It Works
 
 <div align="center">
-  <img src="docs/assets/architecture.svg" alt="Velox Overlay 4-Stage Architecture" width="100%" />
+  <img src="docs/assets/architecture.svg" alt="Velox Overlay Dual-Lane Visual and Audio Pipeline" width="100%" />
 </div>
 
 ### Key Engineering Decisions
 1. **Zero Self-Capture Feedback Loop:** The transparent click-through overlay HWND calls `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`. You see the translated text on your monitor, while DXGI Desktop Duplication captures the clean original source pixels underneath with zero hide-capture-show flicker.
-2. **Decoupled Scroll Tracking:** Re-running OCR at 60 FPS is impossible on normal hardware. Instead, Velox shifts existing translated boxes immediately via **Win32 `SetWinEventHook`** (window drag), **DXGI `GetFrameMoveRects`** (native compositor scroll), and a **D3D11 HLSL Compute Shader** (16×16 SAD block-matching optical flow). A **velocity gate** pauses OCR during fast motion and scans only the newly revealed screen strip ~90 ms after scrolling stops.
-3. **Fullscreen Games & Movies — Live Cinema / Game Subtitle Mode (`Ctrl + Alt + G`):**
-   - **Topmost Z-Order Lock:** Continuously re-asserts `HWND_TOPMOST` (`SWP_NOACTIVATE`) so borderless fullscreen games and fullscreen video players (YouTube, VLC, MPV, anime streams) never cover the overlay or lose input focus.
-   - **Camera-Motion Immunity & 200 ms Subtitle Band:** Disables scroll-velocity suppression and HLSL flow during gameplay/video playback (`0.0%` GPU flow cost), polls the lower subtitle zone (or your custom `Ctrl+Alt+S` dialogue box) every **200 ms**, merges centered 2-line movie subtitles into a single sentence, and renders a stable dark cinema backdrop so moving explosions never cause box-color flicker.
-   - **No Subtitles at All (Pure English Audio)?** Press Windows 11's built-in offline **Live Captions (`Win + Ctrl + L`)**, lock Velox onto the caption bar with **`Ctrl + Alt + S`**, and enable **`Ctrl + Alt + G`** for instant live audio → caption → Turkish translation with zero extra Whisper VRAM/RAM overhead.
-4. **Zero-FPS-Impact Low-End PC Engineering:**
-   - **Event-Driven Dirty Rendering:** DirectComposition + Direct2D only draws when coordinates/text change or during an 80 ms fade-in. When the screen is steady, GPU usage drops to **0.0%**.
-   - **Windows EcoQoS + `THREAD_PRIORITY_BELOW_NORMAL`:** Capture and OCR/translation threads yield immediately to foreground games and apps.
-   - **Automatic WARP Fallback:** PCs without DX11 hardware GPU acceleration automatically fall back to Windows WARP software rendering and disable HLSL compute shaders.
-   - **Idle Offline RAM Eviction:** In `--mode offline`, ONNX CPU memory arena and thread spinning are disabled; after 20 seconds of idle time, ONNX sessions unload completely and Windows trims the working set (`K32EmptyWorkingSet`) while keeping translated entries in the tiny `xxh3_64` L1 LRU cache (`< 0.01 ms` hit).
+2. **Decoupled 144 Hz Scroll Tracking:** Re-running OCR at 60–144 FPS is impossible on normal hardware. Instead, Velox shifts existing translated boxes immediately via **Win32 `SetWinEventHook`** (window drag), **DXGI `GetFrameMoveRects`** (native compositor scroll), and a **D3D11 HLSL Compute Shader** (16×16 SAD block-matching optical flow). A **velocity gate** pauses OCR during fast motion and scans only the newly revealed screen strip ~95 ms after scrolling stops.
+3. **Fullscreen Games, Movies & Live System Audio (`Ctrl + Alt + G` & `Ctrl + Alt + A`):**
+   - **Topmost Z-Order Lock:** Periodically re-asserts `HWND_TOPMOST` (`SWP_NOACTIVATE`) so borderless fullscreen games and video players (YouTube, VLC, MPV) never bury the overlay or lose input focus.
+   - **200 ms Subtitle Band (`Ctrl + Alt + G`):** Disables scroll-velocity suppression and HLSL flow (`0.0%` GPU flow cost), polls the lower subtitle zone (or your custom `Ctrl+Alt+S` box) every **200 ms**, merges centered 2-line movie subtitles into a single sentence, and paints a flicker-free dark cinema backdrop.
+   - **Subtitle-Free Audio (`Ctrl + Alt + A`):** Captures Windows system audio via **WASAPI Loopback (`eRender`)**, segments speech locally with RMS VAD + 80-bin Log-Mel FFT, and transcribes speech **100% locally** via SHA-256 verified **Whisper-Tiny ONNX** (INT8 encoder + merged Q4 decoder) before translating live into your target language. *(You can also pair Subtitle Mode with Windows 11's built-in `Win + Ctrl + L` Live Captions for zero extra model RAM.)*
+4. **Overflow-Free Manga Bubbles & Multi-DPI Precision:**
+   - **Dynamic Bubble Auto-Expansion:** Binary-searches the largest readable DirectWrite font size; if a long agglutinative translation (e.g. Turkish inside a narrow Manga/Webtoon bubble) still exceeds the original box at `min_font_size`, the overlay gently expands around the bubble center clamped inside monitor bounds so **zero words are clipped**.
+   - **PerMonitorV2 & Multi-Monitor DXGI Sync:** Queries physical pixel coordinates & per-monitor `dpi_scale` (100% / 125% / 150% / 200%), matches DXGI outputs by physical `DesktopCoordinates`/`DeviceName`, calls `Flush()` before `ReleaseFrame()`, and handles DXGI driver resets and `Present()` occlusion gracefully.
+5. **Zero-FPS-Impact Low-End PC Engineering:**
+   - **Event-Driven Dirty Rendering:** DirectComposition + Direct2D only draws when coordinates/text/audio captions change. When idle, GPU usage drops to **0.0%**.
+   - **Windows EcoQoS + `THREAD_PRIORITY_BELOW_NORMAL`:** Background workers yield immediately to foreground games and apps.
+   - **Automatic WARP Fallback & Idle ONNX RAM Eviction:** Legacy GPUs fall back to Windows WARP automatically; local ONNX sessions (MarianMT & Whisper) disable CPU memory arenas and thread spinning and unload completely after 20 seconds of idle time (`K32EmptyWorkingSet`).
 
 ---
 
@@ -88,32 +97,35 @@ Benchmarked on a **mid-range 6-core x86-64 desktop CPU with a 4 GB Direct3D 11 G
 
 | Component / Mode | Observed Measurement | Notes |
 | :--- | :--- | :--- |
-| **CLI (`velox-overlay.exe`, Ultra-Lite)** | **14.8 MB** idle / **16.1–16.2 MB** active | Measured via `K32GetProcessMemoryInfo` (zero WebView) |
-| **Desktop App (`velox-desktop.exe`, Tauri v2)** | **~30–44 MB** native host *(WebView2 destroyed on close-to-tray)* | Closing settings destroys `msedgewebview2.exe` child RAM completely |
-| **Offline ONNX (`--mode offline`, EN → TR)** | **255–591 ms**/sentence → **0.1 MB** after idle unload | `opus-mt-tc-big-en-tr` INT8 + merged Q4 |
+| **CLI (`velox-overlay.exe`, Ultra-Lite)** | **14.3–14.8 MB** idle / **16.1–16.2 MB** active | Measured via `K32GetProcessMemoryInfo` (zero WebView) |
+| **Desktop App (`velox-desktop.exe`, Tauri v2)** | **~29–44 MB** native host *(WebView2 destroyed on tray)* | Closing settings destroys `msedgewebview2.exe` RAM completely |
+| **Offline ONNX NMT (`--mode offline`, EN → TR)** | **255–591 ms**/sentence → **0.1 MB** after idle unload | `opus-mt-tc-big-en-tr` INT8 + merged Q4 (SHA-256 pinned) |
+| **Local Live Audio (`WASAPI + Whisper-Tiny ONNX`)** | **100% local** 16 kHz VAD + 80-mel FFT → 20s idle unload | `whisper-tiny-ONNX` INT8 + merged Q4 (~98 MB, SHA-256 pinned) |
 | **L1 `xxh3_64` LRU Cache Hit (scroll-back)** | **< 0.01 ms** | Whitespace-normalized key matching |
-| **Built-in OCR Engines** | **WinRT:** 11–15 ms • **PP-OCRv5 ONNX** • **MangaOCR ViT+BERT** | Selectable in *Languages & OCR (Diller & OCR)* (WinRT default, 0 extra RAM) |
-| **Cinema / Game Subtitle Mode (`Ctrl+Alt+G`)** | **200 ms** subtitle cadence / **0.0%** HLSL flow GPU | Lower-band ROI or custom `Ctrl+Alt+S` box + `HWND_TOPMOST` lock |
+| **Built-in OCR Engines** | **WinRT:** 11–15 ms • **PP-OCRv5 ONNX** • **MangaOCR ViT+BERT** | Selectable in *Languages & OCR (Diller & OCR)* |
+| **Cinema / Game Subtitle Mode (`Ctrl+Alt+G`)** | **200 ms** subtitle cadence / **0.0%** HLSL flow GPU | Lower-band ROI or custom region + `HWND_TOPMOST` lock |
 | **HLSL Optical Flow (`CS_BlockMatchFlow`)** | **Exact `-32.0 px`** recovery (`81.6%` consensus) | 1280×720 synthetic scroll test on D3D11 GPU |
-| **DirectComposition Overlay Render** | **8–10.5 ms** first frame / **0.0% GPU** idle | 1920×1080 premultiplied alpha + `WDA_EXCLUDEFROMCAPTURE` |
+| **DirectComposition Overlay Sync** | **24 VSync frames + `Commit()` in 130 ms** / **0.0% idle** | 1920×1080 premultiplied alpha + `WDA_EXCLUDEFROMCAPTURE` |
+| **Manga/Webtoon Long Turkish Auto-Fit** | **4/4 narrow/corner bubbles `fits=true` (0 clipping)** | Verified via live Windows DirectWrite `DWRITE_TEXT_METRICS` |
 
 ---
 
 ## Privacy & Security Architecture
 
 - **Zero Telemetry & Zero Analytics:** No crash reporters, no usage beacons, no account sign-in, and no background updater.
+- **100% Local Audio & Screen Capture:** Screen frames stay in local GPU VRAM/RAM and WASAPI loopback audio stays strictly inside local RAM for local Whisper ONNX transcription — **never uploaded anywhere**.
 - **Transparent Network Behavior by Mode:**
-  - **`Ultra-Lite` (Default):** Sends **only** detected OCR text strings (never screenshots or images) over HTTPS to Google Translate's public endpoint (`translate.googleapis.com`) via batched keep-alive requests; repeated lines resolve locally from the `xxh3_64` cache with zero network traffic.
+  - **`Ultra-Lite` (Default):** Sends **only** detected text strings (never screenshots or audio) over HTTPS to Google Translate's public endpoint (`translate.googleapis.com`) via batched keep-alive requests; repeated lines resolve locally from the `xxh3_64` cache with zero network traffic.
   - **`Offline` (`--mode offline`) & `BYOK Ollama`:** **100% local, zero outbound network traffic** once model weights are downloaded.
-  - **`BYOK` (DeepL / Gemini / OpenAI):** Sends OCR text + rolling context directly to your chosen provider using your own key stored locally in `%LOCALAPPDATA%\velox-overlay\secrets.json` (never echoed back over IPC).
-- **Hardened Tauri v2 Desktop Shell & WebView2 Memory Hygiene:** Ships with a strict Content Security Policy (`default-src 'self'; object-src 'none'`), `withGlobalTauri: false`, typed input-validated IPC commands, and least-privilege capabilities (`core:default` only). Closing the Control Center window to tray **destroys the WebView2 instance** completely (reclaiming `msedgewebview2.exe` RAM) while keeping the native Rust overlay running; clicking the tray icon recreates the UI on demand.
-- **SHA-256 Verified Atomic Asset Downloads:** Model weights download to temporary `.part` files with **streaming SHA-256 verification** (pinned SHA-256 digests for core offline NMT ONNX files and Hugging Face LFS `X-Linked-Etag` SHA-256 verification for OCR packs) before atomic rename into `%LOCALAPPDATA%\velox-overlay\`.
+  - **`BYOK` (DeepL / Gemini / OpenAI):** Sends detected text + rolling context directly to your chosen provider using your own key stored locally in `%LOCALAPPDATA%\velox-overlay\secrets.json` (write-only; never echoed back over IPC).
+- **Hardened Tauri v2 Shell & WebView2 Memory Hygiene:** Strict Content Security Policy (`default-src 'self'; object-src 'none'`), `withGlobalTauri: false`, typed input-validated IPC commands, and least-privilege capabilities (`core:default` only). Closing Settings to tray **destroys WebView2** completely while keeping the native Rust overlay running; clicking the tray icon recreates the UI on demand.
+- **SHA-256 Verified Atomic Asset Downloads:** Every downloaded ONNX model writes to a temporary `.part` file and verifies **streaming SHA-256** (pinned digests for Offline NMT and Whisper-Tiny ONNX, plus Hugging Face LFS `X-Linked-Etag` SHA-256 for PP-OCRv5 & MangaOCR) before atomic rename into `%LOCALAPPDATA%\velox-overlay\`.
 
 ---
 
 ## Configuration (`config.json`)
 
-Settings changed in the Desktop Control Center are automatically saved to `%LOCALAPPDATA%\velox-overlay\config.json` (and can also be edited manually):
+Settings changed in the Desktop Control Center are automatically saved to `%LOCALAPPDATA%\velox-overlay\config.json`:
 
 ```json
 {
@@ -122,14 +134,23 @@ Settings changed in the Desktop Control Center are automatically saved to `%LOCA
   "target_lang": "tr",
   "ui_lang": "tr",
   "subtitle_mode": false,
+  "audio_caption_mode": false,
   "manga_mode": false,
+  "hotkeys": {
+    "toggle": "Ctrl+Alt+T",
+    "region": "Ctrl+Alt+S",
+    "subtitle": "Ctrl+Alt+G",
+    "audio": "Ctrl+Alt+A",
+    "pause": "Ctrl+Alt+P",
+    "rescan": "Ctrl+Alt+R",
+    "quit": "Ctrl+Alt+Q"
+  },
+  "target_fps": 60,
   "settle_delay_ms": 95,
   "idle_unload_secs": 20,
   "enable_gpu_optical_flow": true,
   "low_impact_scheduling": true,
-  "mask_opacity": 0.95,
-  "min_font_size": 9.5,
-  "max_font_size": 42.0
+  "mask_opacity": 0.95
 }
 ```
 
@@ -137,9 +158,9 @@ Settings changed in the Desktop Control Center are automatically saved to `%LOCA
 
 ## Quick Start
 
-### 1. Download Prebuilt Binaries (No Rust Required)
+### 1. Download Prebuilt Windows Installer or Portable Binary (No Rust Required)
 
-Download the latest SHA-256 checksum-verified Windows release (`velox-desktop.exe` GUI + `velox-overlay.exe` standalone CLI + `SHA256SUMS.txt`) directly from **[GitHub Releases](../../releases)** and run immediately—no Rust or Node.js installation needed.
+Download the latest SHA-256 checksum-verified Windows release (**NSIS Setup `.exe` / `.msi` installer**, portable `velox-desktop-windows-x64.exe` GUI, standalone `velox-overlay-cli-windows-x64.exe`, and `SHA256SUMS.txt`) directly from **[GitHub Releases](../../releases)** and run immediately—no Rust or Node.js required.
 
 ### 2. Or Build from Source (Windows 10 2004+ / Windows 11, Rust 2024, Node 20+)
 
@@ -169,19 +190,19 @@ You can also view installed OCR packs and copy one-click PowerShell install comm
 ### 4. Run
 
 ```powershell
-# Recommended: Launch the modern Tauri v2 Desktop Control Center
+# Recommended: Launch the modern 4-tab Tauri v2 Desktop Control Center
 .\target\release\velox-desktop.exe
 
 # Or run the standalone ~16 MB headless CLI / tray overlay
 .\target\release\velox-overlay.exe
 
-# Fullscreen Games & Movies (200 ms Subtitle Band Mode)
+# Fullscreen Games & Movies (200 ms Subtitle Band) + Live Local Audio Captions
 .\target\release\velox-overlay.exe --subtitle-mode --from en --to tr
+.\target\release\velox-overlay.exe --audio-captions --from en --to tr
 
 # Multi-language (any-to-any across 20 languages) & offline CLI flags
 .\target\release\velox-overlay.exe --from ja --to en
 .\target\release\velox-overlay.exe --from en --to de
-.\target\release\velox-overlay.exe --from ja --to tr
 .\target\release\velox-overlay.exe --mode offline --from en --to tr
 .\target\release\velox-overlay.exe --translate --from de --to tr "Einstellungen und Anzeigeoptionen"
 .\target\release\velox-overlay.exe --check-env
@@ -189,15 +210,16 @@ You can also view installed OCR packs and copy one-click PowerShell install comm
 
 ---
 
-## Global Hotkeys
+## Global Hotkeys (Fully Customizable in Settings)
 
-All defaults use conflict-free **`Ctrl + Alt + Key`** combinations (intentionally avoiding bare `Alt + R` which conflicts with NVIDIA App / GeForce Experience and AMD Adrenalin overlays, and bare `Alt + Letter` menu accelerators):
+All defaults use conflict-free **`Ctrl + Alt + Key`** combinations (avoiding NVIDIA App / GeForce Experience and AMD Adrenalin `Alt + R` clashes), and every binding can be recorded/rebound directly inside **Settings & Hotkeys (Ayarlar & Kısayollar)**:
 
-| Hotkey | Action |
+| Default Hotkey | Action |
 | :--- | :--- |
 | `Ctrl + Alt + T` | Toggle overlay visibility on / off |
-| `Ctrl + Alt + S` | Interactive region-select capture (lock to a manga panel, RPG dialogue box, or Live Captions bar) |
+| `Ctrl + Alt + S` | Interactive region-select capture (lock to a manga panel, RPG dialogue box, or caption bar) |
 | `Ctrl + Alt + G` | Toggle **Cinema & Game Subtitle Mode** (200 ms subtitle band + camera-motion immunity) |
+| `Ctrl + Alt + A` | Toggle **Live System Audio Captions** (100% local WASAPI Loopback + Whisper-Tiny ONNX) |
 | `Ctrl + Alt + P` | Pause / resume screen tracking |
 | `Ctrl + Alt + R` | Force immediate full-screen rescan |
 | `Ctrl + Alt + Q` | Stop active overlay engine |
@@ -206,12 +228,14 @@ All defaults use conflict-free **`Ctrl + Alt + Key`** combinations (intentionall
 
 ## Current Limitations (Honest Trade-Offs)
 
-- **Exclusive Fullscreen Games & Hardware-DRM Video:** True exclusive fullscreen (non-borderless) games and hardware-DRM streams (Widevine L1 / PlayReady) block standard Windows desktop capture by OS design. Switch games to **Borderless Windowed** mode (and disable browser hardware DRM / use standard players) for seamless `HWND_TOPMOST` overlay translation.
-- **Stylized Fonts & OCR Speed Trade-Off:** Default **WinRT OCR** is the fastest (~11–15 ms, 0 MB extra RAM) for UI, web, PDFs, and crisp subtitles. For stylized game fonts, vertical Japanese manga, or dense furigana, switch to the built-in **PaddleOCR PP-OCRv5 ONNX** or **MangaOCR ViT+BERT ONNX** backends inside *Languages & OCR (Diller & OCR)* (higher CPU latency and ~111 MB one-time model download).
-- **Windows Only:** Relies deeply on Win32 `WDA_EXCLUDEFROMCAPTURE`, DXGI Desktop Duplication, D3D11 HLSL, DirectComposition, and WinRT OCR (Windows 10 build 19041+ / Windows 11).
+- **Exclusive Fullscreen Games & Hardware-DRM Video:** True exclusive fullscreen (non-borderless) games and hardware-DRM streams (Widevine L1 / PlayReady) block standard Windows desktop capture by OS design. Switch games to **Borderless Windowed** mode for seamless `HWND_TOPMOST` overlay translation — or use **Live System Audio Captions (`Ctrl + Alt + A`)** which captures audio via WASAPI independently of video DRM.
+- **Stylized Fonts & OCR Speed Trade-Off:** Default **WinRT OCR** is the fastest (~11–15 ms, 0 MB extra RAM) for UI, web, PDFs, and crisp subtitles. For stylized game fonts, vertical Japanese manga, or dense furigana, switch to the built-in **PaddleOCR PP-OCRv5 ONNX** or **MangaOCR ViT+BERT ONNX** backends inside *Languages & OCR (Diller & OCR)* (higher CPU latency and one-time model download).
+- **Windows Only:** Relies deeply on Win32 `WDA_EXCLUDEFROMCAPTURE`, DXGI Desktop Duplication, D3D11 HLSL, DirectComposition, WASAPI Loopback, and WinRT OCR (Windows 10 build 19041+ / Windows 11).
 
 ---
 
-## License
+## Contributing & License
+
+Contributions and PRs are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md) for architecture notes, unsafe FFI safety conventions, and local test commands.
 
 Released under the [MIT License](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for full release history.

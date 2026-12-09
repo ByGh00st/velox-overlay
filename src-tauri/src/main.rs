@@ -198,6 +198,21 @@ async fn download_manga_ocr(state: State<'_, ManagedController>) -> Result<Strin
 }
 
 #[tauri::command]
+async fn download_whisper_model(state: State<'_, ManagedController>) -> Result<String, String> {
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.download_whisper_model().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("whisper download join error: {e}"))?
+}
+
+#[tauri::command]
+fn set_autostart(state: State<'_, ManagedController>, enabled: bool) -> Result<bool, String> {
+    state.0.set_autostart(enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_monitors(state: State<'_, ManagedController>) -> Vec<MonitorDescriptor> {
     state.0.list_monitors()
 }
@@ -278,6 +293,7 @@ fn main() {
         .init();
 
     let controller = Arc::new(OverlayController::new());
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
     let explicit_quit = Arc::new(AtomicBool::new(false));
     let quit_flag_menu = Arc::clone(&explicit_quit);
     let quit_flag_run = Arc::clone(&explicit_quit);
@@ -363,6 +379,16 @@ fn main() {
                 })
                 .build(app)?;
 
+            // When launched via Windows Startup (`--minimized`), immediately start the live
+            // overlay and close the initial WebView2 settings window so RAM stays minimal in tray.
+            if start_minimized {
+                let ctrl = app.state::<ManagedController>();
+                let _ = ctrl.0.start();
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.close();
+                }
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -379,6 +405,8 @@ fn main() {
             download_offline_model,
             download_paddle_ocr,
             download_manga_ocr,
+            download_whisper_model,
+            set_autostart,
             get_monitors,
             select_capture_region,
             clear_capture_region,

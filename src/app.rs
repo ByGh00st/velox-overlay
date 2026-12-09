@@ -15,6 +15,8 @@ use windows::Win32::System::Threading::{
     THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, ThreadPowerThrottling,
 };
 
+use crate::audio::wasapi::run_wasapi_loopback_capture;
+use crate::audio::whisper_onnx::{WhisperModelPaths, WhisperOnnxRecognizer};
 use crate::cache::TranslationCache;
 use crate::capture::dxgi::DxgiDuplicator;
 use crate::capture::gpu_flow::GpuFlowEngine;
@@ -22,6 +24,7 @@ use crate::capture::tracker::{ScanDecision, ScrollTracker};
 use crate::capture::win_event::WinEventMotionMonitor;
 use crate::config::{AppConfig, OcrEngineMode, TranslatorMode};
 use crate::error::AppError;
+use crate::hotkeys::parse_hotkey_string;
 use crate::lang::{
     dwrite_locale_for_target, is_offline_pair_supported, is_rtl_language, recommended_ocr_tag,
 };
@@ -60,6 +63,7 @@ pub struct OverlayControlSignals {
     pub enabled: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
     pub subtitle_mode: Arc<AtomicBool>,
+    pub audio_caption_mode: Arc<AtomicBool>,
     pub force_rescan: Arc<AtomicBool>,
     pub active_region: Arc<RwLock<Option<RectF>>>,
     pub telemetry: Arc<TelemetryCounters>,
@@ -68,15 +72,17 @@ pub struct OverlayControlSignals {
     pub with_tray_icon: bool,
 }
 
-/// Runs the standalone CLI/tray 4-thread real-time screen translation overlay application.
+/// Runs the standalone CLI/tray real-time screen & audio translation overlay application.
 pub fn run_overlay_app(cfg: AppConfig) -> Result<(), AppError> {
     let initial_region = cfg.capture_region.map(|r| r.to_rect_f());
     let initial_subtitle = cfg.subtitle_mode;
+    let initial_audio = cfg.audio_caption_mode;
     let signals = OverlayControlSignals {
         running: Arc::new(AtomicBool::new(true)),
         enabled: Arc::new(AtomicBool::new(true)),
         paused: Arc::new(AtomicBool::new(false)),
         subtitle_mode: Arc::new(AtomicBool::new(initial_subtitle)),
+        audio_caption_mode: Arc::new(AtomicBool::new(initial_audio)),
         force_rescan: Arc::new(AtomicBool::new(false)),
         active_region: Arc::new(RwLock::new(initial_region)),
         telemetry: Arc::new(TelemetryCounters::default()),
@@ -100,6 +106,7 @@ pub fn run_overlay_with_signals(
     let enabled = signals.enabled;
     let paused = signals.paused;
     let subtitle_mode = signals.subtitle_mode;
+    let audio_caption_mode = signals.audio_caption_mode;
     let force_rescan = signals.force_rescan;
     let active_region = signals.active_region;
     let telemetry = signals.telemetry;
@@ -107,7 +114,8 @@ pub fn run_overlay_with_signals(
     let active_engine = signals.active_engine;
     let scene_slot: Arc<RwLock<Arc<OverlayScene>>> =
         Arc::new(RwLock::new(Arc::new(OverlayScene::default())));
-    // Instant sub-millisecond Condvar wakeup from capture thread to DirectComposition render thread
+    let audio_caption_slot: Arc<RwLock<Option<TrackedBlock>>> = Arc::new(RwLock::new(None));
+    // Instant sub-millisecond Condvar wakeup from capture/audio thread to DirectComposition render thread
     // enabling true 60 / 120 / 144 FPS scroll lock with 0.0% idle CPU/GPU overhead.
     let render_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
 
@@ -126,23 +134,40 @@ pub fn run_overlay_with_signals(
         dwrite_locale_for_target(&cfg.target_lang),
         is_rtl_language(&cfg.target_lang),
         &cfg.ui_lang,
+        &cfg.hotkeys.pause,
     )?;
 
     // -----------------------------------------------------------------------
-    // 2. Conflict-Free Global Hotkeys (Ctrl+Alt+T/S/G/P/R/Q — avoids NVIDIA/AMD Alt+R clash)
+    // 2. Customizable Global Hotkeys (defaults: conflict-free Ctrl+Alt+T/S/G/A/P/R/Q)
     // -----------------------------------------------------------------------
     let hotkey_manager = GlobalHotKeyManager::new()
         .map_err(|e| AppError::Config(format!("failed to initialize global hotkeys: {e}")))?;
 
     let ctrl_alt = Some(Modifiers::CONTROL | Modifiers::ALT);
-    let hk_toggle = HotKey::new(ctrl_alt, Code::KeyT);
-    let hk_pause = HotKey::new(ctrl_alt, Code::KeyP);
-    let hk_rescan = HotKey::new(ctrl_alt, Code::KeyR);
-    let hk_region = HotKey::new(ctrl_alt, Code::KeyS);
-    let hk_subtitle = HotKey::new(ctrl_alt, Code::KeyG);
-    let hk_quit = HotKey::new(ctrl_alt, Code::KeyQ);
+    let hk_toggle = parse_hotkey_string(&cfg.hotkeys.toggle)
+        .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyT));
+    let hk_pause = parse_hotkey_string(&cfg.hotkeys.pause)
+        .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyP));
+    let hk_rescan = parse_hotkey_string(&cfg.hotkeys.rescan)
+        .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyR));
+    let hk_region = parse_hotkey_string(&cfg.hotkeys.region)
+        .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyS));
+    let hk_subtitle = parse_hotkey_string(&cfg.hotkeys.subtitle)
+        .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyG));
+    let hk_audio = parse_hotkey_string(&cfg.hotkeys.audio)
+        .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyA));
+    let hk_quit = parse_hotkey_string(&cfg.hotkeys.quit)
+        .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyQ));
 
-    for hk in [hk_toggle, hk_pause, hk_rescan, hk_region, hk_subtitle, hk_quit] {
+    for hk in [
+        hk_toggle,
+        hk_pause,
+        hk_rescan,
+        hk_region,
+        hk_subtitle,
+        hk_audio,
+        hk_quit,
+    ] {
         if let Err(e) = hotkey_manager.register(hk) {
             tracing::warn!(hotkey = ?hk, error = %e, "could not register global hotkey");
         }
@@ -152,22 +177,46 @@ pub fn run_overlay_with_signals(
     // 3. Optional System Tray Icon & Menu (enabled in standalone CLI mode)
     // -----------------------------------------------------------------------
     let tray_bundle = if signals.with_tray_icon {
-        Some(build_tray_icon(&cfg.source_lang, &cfg.target_lang, &cfg.ui_lang)?)
+        Some(build_tray_icon(
+            &cfg.source_lang,
+            &cfg.target_lang,
+            &cfg.ui_lang,
+            &cfg.hotkeys,
+        )?)
     } else {
         None
     };
 
     // -----------------------------------------------------------------------
-    // 4. Bounded Channels between Capture/Tracker Thread and OCR+NMT Worker
+    // 4. Bounded Channels between Capture/Audio Threads and OCR+NMT Worker
     // -----------------------------------------------------------------------
     let (job_tx, job_rx): (Sender<ScanJob>, Receiver<ScanJob>) = bounded(1);
     let (res_tx, res_rx): (Sender<ScanResult>, Receiver<ScanResult>) = bounded(2);
+    let (audio_tx, audio_rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = bounded(2);
     let ocr_busy = Arc::new(AtomicBool::new(false));
 
-    // Spawn Thread 3: Async OCR + Translation Worker.
+    // Optional Thread 5: 100% Local WASAPI System Audio Loopback Capture (zero CPU when inactive).
+    let wasapi_handle = {
+        let running_a = Arc::clone(&running);
+        let audio_active = Arc::clone(&audio_caption_mode);
+        let tx_a = audio_tx;
+        thread::Builder::new()
+            .name("velox-wasapi-loopback".to_string())
+            .spawn(move || {
+                if let Err(err) = run_wasapi_loopback_capture(running_a, audio_active, tx_a) {
+                    tracing::warn!(error = %err, "WASAPI loopback audio capture unavailable");
+                }
+            })
+            .ok()
+    };
+
+    // Spawn Thread 3: Async OCR + Whisper Audio STT + Translation Worker.
     let worker_handle = {
         let cfg_w = cfg.clone();
         let running_w = Arc::clone(&running);
+        let audio_mode_w = Arc::clone(&audio_caption_mode);
+        let audio_slot_w = Arc::clone(&audio_caption_slot);
+        let wake_w = Arc::clone(&render_wake);
         let ocr_busy_w = Arc::clone(&ocr_busy);
         let telemetry_w = Arc::clone(&telemetry);
         let active_ocr_w = Arc::clone(&active_ocr_lang);
@@ -178,12 +227,18 @@ pub fn run_overlay_with_signals(
                 ocr_nmt_worker_loop(
                     cfg_w,
                     running_w,
+                    audio_mode_w,
+                    audio_slot_w,
+                    wake_w,
                     ocr_busy_w,
                     telemetry_w,
                     active_ocr_w,
                     active_eng_w,
                     job_rx,
+                    audio_rx,
                     res_tx,
+                    win_w,
+                    win_h,
                     start_instant,
                 );
             })
@@ -284,7 +339,18 @@ pub fn run_overlay_with_signals(
                 force_rescan.store(true, Ordering::Release);
                 tracing::info!(
                     subtitle_mode = next,
-                    "cinema & game subtitle mode toggled (Ctrl+Alt+G)"
+                    "cinema & game subtitle mode toggled"
+                );
+            } else if ev.id == hk_audio.id() {
+                let next = !audio_caption_mode.load(Ordering::Acquire);
+                audio_caption_mode.store(next, Ordering::Release);
+                if !next {
+                    *audio_caption_slot.write() = None;
+                }
+                last_rendered_gen = u64::MAX;
+                tracing::info!(
+                    audio_caption_mode = next,
+                    "live WASAPI audio captions toggled"
                 );
             } else if ev.id == hk_region.id() {
                 let mon_idx = cfg.monitor_index;
@@ -326,17 +392,32 @@ pub fn run_overlay_with_signals(
             }
         }
 
-        // Event-driven dirty check: ONLY draw & Present() when coordinates/text changed
-        // or a short fade-in animation is actively finishing -> 0.0% GPU usage when idle!
+        // Event-driven dirty check: ONLY draw & Present() when coordinates/text changed,
+        // a live audio caption arrived/expired, or a short fade-in animation is finishing -> 0.0% idle GPU!
         let now = now_ms();
-        let scene = Arc::clone(&scene_slot.read());
-        let any_fading = scene.enabled
-            && scene
+        let base_scene = Arc::clone(&scene_slot.read());
+        let live_audio_block = {
+            let guard = audio_caption_slot.read();
+            guard.as_ref().and_then(|b| {
+                if now.saturating_sub(b.last_seen_ms) <= 5_500 {
+                    Some(b.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        let audio_gen_tag = live_audio_block.as_ref().map_or(0u64, |b| b.id ^ b.last_seen_ms);
+        let composite_gen = base_scene.generation.wrapping_mul(31).wrapping_add(audio_gen_tag);
+        let any_fading = base_scene.enabled
+            && (base_scene
                 .blocks
                 .iter()
-                .any(|b| now.saturating_sub(b.created_at_ms) < cfg.fade_in_ms);
+                .any(|b| now.saturating_sub(b.created_at_ms) < cfg.fade_in_ms)
+                || live_audio_block
+                    .as_ref()
+                    .is_some_and(|b| now.saturating_sub(b.created_at_ms) < cfg.fade_in_ms));
 
-        if scene.generation != last_rendered_gen || any_fading {
+        if composite_gen != last_rendered_gen || any_fading {
             let since_last = last_present.elapsed();
             if since_last < min_frame_interval {
                 let wait_rem = min_frame_interval - since_last;
@@ -344,17 +425,24 @@ pub fn run_overlay_with_signals(
                 let mut g = lock.lock();
                 let _ = cvar.wait_for(&mut g, wait_rem);
             }
-            if let Err(err) = renderer.render(&scene, now_ms()) {
+            let render_res = if let Some(audio_blk) = live_audio_block {
+                let mut combined = (*base_scene).clone();
+                combined.blocks.push(audio_blk);
+                renderer.render(&combined, now_ms())
+            } else {
+                renderer.render(&base_scene, now_ms())
+            };
+            if let Err(err) = render_res {
                 tracing::error!(error = %err, "DirectComposition render error");
             }
             last_present = Instant::now();
-            last_rendered_gen = scene.generation;
+            last_rendered_gen = composite_gen;
             fps_frames += 1;
         } else {
             // Zero-CPU idle wait that wakes in < 0.05 ms on the very next 60/120/144 Hz scroll frame!
             let (lock, cvar) = &*render_wake;
             let mut g = lock.lock();
-            if *g == last_rendered_gen {
+            if *g == base_scene.generation {
                 let _ = cvar.wait_for(&mut g, Duration::from_millis(16));
             }
         }
@@ -372,6 +460,9 @@ pub fn run_overlay_with_signals(
     running.store(false, Ordering::Release);
     let _ = capture_handle.join();
     let _ = worker_handle.join();
+    if let Some(h) = wasapi_handle {
+        let _ = h.join();
+    }
     tracing::info!("velox-overlay exited cleanly");
     Ok(())
 }
@@ -674,12 +765,18 @@ fn publish_scene(
 fn ocr_nmt_worker_loop(
     cfg: AppConfig,
     running: Arc<AtomicBool>,
+    audio_caption_mode: Arc<AtomicBool>,
+    audio_caption_slot: Arc<RwLock<Option<TrackedBlock>>>,
+    render_wake: Arc<(Mutex<u64>, Condvar)>,
     ocr_busy: Arc<AtomicBool>,
     telemetry: Arc<TelemetryCounters>,
     active_ocr_lang: Arc<RwLock<String>>,
     active_engine: Arc<RwLock<String>>,
     job_rx: Receiver<ScanJob>,
+    audio_rx: Receiver<Vec<f32>>,
     res_tx: Sender<ScanResult>,
+    win_w: u32,
+    win_h: u32,
     start_instant: Instant,
 ) {
     if cfg.low_impact_scheduling {
@@ -785,21 +882,78 @@ fn ocr_nmt_worker_loop(
     let cache = Arc::new(TranslationCache::new(cfg.cache_capacity));
     let translator = CachedTranslator::new(active_backend, cache, Arc::clone(&telemetry));
     let idle_unload = Duration::from_secs(cfg.idle_unload_secs);
+    let mut whisper_recognizer: Option<WhisperOnnxRecognizer> = None;
+    let mut audio_caption_seq = 900_000u64;
 
     tracing::info!(
         ocr_lang = ocr.language_tag(),
         mode = ?cfg.translator_mode,
         idle_unload_secs = cfg.idle_unload_secs,
-        "OCR + Low-RAM translation worker ready"
+        "OCR + Audio Whisper + Low-RAM translation worker ready"
     );
 
     while running.load(Ordering::Acquire) {
-        let job = match job_rx.recv_timeout(Duration::from_millis(250)) {
+        // Priority check: drain any freshly completed WASAPI speech utterance for live audio captions.
+        if audio_caption_mode.load(Ordering::Acquire)
+            && let Ok(utterance_16k) = audio_rx.try_recv()
+        {
+            if whisper_recognizer.is_none()
+                && WhisperModelPaths::from_dir(&cfg.audio_model_dir).is_ready()
+            {
+                match WhisperOnnxRecognizer::load(&cfg.audio_model_dir, false, cfg.nmt_intra_threads) {
+                    Ok(w) => whisper_recognizer = Some(w),
+                    Err(err) => tracing::warn!(error = %err, "failed to load Whisper ONNX recognizer"),
+                }
+            }
+            if let Some(ref recognizer) = whisper_recognizer {
+                match recognizer.transcribe_16k(&utterance_16k, &cfg.source_lang) {
+                    Ok(spoken) if !spoken.trim().is_empty() => {
+                        if let Ok(translated_vec) =
+                            translator.translate_batch_cached(std::slice::from_ref(&spoken))
+                            && let Some(tr) = translated_vec.into_iter().next()
+                            && !tr.trim().is_empty()
+                        {
+                            let now_ms = start_instant.elapsed().as_millis() as u64;
+                            audio_caption_seq = audio_caption_seq.wrapping_add(1);
+                            let cap_w = (win_w as f32 * 0.72).clamp(320.0, 1280.0);
+                            let cap_h = (win_h as f32 * 0.085).clamp(52.0, 96.0);
+                            let cap_x = ((win_w as f32 - cap_w) * 0.5).max(8.0);
+                            let cap_y = (win_h as f32 * 0.85).min(win_h as f32 - cap_h - 16.0).max(8.0);
+                            let (src_hash, norm) = TranslationCache::hash_text(&spoken);
+                            *audio_caption_slot.write() = Some(TrackedBlock {
+                                id: audio_caption_seq,
+                                rect: RectF::new(cap_x, cap_y, cap_w, cap_h),
+                                source_hash: src_hash,
+                                source_text: norm,
+                                translated_text: tr,
+                                bg_color: RgbaColor::new(0.04, 0.05, 0.08, cfg.mask_opacity),
+                                fg_color: RgbaColor::LIGHT_TEXT,
+                                avg_line_height: 24.0,
+                                created_at_ms: now_ms,
+                                last_seen_ms: now_ms,
+                                hwnd: 0,
+                            });
+                            let (lock, cvar) = &*render_wake;
+                            let mut g = lock.lock();
+                            *g = g.wrapping_add(1);
+                            cvar.notify_one();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(error = %err, "Whisper audio transcription failed"),
+                }
+            }
+        }
+
+        let job = match job_rx.recv_timeout(Duration::from_millis(120)) {
             Ok(j) => j,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 // Reclaim ONNX RAM completely while user reads or scrolls cached text!
                 if let Some(ref local) = offline_translator {
                     local.maybe_unload_if_idle(idle_unload);
+                }
+                if let Some(ref w) = whisper_recognizer {
+                    w.maybe_unload_if_idle(idle_unload);
                 }
                 continue;
             }
@@ -898,6 +1052,7 @@ fn build_tray_icon(
     source_lang: &str,
     target_lang: &str,
     ui_lang: &str,
+    hotkeys: &crate::hotkeys::HotkeyConfig,
 ) -> Result<
     (
         TrayIcon,
@@ -912,36 +1067,36 @@ fn build_tray_icon(
     let menu = Menu::new();
     let item_toggle = MenuItem::new(
         if is_en {
-            "Toggle Overlay (Ctrl+Alt+T)"
+            format!("Toggle Overlay ({})", hotkeys.toggle)
         } else {
-            "Aç / Kapat (Ctrl+Alt+T)"
+            format!("Aç / Kapat ({})", hotkeys.toggle)
         },
         true,
         None,
     );
     let item_pause = MenuItem::new(
         if is_en {
-            "Pause / Resume (Ctrl+Alt+P)"
+            format!("Pause / Resume ({})", hotkeys.pause)
         } else {
-            "Duraklat / Devam Et (Ctrl+Alt+P)"
+            format!("Duraklat / Devam Et ({})", hotkeys.pause)
         },
         true,
         None,
     );
     let item_rescan = MenuItem::new(
         if is_en {
-            "Force Rescan (Ctrl+Alt+R)"
+            format!("Force Rescan ({})", hotkeys.rescan)
         } else {
-            "Ekranı Yeniden Tara (Ctrl+Alt+R)"
+            format!("Ekranı Yeniden Tara ({})", hotkeys.rescan)
         },
         true,
         None,
     );
     let item_quit = MenuItem::new(
         if is_en {
-            "Quit (Ctrl+Alt+Q)"
+            format!("Quit ({})", hotkeys.quit)
         } else {
-            "Çıkış (Ctrl+Alt+Q)"
+            format!("Çıkış ({})", hotkeys.quit)
         },
         true,
         None,

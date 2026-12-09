@@ -1,9 +1,12 @@
 pub mod app;
+pub mod audio;
+pub mod autostart;
 pub mod cache;
 pub mod capture;
 pub mod config;
 pub mod controller;
 pub mod error;
+pub mod hotkeys;
 pub mod lang;
 pub mod ocr;
 pub mod overlay;

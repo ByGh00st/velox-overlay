@@ -49,6 +49,9 @@ export const veloxApi = {
     call<string>("download_offline_model"),
   downloadPaddleOcr: (): Promise<string> => call<string>("download_paddle_ocr"),
   downloadMangaOcr: (): Promise<string> => call<string>("download_manga_ocr"),
+  downloadWhisperModel: (): Promise<string> => call<string>("download_whisper_model"),
+  setAutostart: (enabled: boolean): Promise<boolean> =>
+    call<boolean>("set_autostart", { enabled }),
   getMonitors: (): Promise<MonitorDescriptor[]> =>
     call<MonitorDescriptor[]>("get_monitors"),
   selectCaptureRegion: (): Promise<CaptureRegion | null> =>

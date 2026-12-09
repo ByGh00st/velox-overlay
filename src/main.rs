@@ -48,6 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if args[i] == "--subtitle-mode" || args[i] == "--game-mode" {
             cfg.subtitle_mode = true;
             i += 1;
+        } else if args[i] == "--audio-captions" || args[i] == "--whisper" {
+            cfg.audio_caption_mode = true;
+            i += 1;
         } else {
             positional.push(args[i].clone());
             i += 1;
@@ -68,11 +71,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                  MODES:\n\
                    ultra-lite       Default. < 25 MB RAM always, 0% CPU burst, 0 FPS game impact (20 languages)\n\
                    offline          100% internet-free local ONNX model (EN->TR) with 20s idle RAM auto-unload\n\
-                   --subtitle-mode  Fast 200ms Cinema & Fullscreen Game subtitle band mode\n\n\
-                 HOTKEYS (Conflict-Free Ctrl+Alt):\n\
+                   --subtitle-mode   Fast 200ms Cinema & Fullscreen Game subtitle band mode\n\
+                   --audio-captions  100% local WASAPI Loopback + Whisper-Tiny ONNX live speech captions\n\n\
+                 HOTKEYS (Customizable, Default Conflict-Free Ctrl+Alt):\n\
                    Ctrl+Alt+T  Toggle overlay visibility\n\
                    Ctrl+Alt+S  Interactive region-select capture\n\
                    Ctrl+Alt+G  Toggle Cinema & Game Subtitle Mode\n\
+                   Ctrl+Alt+A  Toggle Live System Audio Captions (WASAPI + Whisper)\n\
                    Ctrl+Alt+P  Pause / resume tracking\n\
                    Ctrl+Alt+R  Force immediate full-screen rescan\n\
                    Ctrl+Alt+Q  Quit application",

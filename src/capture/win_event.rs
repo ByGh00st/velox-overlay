@@ -25,8 +25,19 @@ pub struct WinEventMotionMonitor {
     running: Arc<AtomicBool>,
 }
 
+/// Resets process-global foreground motion state so Stop -> Start restarts never carry a
+/// stale 1-frame jump delta from a previous overlay session.
+fn reset_motion_state() {
+    ACCUM_DX.store(0, Ordering::Release);
+    ACCUM_DY.store(0, Ordering::Release);
+    LAST_HWND.store(0, Ordering::Release);
+    LAST_X.store(i32::MIN, Ordering::Release);
+    LAST_Y.store(i32::MIN, Ordering::Release);
+}
+
 impl WinEventMotionMonitor {
     pub fn start(running: Arc<AtomicBool>) -> Self {
+        reset_motion_state();
         let (tx, rx) = crossbeam_channel::bounded::<u32>(1);
         let run_clone = Arc::clone(&running);
 
@@ -112,6 +123,7 @@ impl Drop for WinEventMotionMonitor {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        reset_motion_state();
     }
 }
 
@@ -154,5 +166,26 @@ unsafe extern "system" fn win_event_proc(
             ACCUM_DX.fetch_add(dx, Ordering::AcqRel);
             ACCUM_DY.fetch_add(dy, Ordering::AcqRel);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resets_motion_accumulators_on_restart() {
+        ACCUM_DX.store(42, Ordering::Release);
+        ACCUM_DY.store(-18, Ordering::Release);
+        LAST_HWND.store(1234, Ordering::Release);
+        LAST_X.store(500, Ordering::Release);
+        LAST_Y.store(300, Ordering::Release);
+
+        reset_motion_state();
+        assert_eq!(ACCUM_DX.load(Ordering::Acquire), 0);
+        assert_eq!(ACCUM_DY.load(Ordering::Acquire), 0);
+        assert_eq!(LAST_HWND.load(Ordering::Acquire), 0);
+        assert_eq!(LAST_X.load(Ordering::Acquire), i32::MIN);
+        assert_eq!(LAST_Y.load(Ordering::Acquire), i32::MIN);
     }
 }
