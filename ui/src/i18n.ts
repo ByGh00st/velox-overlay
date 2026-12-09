@@ -99,6 +99,36 @@ export interface UiStrings {
   hkQuit: string;
   clipboardError: string;
   keySavedNotice: string;
+  dlPaddleReady: (pack: string) => string;
+  dlPaddleBusy: string;
+  dlPaddleAction: (pack: string) => string;
+  dlMangaReady: string;
+  dlMangaBusy: string;
+  dlMangaAction: string;
+  dlOfflineReady: string;
+  dlOfflineBusy: string;
+  dlOfflineAction: string;
+  byokTitle: string;
+  byokOllamaBadge: string;
+  byokKeySavedBadge: (hint: string) => string;
+  byokKeyRequiredBadge: string;
+  byokProviderLabel: string;
+  byokOllamaOption: string;
+  byokModelLabel: string;
+  byokKeyLabel: string;
+  byokKeyExistingPlaceholder: (hint: string) => string;
+  byokKeyPlaceholder: string;
+  btnSaving: string;
+  btnSave: string;
+  byokContextLabel: string;
+  byokContextLines: (n: number) => string;
+  fps60Tag: string;
+  fps60Desc: string;
+  fps120Tag: string;
+  fps120Desc: string;
+  fps144Tag: string;
+  fps144Desc: string;
+  uiLangLabel: string;
 }
 
 const TR: UiStrings = {
@@ -211,6 +241,36 @@ const TR: UiStrings = {
   hkQuit: "Çeviri Motorunu Durdur",
   clipboardError: "Pano erişimi başarısız oldu; komutu manuel kopyalayabilirsiniz.",
   keySavedNotice: "Anahtar güvenli yerel depoya kaydedildi.",
+  dlPaddleReady: (pack) => `PP-OCRv5 (${pack}) Kurulu`,
+  dlPaddleBusy: "PP-OCRv5 İndiriliyor...",
+  dlPaddleAction: (pack) => `PP-OCRv5 (${pack}) İndir`,
+  dlMangaReady: "MangaOCR Furigana Kurulu",
+  dlMangaBusy: "MangaOCR İndiriliyor (~111 MB)...",
+  dlMangaAction: "MangaOCR Modelini İndir (~111 MB)",
+  dlOfflineReady: "Çevrimdışı EN→TR Hazır",
+  dlOfflineBusy: "Model İndiriliyor...",
+  dlOfflineAction: "Çevrimdışı EN→TR İndir",
+  byokTitle: "Bağlamlı BYOK Yapılandırması",
+  byokOllamaBadge: "Yerel Ollama (Anahtar Gerekmez)",
+  byokKeySavedBadge: (hint) => `Anahtar Kayıtlı (${hint})`,
+  byokKeyRequiredBadge: "API Anahtarı Gerekli",
+  byokProviderLabel: "Sağlayıcı",
+  byokOllamaOption: "Yerel Ollama (Ücretsiz & Offline)",
+  byokModelLabel: "Model Adı",
+  byokKeyLabel: "API Anahtarı (Yalnızca yerel secrets.json içine yazılır, arayüze geri okunmaz)",
+  byokKeyExistingPlaceholder: (hint) => `Mevcut anahtar: ${hint} (değiştirmek için yenisini yazın)`,
+  byokKeyPlaceholder: "API anahtarınızı yapıştırın...",
+  btnSaving: "Kaydediliyor...",
+  btnSave: "Kaydet",
+  byokContextLabel: "Diyalog Bağlam Penceresi (Manga/RPG Özne & Ton Hafızası)",
+  byokContextLines: (n) => `Son ${n} satır`,
+  fps60Tag: "Tasarruf",
+  fps60Desc: "Standart 60 Hz monitörler ve eski/dahili GPU sistemler için dengeli takip.",
+  fps120Tag: "Akıcı",
+  fps120Desc: "120 Hz ekranlarda yüksek akıcılıkla kaydırma kilidi.",
+  fps144Tag: "Ultra Akıcı",
+  fps144Desc: "144 Hz oyun monitörlerinde sıfır gecikmeli Condvar uyandırmalı takip.",
+  uiLangLabel: "Arayüz Dili",
 };
 
 const EN: UiStrings = {
@@ -323,6 +383,36 @@ const EN: UiStrings = {
   hkQuit: "Stop Overlay Engine",
   clipboardError: "Clipboard access failed; you can copy the command manually.",
   keySavedNotice: "API key saved securely to local store.",
+  dlPaddleReady: (pack) => `PP-OCRv5 (${pack}) Installed`,
+  dlPaddleBusy: "Downloading PP-OCRv5...",
+  dlPaddleAction: (pack) => `Download PP-OCRv5 (${pack})`,
+  dlMangaReady: "MangaOCR Furigana Installed",
+  dlMangaBusy: "Downloading MangaOCR (~111 MB)...",
+  dlMangaAction: "Download MangaOCR (~111 MB)",
+  dlOfflineReady: "Offline EN→TR Ready",
+  dlOfflineBusy: "Downloading Model...",
+  dlOfflineAction: "Download Offline EN→TR",
+  byokTitle: "Context-Aware BYOK Configuration",
+  byokOllamaBadge: "Local Ollama (No Key Required)",
+  byokKeySavedBadge: (hint) => `Key Saved (${hint})`,
+  byokKeyRequiredBadge: "API Key Required",
+  byokProviderLabel: "Provider",
+  byokOllamaOption: "Local Ollama (Free & Offline)",
+  byokModelLabel: "Model Name",
+  byokKeyLabel: "API Key (Write-only into local secrets.json; never echoed back over IPC)",
+  byokKeyExistingPlaceholder: (hint) => `Saved key: ${hint} (type a new key to replace)`,
+  byokKeyPlaceholder: "Paste your API key...",
+  btnSaving: "Saving...",
+  btnSave: "Save",
+  byokContextLabel: "Rolling Dialogue Context Window (Manga/RPG Pronoun & Tone Memory)",
+  byokContextLines: (n) => `Last ${n} lines`,
+  fps60Tag: "Balanced",
+  fps60Desc: "Balanced scroll tracking for 60 Hz monitors and integrated/older GPUs.",
+  fps120Tag: "Smooth",
+  fps120Desc: "High-fluidity scroll locking tuned for 120 Hz displays.",
+  fps144Tag: "Ultra Smooth",
+  fps144Desc: "Zero-latency Condvar-driven tracking for 144 Hz gaming monitors.",
+  uiLangLabel: "UI Language",
 };
 
 export function getUiStrings(lang: UiLang): UiStrings {

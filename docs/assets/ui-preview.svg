@@ -29,10 +29,15 @@
   <text x="38" y="179" fill="#4B5563" font-family="'Segoe UI', sans-serif" font-size="13" font-weight="500">Performans &amp; Ayarlar</text>
 
   <!-- Sidebar Status Footer -->
-  <line x1="14" y1="454" x2="202" y2="454" stroke="#E4E7EE"/>
-  <rect x="14" y="468" width="188" height="32" rx="8" fill="#F1F3F7"/>
-  <circle cx="30" cy="484" r="4.5" fill="#059669"/>
-  <text x="42" y="488" fill="#374151" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="500">Canlı Çeviri Aktif</text>
+  <line x1="14" y1="418" x2="202" y2="418" stroke="#E4E7EE"/>
+  <rect x="14" y="428" width="188" height="32" rx="8" fill="#F1F3F7"/>
+  <circle cx="30" cy="444" r="4.5" fill="#059669"/>
+  <text x="42" y="448" fill="#374151" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="500">Canlı Çeviri Aktif</text>
+  <!-- Segmented TR | EN UI Language Switcher -->
+  <rect x="14" y="468" width="188" height="32" rx="8" fill="#F1F3F7" stroke="#E4E7EE"/>
+  <rect x="17" y="471" width="90" height="26" rx="6" fill="#FFFFFF"/>
+  <text x="62" y="488" text-anchor="middle" fill="#2563EB" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="600">Türkçe</text>
+  <text x="155" y="488" text-anchor="middle" fill="#4B5563" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="600">English</text>
 
   <!-- Main Header -->
   <text x="246" y="42" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="20" font-weight="700">Genel Bakış</text>

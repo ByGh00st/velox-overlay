@@ -91,6 +91,10 @@ export default function App() {
     const saved = window.localStorage.getItem("velox-theme");
     return saved === "dark" ? "dark" : "light";
   });
+  const [localUiLang, setLocalUiLang] = useState<UiLang>(() => {
+    const saved = window.localStorage.getItem("velox-ui-lang");
+    return saved === "en" ? "en" : "tr";
+  });
 
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [status, setStatus] = useState<EngineStatus>(INITIAL_STATUS);
@@ -133,6 +137,7 @@ export default function App() {
       .then(([cfg, st, langs, mons]) => {
         if (!active) return;
         setConfig(cfg);
+        setLocalUiLang(cfg.ui_lang === "en" ? "en" : "tr");
         setStatus(st);
         setCatalog(langs);
         setMonitors(mons);
@@ -244,18 +249,35 @@ export default function App() {
     }
   }, [config, previewInput]);
 
-  const handleCopyOcrCmd = useCallback(async (code: string, capability: string) => {
-    const cmd = `Add-WindowsCapability -Online -Name ${capability}`;
-    try {
-      await navigator.clipboard.writeText(cmd);
-      setCopiedCode(code);
-      window.setTimeout(() => {
-        setCopiedCode((curr) => (curr === code ? null : curr));
-      }, 2000);
-    } catch {
-      setErrorMsg("Pano erişimi başarısız oldu; komutu manuel kopyalayabilirsiniz.");
-    }
-  }, []);
+  const uiLang: UiLang = config ? (config.ui_lang === "en" ? "en" : "tr") : localUiLang;
+  const t = useMemo(() => getUiStrings(uiLang), [uiLang]);
+
+  const handleSetUiLang = useCallback(
+    (nextLang: UiLang) => {
+      setLocalUiLang(nextLang);
+      window.localStorage.setItem("velox-ui-lang", nextLang);
+      if (config && config.ui_lang !== nextLang) {
+        void persistConfig({ ...config, ui_lang: nextLang });
+      }
+    },
+    [config, persistConfig],
+  );
+
+  const handleCopyOcrCmd = useCallback(
+    async (code: string, capability: string) => {
+      const cmd = `Add-WindowsCapability -Online -Name ${capability}`;
+      try {
+        await navigator.clipboard.writeText(cmd);
+        setCopiedCode(code);
+        window.setTimeout(() => {
+          setCopiedCode((curr) => (curr === code ? null : curr));
+        }, 2000);
+      } catch {
+        setErrorMsg(t.clipboardError);
+      }
+    },
+    [t.clipboardError],
+  );
 
   const handleDownloadOffline = useCallback(async () => {
     setDownloadingModel(true);
@@ -331,23 +353,14 @@ export default function App() {
       await veloxApi.saveByokKey(config.byok_provider, apiKeyDraft);
       setApiKeyDraft("");
       setStatus(await veloxApi.getStatus());
-      setKeySavedNotice("Anahtar güvenli yerel depoya kaydedildi.");
+      setKeySavedNotice(t.keySavedNotice);
       window.setTimeout(() => setKeySavedNotice(null), 2500);
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingKey(false);
     }
-  }, [apiKeyDraft, config]);
-
-  const uiLang: UiLang = config?.ui_lang === "en" ? "en" : "tr";
-  const t = useMemo(() => getUiStrings(uiLang), [uiLang]);
-
-  const handleToggleUiLang = useCallback(() => {
-    if (!config) return;
-    const nextLang: UiLang = uiLang === "tr" ? "en" : "tr";
-    void persistConfig({ ...config, ui_lang: nextLang });
-  }, [config, persistConfig, uiLang]);
+  }, [apiKeyDraft, config, t.keySavedNotice]);
 
   const targetLanguages = useMemo(
     () => (catalog?.languages ?? []).filter((l) => l.selectable_as_target),
@@ -473,15 +486,25 @@ export default function App() {
             <span>{statusLabel}</span>
           </div>
 
-          <button
-            type="button"
-            className="nav-btn"
-            onClick={handleToggleUiLang}
-            aria-label={t.uiLangToggle}
-          >
-            <Languages size={16} />
-            <span>{t.uiLangToggle}</span>
-          </button>
+          <div className="lang-segment" role="group" aria-label={t.uiLangLabel}>
+            <button
+              type="button"
+              className={`lang-segment-btn ${uiLang === "tr" ? "active" : ""}`}
+              onClick={() => handleSetUiLang("tr")}
+              aria-pressed={uiLang === "tr"}
+            >
+              <Languages size={13} />
+              <span>Türkçe</span>
+            </button>
+            <button
+              type="button"
+              className={`lang-segment-btn ${uiLang === "en" ? "active" : ""}`}
+              onClick={() => handleSetUiLang("en")}
+              aria-pressed={uiLang === "en"}
+            >
+              <span>English</span>
+            </button>
+          </div>
 
           <button
             type="button"
@@ -916,10 +939,10 @@ export default function App() {
                   <Download size={15} />
                   <span>
                     {status.paddle_ocr_ready
-                      ? `PP-OCRv5 (${status.paddle_ocr_pack}) Kurulu`
+                      ? t.dlPaddleReady(status.paddle_ocr_pack)
                       : downloadingPaddle
-                        ? "PP-OCRv5 İndiriliyor..."
-                        : `PP-OCRv5 (${status.paddle_ocr_pack}) İndir`}
+                        ? t.dlPaddleBusy
+                        : t.dlPaddleAction(status.paddle_ocr_pack)}
                   </span>
                 </button>
 
@@ -932,10 +955,10 @@ export default function App() {
                   <Download size={15} />
                   <span>
                     {status.manga_ocr_ready
-                      ? "MangaOCR Furigana Kurulu"
+                      ? t.dlMangaReady
                       : downloadingManga
-                        ? "MangaOCR İndiriliyor (~111 MB)..."
-                        : "MangaOCR Modelini İndir (~111 MB)"}
+                        ? t.dlMangaBusy
+                        : t.dlMangaAction}
                   </span>
                 </button>
 
@@ -948,10 +971,10 @@ export default function App() {
                   <Download size={15} />
                   <span>
                     {status.offline_model_ready
-                      ? "Çevrimdışı EN→TR Hazır"
+                      ? t.dlOfflineReady
                       : downloadingModel
-                        ? "Model İndiriliyor..."
-                        : "Çevrimdışı EN→TR İndir"}
+                        ? t.dlOfflineBusy
+                        : t.dlOfflineAction}
                   </span>
                 </button>
               </div>
@@ -1068,7 +1091,7 @@ export default function App() {
                 <button
                   type="button"
                   className={`mode-option ${uiLang === "tr" ? "selected" : ""}`}
-                  onClick={() => void persistConfig({ ...config, ui_lang: "tr" })}
+                  onClick={() => handleSetUiLang("tr")}
                 >
                   <div className="mode-title">
                     <span>Türkçe</span>
@@ -1081,7 +1104,7 @@ export default function App() {
                 <button
                   type="button"
                   className={`mode-option ${uiLang === "en" ? "selected" : ""}`}
-                  onClick={() => void persistConfig({ ...config, ui_lang: "en" })}
+                  onClick={() => handleSetUiLang("en")}
                 >
                   <div className="mode-title">
                     <span>English</span>
@@ -1147,7 +1170,7 @@ export default function App() {
             {config.translator_mode === "byok" && (
               <section className="card">
                 <h2 className="card-title">
-                  <span>Bağlamlı BYOK Yapılandırması</span>
+                  <span>{t.byokTitle}</span>
                   <span
                     className={`badge ${
                       status.byok_key_status.has_key || !status.byok_key_status.key_required
@@ -1156,17 +1179,17 @@ export default function App() {
                     }`}
                   >
                     {!status.byok_key_status.key_required
-                      ? "Yerel Ollama (Anahtar Gerekmez)"
+                      ? t.byokOllamaBadge
                       : status.byok_key_status.has_key
-                        ? `Anahtar Kayıtlı (${status.byok_key_status.masked_hint ?? "••••"})`
-                        : "API Anahtarı Gerekli"}
+                        ? t.byokKeySavedBadge(status.byok_key_status.masked_hint ?? "••••")
+                        : t.byokKeyRequiredBadge}
                   </span>
                 </h2>
 
                 <div className="settings-grid">
                   <div>
                     <label className="field-label" htmlFor="byok-provider">
-                      Sağlayıcı
+                      {t.byokProviderLabel}
                     </label>
                     <select
                       id="byok-provider"
@@ -1180,13 +1203,13 @@ export default function App() {
                       <option value="open_ai_compatible">
                         OpenAI / OpenRouter / Groq
                       </option>
-                      <option value="ollama">Yerel Ollama (Ücretsiz &amp; Offline)</option>
+                      <option value="ollama">{t.byokOllamaOption}</option>
                     </select>
                   </div>
 
                   <div>
                     <label className="field-label" htmlFor="byok-model">
-                      Model Adı
+                      {t.byokModelLabel}
                     </label>
                     <input
                       id="byok-model"
@@ -1224,8 +1247,7 @@ export default function App() {
                   {config.byok_provider !== "ollama" && (
                     <div style={{ gridColumn: "1 / -1" }}>
                       <label className="field-label" htmlFor="byok-key">
-                        API Anahtarı (Yalnızca yerel secrets.json içine yazılır, arayüze geri
-                        okunmaz)
+                        {t.byokKeyLabel}
                       </label>
                       <div className="btn-row">
                         <input
@@ -1236,8 +1258,10 @@ export default function App() {
                           onChange={(e) => setApiKeyDraft(e.target.value)}
                           placeholder={
                             status.byok_key_status.has_key
-                              ? `Mevcut anahtar: ${status.byok_key_status.masked_hint ?? "••••"} (değiştirmek için yenisini yazın)`
-                              : "API anahtarınızı yapıştırın..."
+                              ? t.byokKeyExistingPlaceholder(
+                                  status.byok_key_status.masked_hint ?? "••••",
+                                )
+                              : t.byokKeyPlaceholder
                           }
                         />
                         <button
@@ -1247,7 +1271,7 @@ export default function App() {
                           onClick={() => void handleSaveByokKey()}
                         >
                           <KeyRound size={14} />
-                          <span>{savingKey ? "Kaydediliyor..." : "Kaydet"}</span>
+                          <span>{savingKey ? t.btnSaving : t.btnSave}</span>
                         </button>
                       </div>
                       {keySavedNotice && (
@@ -1260,11 +1284,11 @@ export default function App() {
 
                   <div className="slider-row" style={{ gridColumn: "1 / -1" }}>
                     <div className="slider-header">
-                      <span>Diyalog Bağlam Penceresi (Manga/RPG Özne &amp; Ton Hafızası)</span>
+                      <span>{t.byokContextLabel}</span>
                       <strong>
                         {config.byok_context_window === 0
-                          ? "Kapalı"
-                          : `Son ${config.byok_context_window} satır`}
+                          ? t.offLabel
+                          : t.byokContextLines(config.byok_context_window)}
                       </strong>
                     </div>
                     <input
@@ -1295,20 +1319,20 @@ export default function App() {
                   {
                     fps: 60,
                     title: "60 FPS",
-                    tag: "Tasarruf",
-                    desc: "Standart 60 Hz monitörler ve eski/dahili GPU sistemler için dengeli takip.",
+                    tag: t.fps60Tag,
+                    desc: t.fps60Desc,
                   },
                   {
                     fps: 120,
                     title: "120 FPS",
-                    tag: "Akıcı",
-                    desc: "120 Hz ekranlarda yüksek akıcılıkla kaydırma kilidi.",
+                    tag: t.fps120Tag,
+                    desc: t.fps120Desc,
                   },
                   {
                     fps: 144,
                     title: "144 FPS",
-                    tag: "Ultra Akıcı",
-                    desc: "144 Hz oyun monitörlerinde sıfır gecikmeli Condvar uyandırmalı takip.",
+                    tag: t.fps144Tag,
+                    desc: t.fps144Desc,
                   },
                 ].map((opt) => (
                   <button
