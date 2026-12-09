@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="#honest-comparison-with-existing-tools">Honest Comparison</a> •
+    <a href="#honest-comparison-with-market-alternatives-paid--open-source">Honest Comparison</a> •
     <a href="#how-it-works">Architecture</a> •
     <a href="#measured-performance">Benchmarks</a> •
     <a href="#quick-start">Quick Start</a> •
@@ -28,7 +28,7 @@
 
 ## Desktop Control Center
 
-Clean, modern Windows 11 desktop interface built with **Tauri v2 + React 19 + strict TypeScript** (light & dark themes, **bilingual English / Turkish UI**, and 1-click target language switching across 19 target languages including automatic DirectWrite CJK locales and Arabic RTL rendering), while the actual screen overlay renders natively in **Rust + DirectComposition + Direct2D/DirectWrite** with zero WebView overhead on your screen.
+Clean, modern Windows 11 desktop interface built with **Tauri v2 + React 19 + strict TypeScript** (light & dark themes, **bilingual English / Turkish UI**, and 1-click target language switching across 19 target languages *(20 total with Auto Detect)* including automatic DirectWrite CJK locales and Arabic RTL rendering), while the actual screen overlay renders natively in **Rust + DirectComposition + Direct2D/DirectWrite** with zero WebView overhead on your screen.
 
 <div align="center">
   <img src="docs/assets/ui-preview.svg" alt="Velox Overlay Desktop UI Preview" width="92%" />
@@ -92,7 +92,7 @@ Benchmarked on a **mid-range 6-core x86-64 desktop CPU with a 4 GB Direct3D 11 G
 | **Desktop App (`velox-desktop.exe`, Tauri v2)** | **~30–44 MB** native host *(WebView2 destroyed on close-to-tray)* | Closing settings destroys `msedgewebview2.exe` child RAM completely |
 | **Offline ONNX (`--mode offline`, EN → TR)** | **255–591 ms**/sentence → **0.1 MB** after idle unload | `opus-mt-tc-big-en-tr` INT8 + merged Q4 |
 | **L1 `xxh3_64` LRU Cache Hit (scroll-back)** | **< 0.01 ms** | Whitespace-normalized key matching |
-| **Built-in OCR Engines** | **WinRT:** 11–15 ms • **PP-OCRv5 ONNX** • **MangaOCR ViT+BERT** | Selectable in *Diller & OCR* (WinRT default, 0 extra RAM) |
+| **Built-in OCR Engines** | **WinRT:** 11–15 ms • **PP-OCRv5 ONNX** • **MangaOCR ViT+BERT** | Selectable in *Languages & OCR (Diller & OCR)* (WinRT default, 0 extra RAM) |
 | **Cinema / Game Subtitle Mode (`Ctrl+Alt+G`)** | **200 ms** subtitle cadence / **0.0%** HLSL flow GPU | Lower-band ROI or custom `Ctrl+Alt+S` box + `HWND_TOPMOST` lock |
 | **HLSL Optical Flow (`CS_BlockMatchFlow`)** | **Exact `-32.0 px`** recovery (`81.6%` consensus) | 1280×720 synthetic scroll test on D3D11 GPU |
 | **DirectComposition Overlay Render** | **8–10.5 ms** first frame / **0.0% GPU** idle | 1920×1080 premultiplied alpha + `WDA_EXCLUDEFROMCAPTURE` |
@@ -139,7 +139,7 @@ Settings changed in the Desktop Control Center are automatically saved to `%LOCA
 
 ### 1. Download Prebuilt Binaries (No Rust Required)
 
-Download the latest signed/checksum-verified Windows release (`velox-desktop.exe` GUI + `velox-overlay.exe` standalone CLI + `SHA256SUMS.txt`) directly from **[GitHub Releases](../../releases)** and run immediately—no Rust or Node.js installation needed.
+Download the latest SHA-256 checksum-verified Windows release (`velox-desktop.exe` GUI + `velox-overlay.exe` standalone CLI + `SHA256SUMS.txt`) directly from **[GitHub Releases](../../releases)** and run immediately—no Rust or Node.js installation needed.
 
 ### 2. Or Build from Source (Windows 10 2004+ / Windows 11, Rust 2024, Node 20+)
 
@@ -164,7 +164,7 @@ Velox Overlay works immediately with your system's installed Windows OCR languag
 .\scripts\install_ocr_pack.ps1 -Lang ja-JP
 ```
 
-You can also view installed OCR packs and copy one-click PowerShell install commands directly inside the **Diller & OCR** tab of the desktop app.
+You can also view installed OCR packs and copy one-click PowerShell install commands directly inside the **Languages & OCR (Diller & OCR)** tab of the desktop app.
 
 ### 4. Run
 
@@ -207,7 +207,7 @@ All defaults use conflict-free **`Ctrl + Alt + Key`** combinations (intentionall
 ## Current Limitations (Honest Trade-Offs)
 
 - **Exclusive Fullscreen Games & Hardware-DRM Video:** True exclusive fullscreen (non-borderless) games and hardware-DRM streams (Widevine L1 / PlayReady) block standard Windows desktop capture by OS design. Switch games to **Borderless Windowed** mode (and disable browser hardware DRM / use standard players) for seamless `HWND_TOPMOST` overlay translation.
-- **Stylized Fonts & OCR Speed Trade-Off:** Default **WinRT OCR** is the fastest (~11–15 ms, 0 MB extra RAM) for UI, web, PDFs, and crisp subtitles. For stylized game fonts, vertical Japanese manga, or dense furigana, switch to the built-in **PaddleOCR PP-OCRv5 ONNX** or **MangaOCR ViT+BERT ONNX** backends inside *Diller & OCR* (higher CPU latency and ~111 MB one-time model download).
+- **Stylized Fonts & OCR Speed Trade-Off:** Default **WinRT OCR** is the fastest (~11–15 ms, 0 MB extra RAM) for UI, web, PDFs, and crisp subtitles. For stylized game fonts, vertical Japanese manga, or dense furigana, switch to the built-in **PaddleOCR PP-OCRv5 ONNX** or **MangaOCR ViT+BERT ONNX** backends inside *Languages & OCR (Diller & OCR)* (higher CPU latency and ~111 MB one-time model download).
 - **Windows Only:** Relies deeply on Win32 `WDA_EXCLUDEFROMCAPTURE`, DXGI Desktop Duplication, D3D11 HLSL, DirectComposition, and WinRT OCR (Windows 10 build 19041+ / Windows 11).
 
 ---
