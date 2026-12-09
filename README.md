@@ -40,18 +40,18 @@ Clean, modern Windows 11 desktop interface built with **Tauri v2 + React 19 + st
 
 There are both paid commercial and open-source screen translators on Windows. Here is an **honest, no-hype comparison** of where Velox Overlay wins and where existing tools are still stronger:
 
-| Feature / Metric | **Velox Overlay** *(MIT)* | **Gaminik / Screen Translator Pro** *(Paid)* | **Translumo** *(OSS)* | **LunaTranslator** *(OSS)* | **YomiNinja** *(OSS)* | **DeepL Pro Desktop** *(Paid)* |
+| Feature | **Velox Overlay** | **Gaminik** *(Paid)* | **Translumo** | **LunaTranslator** | **YomiNinja** | **DeepL Pro** *(Paid)* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Price** | **Free / MIT** | Paid / Subscription | Free | Free | Free | Paid / Subscription |
-| **Stack** | Rust + D3D11/DComp + Tauri v2 | C++ / .NET / Cloud | C# (.NET) | Python + Qt | Electron + Node | Native / Electron |
-| **In-place text replacement** *(paints over text with matched BG)* | **Yes** | Yes *(mostly static/region)* | No *(subtitle box)* | Partial *(floating box)* | Partial *(overlay boxes)* | No *(popup window)* |
-| **Scroll-locked motion tracking** *(HLSL flow + DWM + WinEvent)* | **Yes** | No | No | No | No | No |
-| **Self-capture loop immunity** (`WDA_EXCLUDEFROMCAPTURE`) | **Yes** *(0 flicker)* | Partial | N/A | N/A | Partial | N/A |
-| **Typical RAM footprint** | **~16 MB** *(CLI)* / **~45 MB** *(GUI)* | ~150–400 MB | ~250–900 MB | ~200–700 MB | ~450–950 MB | ~180–350 MB |
-| **Idle GPU / Game FPS impact** | **0.0%** *(event-driven + EcoQoS)* | Low–Medium | Low–Medium | Low–Medium | Medium | 0% *(manual trigger)* |
-| **100% Offline mode** | **EN → TR** *(0.1 MB idle unload)* | Mostly Cloud / Paid tokens | Local OCR; online NMT | Huge local/offline ecosystem | Local OCR; online/local NMT | Online only |
-| **Stylized game fonts / Vertical Manga** | **Very Strong** *(WinRT + PP-OCRv5 + dedicated MangaOCR furigana ONNX + RTL Manga Mode)* | **Strong** *(cloud/custom OCR)* | **Strong** *(Easy/PaddleOCR)* | **Very Strong** *(MangaOCR/hooks)* | **Very Strong** *(Paddle/MangaOCR)* | N/A |
-| **Translation prose quality (idioms/context)** | **Very Strong** *(Ultra-Lite + BYOK DeepL/Gemini/OpenAI/Ollama w/ rolling context)* | **Very Strong** *(DeepL/LLM APIs)* | Good–Very Strong *(API keys)* | **Very Strong** *(DeepL/GPT/LLM)* | **Very Strong** *(LLM/DeepL)* | **Best-in-class** |
+| **License** | **MIT (Free)** | Paid | MIT | GPL | MIT | Paid |
+| **Stack** | Rust / Tauri | C++ / Cloud | C# (.NET) | Python / Qt | Electron | Native / Web |
+| **In-Place Overlay** | **✅ Yes** | ✅ Static | ❌ Box | ⚠️ Floating | ⚠️ Boxes | ❌ Popup |
+| **Scroll Tracking** | **✅ 144 Hz** | ❌ No | ❌ No | ❌ No | ❌ No | ❌ No |
+| **No Self-Capture** | **✅ Yes** | ⚠️ Partial | — | — | ⚠️ Partial | — |
+| **Typical RAM** | **16–45 MB** | 150–400 MB | 250–900 MB | 200–700 MB | 450–950 MB | 180–350 MB |
+| **Idle GPU** | **0.0%** | Low–Med | Low–Med | Low–Med | Medium | 0.0% |
+| **Offline Mode** | **EN→TR / Ollama** | ❌ Cloud | OCR Only | ✅ Plugins | OCR + Local | ❌ Cloud |
+| **Manga / Fonts** | **✅ MangaOCR + v5** | ✅ Cloud | ✅ Paddle | ✅ Best | ✅ Paddle | ❌ No |
+| **Prose Quality** | **✅ BYOK + Lite** | ✅ High | ✅ API | ✅ High | ✅ High | ✅ Best |
 
 ### Where Competitors Beat Velox Overlay Today (Being 100% Honest)
 - **Visual Novel Memory Hooking & Japanese Dictionaries:** **LunaTranslator** and **YomiNinja** (with Yomitan) remain unbeatable for Japanese visual novels with direct engine memory hooks and interactive furigana dictionary popups.
