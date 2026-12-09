@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" role="img" aria-label="Velox Overlay Tauri v2 Desktop Control Center Preview">
+  <defs>
+    <linearGradient id="vLogo" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Window Frame -->
+  <rect width="980" height="540" rx="16" fill="#F5F6F8" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Sidebar -->
+  <path d="M 16 1 L 216 1 L 216 539 L 16 539 Q 1 539 1 524 L 1 16 Q 1 1 16 1 Z" fill="#FFFFFF"/>
+  <line x1="216" y1="1" x2="216" y2="539" stroke="#E4E7EE"/>
+
+  <!-- Brand -->
+  <rect x="22" y="22" width="32" height="32" rx="9" fill="url(#vLogo)"/>
+  <text x="38" y="44" text-anchor="middle" fill="#FFFFFF" font-family="'Segoe UI', sans-serif" font-size="16" font-weight="700">V</text>
+  <text x="64" y="36" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="14" font-weight="700">Velox Overlay</text>
+  <text x="64" y="51" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="11">Çoklu Dil Ekran Çeviri</text>
+
+  <!-- Nav items -->
+  <rect x="14" y="76" width="188" height="36" rx="8" fill="#EFF6FF"/>
+  <text x="38" y="99" fill="#2563EB" font-family="'Segoe UI', sans-serif" font-size="13" font-weight="600">Genel Bakış</text>
+  <text x="38" y="139" fill="#4B5563" font-family="'Segoe UI', sans-serif" font-size="13" font-weight="500">Diller &amp; OCR</text>
+  <text x="38" y="179" fill="#4B5563" font-family="'Segoe UI', sans-serif" font-size="13" font-weight="500">Performans &amp; Ayarlar</text>
+
+  <!-- Sidebar Status Footer -->
+  <line x1="14" y1="454" x2="202" y2="454" stroke="#E4E7EE"/>
+  <rect x="14" y="468" width="188" height="32" rx="8" fill="#F1F3F7"/>
+  <circle cx="30" cy="484" r="4.5" fill="#059669"/>
+  <text x="42" y="488" fill="#374151" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="500">Canlı Çeviri Aktif</text>
+
+  <!-- Main Header -->
+  <text x="246" y="42" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="20" font-weight="700">Genel Bakış</text>
+  <text x="246" y="61" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="12.5">Ekrandaki metinleri orijinal konumuna sabitleyerek gerçek zamanlı çevirin.</text>
+  <rect x="810" y="24" width="142" height="26" rx="13" fill="#EFF6FF"/>
+  <text x="881" y="41" text-anchor="middle" fill="#2563EB" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="600">Ultra-Lite (&lt;25 MB)</text>
+
+  <!-- Hero Action Card -->
+  <rect x="246" y="82" width="706" height="72" rx="14" fill="#FFFFFF" stroke="#E4E7EE" filter="url(#cardShadow)"/>
+  <rect x="266" y="98" width="40" height="40" rx="10" fill="#ECFDF5"/>
+  <circle cx="286" cy="118" r="8" fill="#059669" fill-opacity="0.25"/>
+  <circle cx="286" cy="118" r="4" fill="#059669"/>
+  <text x="318" y="114" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="14" font-weight="600">Canlı Çeviri Aktif</text>
+  <text x="318" y="132" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="11.5">Motor: ultra-lite (auto-&gt;tr, &lt;25MB RAM) • OCR: en-US</text>
+  <rect x="812" y="101" width="120" height="34" rx="8" fill="#2563EB"/>
+  <text x="872" y="122" text-anchor="middle" fill="#FFFFFF" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Çeviriyi Başlat</text>
+
+  <!-- Language Pair Card -->
+  <rect x="246" y="168" width="706" height="96" rx="14" fill="#FFFFFF" stroke="#E4E7EE" filter="url(#cardShadow)"/>
+  <text x="266" y="192" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="13.5" font-weight="600">Dil Çifti (20 Dil Desteği)</text>
+  <rect x="266" y="208" width="298" height="38" rx="8" fill="#F1F3F7" stroke="#E4E7EE"/>
+  <text x="280" y="232" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="13">Otomatik Algıla (Auto)</text>
+  <rect x="578" y="208" width="42" height="38" rx="8" fill="#FFFFFF" stroke="#D0D5E0"/>
+  <text x="599" y="232" text-anchor="middle" fill="#4B5563" font-family="'Segoe UI', sans-serif" font-size="14">⇄</text>
+  <rect x="634" y="208" width="298" height="38" rx="8" fill="#F1F3F7" stroke="#E4E7EE"/>
+  <text x="648" y="232" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="13">Türkçe (Türkçe)</text>
+
+  <!-- 4 Metric Cards -->
+  <g transform="translate(246, 278)">
+    <rect x="0" y="0" width="166" height="74" rx="12" fill="#FFFFFF" stroke="#E4E7EE"/>
+    <text x="14" y="24" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="11.5">Bellek (RAM)</text>
+    <text x="14" y="48" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="18" font-weight="700">16.1 MB</text>
+    <text x="14" y="64" fill="#059669" font-family="'Segoe UI', sans-serif" font-size="10.5">Ultra-Lite çalışma kümesi</text>
+
+    <rect x="180" y="0" width="166" height="74" rx="12" fill="#FFFFFF" stroke="#E4E7EE"/>
+    <text x="194" y="24" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="11.5">Aktif Metin Kutusu</text>
+    <text x="194" y="48" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="18" font-weight="700">12</text>
+    <text x="194" y="64" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="10.5">Scroll'a kilitli</text>
+
+    <rect x="360" y="0" width="166" height="74" rx="12" fill="#FFFFFF" stroke="#E4E7EE"/>
+    <text x="374" y="24" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="11.5">Önbellek İsabeti</text>
+    <text x="374" y="48" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="18" font-weight="700">94%</text>
+    <text x="374" y="64" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="10.5">&lt; 0.01 ms geri dönüş</text>
+
+    <rect x="540" y="0" width="166" height="74" rx="12" fill="#FFFFFF" stroke="#E4E7EE"/>
+    <text x="554" y="24" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="11.5">OCR / GPU Boşta</text>
+    <text x="554" y="48" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="18" font-weight="700">12ms / 0%</text>
+    <text x="554" y="64" fill="#6B7280" font-family="'Segoe UI', sans-serif" font-size="10.5">Event-driven render</text>
+  </g>
+
+  <!-- Instant Preview Card -->
+  <rect x="246" y="366" width="706" height="150" rx="14" fill="#FFFFFF" stroke="#E4E7EE" filter="url(#cardShadow)"/>
+  <text x="266" y="392" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="13.5" font-weight="600">Hızlı Çeviri Testi</text>
+  <rect x="266" y="406" width="666" height="40" rx="8" fill="#F1F3F7" stroke="#E4E7EE"/>
+  <text x="280" y="431" fill="#374151" font-family="'Segoe UI', sans-serif" font-size="13">Scroll down to continue reading this document in Turkish.</text>
+  <rect x="266" y="456" width="666" height="44" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+  <text x="280" y="476" fill="#111827" font-family="'Segoe UI', sans-serif" font-size="13" font-weight="600">Bu belgeyi Türkçe olarak okumaya devam etmek için aşağı kaydırın.</text>
+  <text x="280" y="492" fill="#2563EB" font-family="'Segoe UI', sans-serif" font-size="11">ultra-lite • 16.1 MB RAM • 20 dil destekli</text>
+</svg>

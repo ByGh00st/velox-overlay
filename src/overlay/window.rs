@@ -1,0 +1,159 @@
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity,
+    ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_QUIT, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+};
+use windows::core::w;
+
+use crate::capture::monitors::monitor_rect_for_index;
+use crate::error::RenderError;
+
+/// Transparent, click-through, topmost Win32 overlay window isolated from screen capture
+/// via `WDA_EXCLUDEFROMCAPTURE` so DXGI Desktop Duplication never captures our own Turkish text.
+pub struct OverlayWindow {
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+}
+
+impl OverlayWindow {
+    pub fn create_primary() -> Result<Self, RenderError> {
+        Self::create_for_monitor(0)
+    }
+
+    pub fn create_for_monitor(monitor_index: u32) -> Result<Self, RenderError> {
+        // Ensure 1:1 physical pixel alignment with DXGI Desktop Duplication on scaled displays.
+        // SAFETY: Safe process-wide DPI awareness declaration; error ignored if already set.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+
+        let monitor_rect = monitor_rect_for_index(monitor_index);
+        let x = monitor_rect.left;
+        let y = monitor_rect.top;
+        let width = (monitor_rect.right - monitor_rect.left).max(1);
+        let height = (monitor_rect.bottom - monitor_rect.top).max(1);
+
+        let class_name = w!("VeloxOverlayWindowClass");
+        // SAFETY: Registers a standard Win32 window class with our static WndProc.
+        let hinstance = unsafe { GetModuleHandleW(None)? };
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(overlay_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        // SAFETY: `wc` is properly sized and initialized; duplicate registration is benign.
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+        }
+
+        let ex_style = WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOPMOST
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW;
+
+        // SAFETY: Creates a borderless click-through topmost window covering the target monitor.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                class_name,
+                w!("Velox Overlay"),
+                WS_POPUP | WS_VISIBLE,
+                x,
+                y,
+                width,
+                height,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )?
+        };
+
+        // CRITICAL INVARIANT: Exclude this overlay HWND from DXGI/WGC capture to prevent
+        // self-OCR feedback loops and flicker.
+        // SAFETY: `hwnd` is a valid top-level window owned by the current process.
+        unsafe {
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                .map_err(RenderError::ExcludeFromCaptureFailed)?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        tracing::info!(
+            width,
+            height,
+            "overlay HWND created with WDA_EXCLUDEFROMCAPTURE active"
+        );
+
+        Ok(Self {
+            hwnd,
+            width: width as u32,
+            height: height as u32,
+        })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Drains pending Win32 messages without blocking the VSync render loop.
+    /// Returns `false` when `WM_QUIT` has been received.
+    pub fn pump_messages(&self) -> bool {
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: Standard non-blocking Win32 message dispatch.
+            let has_msg = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
+            if !has_msg.as_bool() {
+                return true;
+            }
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            // SAFETY: Dispatches retrieved message to its registered window procedure.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+impl Drop for OverlayWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // SAFETY: Destroys the owned overlay HWND on teardown.
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_DESTROY {
+        // SAFETY: Signals the UI thread message loop to exit cleanly.
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    // SAFETY: Standard default window procedure forwarding.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}

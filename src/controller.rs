@@ -1,0 +1,351 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use parking_lot::{Mutex, RwLock};
+use serde::Serialize;
+
+use crate::app::{OverlayControlSignals, run_overlay_with_signals};
+use crate::capture::monitors::{MonitorDescriptor, list_monitors};
+use crate::config::{AppConfig, ByokProvider, CaptureRegion, TranslatorMode};
+use crate::error::AppError;
+use crate::lang::{is_offline_pair_supported, recommended_ocr_tag};
+use crate::ocr::OcrBackend;
+use crate::ocr::manga_ocr::{MangaOcrPaths, ensure_manga_ocr_model};
+use crate::ocr::onnx_ocr::{PaddlePackPaths, ensure_paddle_ocr_pack, paddle_pack_for_lang};
+use crate::ocr::winrt::WinRtOcrBackend;
+use crate::overlay::region_selector::select_screen_region;
+use crate::translate::Translator;
+use crate::translate::byok::{ByokKeyStatus, ByokSecretStore, ContextAwareByokTranslator};
+use crate::translate::downloader::{ModelPaths, ensure_en_tr_model};
+use crate::translate::marian_onnx::{MarianOnnxTranslator, current_working_set_mb};
+use crate::translate::ultra_lite::UltraLiteTranslator;
+use crate::types::{RectF, TelemetryCounters};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineStatusDto {
+    pub running: bool,
+    pub visible: bool,
+    pub paused: bool,
+    pub ram_mb: f64,
+    pub active_blocks: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub last_ocr_ms: u64,
+    pub last_nmt_ms: u64,
+    pub last_flow_us: u64,
+    pub render_fps: f32,
+    pub active_ocr_lang: String,
+    pub active_engine: String,
+    pub offline_model_ready: bool,
+    pub offline_pair_supported: bool,
+    pub paddle_ocr_ready: bool,
+    pub paddle_ocr_pack: String,
+    pub manga_ocr_ready: bool,
+    pub active_region: Option<CaptureRegion>,
+    pub byok_key_status: ByokKeyStatus,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewTranslationDto {
+    pub source: String,
+    pub translated: String,
+    pub latency_ms: u64,
+    pub engine: String,
+    pub ram_mb: f64,
+}
+
+/// Thread-safe runtime controller embedded in the Tauri v2 backend so the desktop UI can
+/// start, stop, pause, switch languages/modes, and stream live telemetry with zero overhead.
+pub struct OverlayController {
+    config: RwLock<AppConfig>,
+    running: Arc<AtomicBool>,
+    visible: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    force_rescan: Arc<AtomicBool>,
+    active_region: Arc<RwLock<Option<RectF>>>,
+    telemetry: Arc<TelemetryCounters>,
+    active_ocr_lang: Arc<RwLock<String>>,
+    active_engine: Arc<RwLock<String>>,
+    last_error: Arc<RwLock<Option<String>>>,
+    engine_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl OverlayController {
+    pub fn new() -> Self {
+        let cfg = AppConfig::load_or_default().unwrap_or_default();
+        let ocr_tag = recommended_ocr_tag(&cfg.source_lang, &cfg.preferred_ocr_lang);
+        let initial_ocr = WinRtOcrBackend::new(&ocr_tag)
+            .map(|o| o.language_tag().to_string())
+            .unwrap_or_else(|_| "yok".to_string());
+
+        let initial_region = cfg.capture_region.map(CaptureRegion::to_rect_f);
+
+        Self {
+            config: RwLock::new(cfg),
+            running: Arc::new(AtomicBool::new(false)),
+            visible: Arc::new(AtomicBool::new(true)),
+            paused: Arc::new(AtomicBool::new(false)),
+            force_rescan: Arc::new(AtomicBool::new(false)),
+            active_region: Arc::new(RwLock::new(initial_region)),
+            telemetry: Arc::new(TelemetryCounters::default()),
+            active_ocr_lang: Arc::new(RwLock::new(initial_ocr)),
+            active_engine: Arc::new(RwLock::new("Beklemede".to_string())),
+            last_error: Arc::new(RwLock::new(None)),
+            engine_thread: Mutex::new(None),
+        }
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.config.read().clone()
+    }
+
+    pub fn update_config(&self, mut next: AppConfig) -> Result<AppConfig, AppError> {
+        next.sanitize();
+        next.save()?;
+        let was_running = self.running.load(Ordering::Acquire);
+        *self.active_region.write() = next.capture_region.map(CaptureRegion::to_rect_f);
+        *self.config.write() = next.clone();
+
+        if was_running {
+            self.stop();
+            self.start()?;
+        }
+        Ok(next)
+    }
+
+    pub fn start(&self) -> Result<(), AppError> {
+        let mut slot = self.engine_thread.lock();
+        if self.running.load(Ordering::Acquire) && slot.is_some() {
+            return Ok(());
+        }
+        // Join any finished previous thread cleanly.
+        if let Some(prev) = slot.take() {
+            let _ = prev.join();
+        }
+
+        let cfg = self.config.read().clone();
+        self.running.store(true, Ordering::Release);
+        self.visible.store(true, Ordering::Release);
+        self.paused.store(false, Ordering::Release);
+        *self.last_error.write() = None;
+
+        let signals = OverlayControlSignals {
+            running: Arc::clone(&self.running),
+            enabled: Arc::clone(&self.visible),
+            paused: Arc::clone(&self.paused),
+            force_rescan: Arc::clone(&self.force_rescan),
+            active_region: Arc::clone(&self.active_region),
+            telemetry: Arc::clone(&self.telemetry),
+            active_ocr_lang: Arc::clone(&self.active_ocr_lang),
+            active_engine: Arc::clone(&self.active_engine),
+            with_tray_icon: false, // Tauri manages the desktop window/tray surface.
+        };
+        let running_flag = Arc::clone(&self.running);
+        let err_slot = Arc::clone(&self.last_error);
+
+        let handle = thread::Builder::new()
+            .name("velox-engine-host".to_string())
+            .spawn(move || {
+                if let Err(err) = run_overlay_with_signals(cfg, signals) {
+                    tracing::error!(error = %err, "overlay engine exited with error");
+                    *err_slot.write() = Some(err.to_string());
+                }
+                running_flag.store(false, Ordering::Release);
+            })
+            .map_err(|e| AppError::Config(format!("failed to spawn engine host: {e}")))?;
+
+        *slot = Some(handle);
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Release);
+        if let Some(handle) = self.engine_thread.lock().take() {
+            let _ = handle.join();
+        }
+        *self.active_engine.write() = "Beklemede".to_string();
+        self.telemetry.active_blocks.store(0, Ordering::Relaxed);
+    }
+
+    pub fn toggle_visible(&self) -> bool {
+        let next = !self.visible.load(Ordering::Acquire);
+        self.visible.store(next, Ordering::Release);
+        next
+    }
+
+    pub fn toggle_paused(&self) -> bool {
+        let next = !self.paused.load(Ordering::Acquire);
+        self.paused.store(next, Ordering::Release);
+        next
+    }
+
+    pub fn request_rescan(&self) {
+        self.force_rescan.store(true, Ordering::Release);
+    }
+
+    pub fn status(&self) -> EngineStatusDto {
+        let cfg = self.config.read().clone();
+        let snap = self.telemetry.snapshot();
+        let offline_ready = ModelPaths::from_dir(&cfg.model_dir).all_present();
+        let offline_pair = is_offline_pair_supported(&cfg.source_lang, &cfg.target_lang);
+        let paddle_pack = paddle_pack_for_lang(&cfg.source_lang);
+        let paddle_ready = PaddlePackPaths::for_pack(&cfg.ocr_model_dir, paddle_pack).is_ready();
+        let manga_ready = MangaOcrPaths::from_dir(&cfg.ocr_model_dir).is_ready();
+        let active_region = self.active_region.read().map(CaptureRegion::from_rect_f);
+        let byok_key_status = ByokSecretStore::status(cfg.byok_provider);
+
+        EngineStatusDto {
+            running: self.running.load(Ordering::Acquire),
+            visible: self.visible.load(Ordering::Acquire),
+            paused: self.paused.load(Ordering::Acquire),
+            ram_mb: current_working_set_mb(),
+            active_blocks: snap.active_blocks,
+            cache_hits: snap.cache_hits,
+            cache_misses: snap.cache_misses,
+            last_ocr_ms: snap.last_ocr_ms,
+            last_nmt_ms: snap.last_nmt_ms,
+            last_flow_us: snap.last_flow_us,
+            render_fps: snap.render_fps,
+            active_ocr_lang: self.active_ocr_lang.read().clone(),
+            active_engine: self.active_engine.read().clone(),
+            offline_model_ready: offline_ready,
+            offline_pair_supported: offline_pair,
+            paddle_ocr_ready: paddle_ready,
+            paddle_ocr_pack: paddle_pack.to_string(),
+            manga_ocr_ready: manga_ready,
+            active_region,
+            byok_key_status,
+            last_error: self.last_error.read().clone(),
+        }
+    }
+
+    pub fn translate_preview(
+        &self,
+        text: &str,
+        source_override: Option<&str>,
+        target_override: Option<&str>,
+    ) -> Result<PreviewTranslationDto, AppError> {
+        let cfg = self.config.read().clone();
+        let src = source_override.unwrap_or(&cfg.source_lang);
+        let dst = target_override.unwrap_or(&cfg.target_lang);
+
+        let use_offline = cfg.translator_mode == TranslatorMode::Offline
+            && is_offline_pair_supported(src, dst);
+
+        let t0 = Instant::now();
+        let (translated, engine) = if use_offline {
+            let local = MarianOnnxTranslator::load(
+                &cfg.model_dir,
+                cfg.auto_download_model,
+                cfg.nmt_intra_threads,
+                cfg.max_decode_tokens,
+            )?;
+            let out = local.translate_one(text)?;
+            let label = local.model_name().to_string();
+            local.unload_now();
+            (out, label)
+        } else if cfg.translator_mode == TranslatorMode::Byok {
+            let key = ByokSecretStore::get_key(cfg.byok_provider);
+            let byok = ContextAwareByokTranslator::new(
+                cfg.byok_provider,
+                key,
+                cfg.byok_endpoint.clone(),
+                cfg.byok_model.clone(),
+                src.to_string(),
+                dst.to_string(),
+                cfg.manga_mode,
+                cfg.byok_context_window,
+            )?;
+            let out = byok.translate_one(text)?;
+            (out, byok.model_name().to_string())
+        } else {
+            let lite = UltraLiteTranslator::new(src, dst);
+            let out = lite.translate_one(text)?;
+            (out, lite.model_name().to_string())
+        };
+
+        Ok(PreviewTranslationDto {
+            source: text.to_string(),
+            translated,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            engine,
+            ram_mb: current_working_set_mb(),
+        })
+    }
+
+    pub fn download_offline_model(&self) -> Result<String, AppError> {
+        let cfg = self.config.read().clone();
+        let paths = ensure_en_tr_model(&cfg.model_dir, true)?;
+        Ok(paths
+            .encoder
+            .parent()
+            .unwrap_or(&cfg.model_dir)
+            .display()
+            .to_string())
+    }
+
+    pub fn download_paddle_ocr_pack(&self) -> Result<String, AppError> {
+        let cfg = self.config.read().clone();
+        let paths = ensure_paddle_ocr_pack(&cfg.ocr_model_dir, &cfg.source_lang, true)?;
+        Ok(paths.pack_name)
+    }
+
+    pub fn download_manga_ocr_model(&self) -> Result<String, AppError> {
+        let cfg = self.config.read().clone();
+        let paths = ensure_manga_ocr_model(&cfg.ocr_model_dir, true)?;
+        Ok(paths.encoder_onnx.display().to_string())
+    }
+
+    pub fn list_monitors(&self) -> Vec<MonitorDescriptor> {
+        list_monitors()
+    }
+
+    pub fn select_region_interactive(&self) -> Result<Option<CaptureRegion>, AppError> {
+        let mon_idx = self.config.read().monitor_index;
+        let selected = select_screen_region(mon_idx)?;
+        let region = selected.map(CaptureRegion::from_rect_f);
+        if region.is_some() {
+            *self.active_region.write() = selected;
+            let mut cfg = self.config.read().clone();
+            cfg.capture_region = region;
+            let _ = cfg.save();
+            *self.config.write() = cfg;
+            self.force_rescan.store(true, Ordering::Release);
+        }
+        Ok(region)
+    }
+
+    pub fn clear_region(&self) -> Result<AppConfig, AppError> {
+        *self.active_region.write() = None;
+        let mut cfg = self.config.read().clone();
+        cfg.capture_region = None;
+        cfg.save()?;
+        *self.config.write() = cfg.clone();
+        self.force_rescan.store(true, Ordering::Release);
+        Ok(cfg)
+    }
+
+    pub fn save_byok_key(&self, provider: ByokProvider, api_key: &str) -> Result<ByokKeyStatus, AppError> {
+        ByokSecretStore::save_key(provider, api_key)?;
+        Ok(ByokSecretStore::status(provider))
+    }
+
+    pub fn get_byok_status(&self, provider: ByokProvider) -> ByokKeyStatus {
+        ByokSecretStore::status(provider)
+    }
+}
+
+impl Default for OverlayController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for OverlayController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

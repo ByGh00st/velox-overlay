@@ -1,0 +1,277 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+use crate::lang::{is_valid_source_lang, is_valid_target_lang};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslatorMode {
+    /// Zero-RAM-spike (~16 MB RAM total, 0% CPU burst) batched keep-alive translator.
+    #[default]
+    UltraLite,
+    /// 100% internet-free local ONNX INT8+Q4 model with 20s idle RAM auto-unload.
+    Offline,
+    /// Context-aware BYOK translator (DeepL, Gemini, OpenAI, or local Ollama) with
+    /// rolling dialogue memory for high-accuracy Manga/RPG translation.
+    Byok,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ByokProvider {
+    #[default]
+    DeeplFree,
+    DeeplPro,
+    Gemini,
+    OpenAiCompatible,
+    Ollama,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEngineMode {
+    /// Windows native WinRT OCR (11-15 ms, zero extra RAM, best for standard UI/web/docs).
+    #[default]
+    WinRt,
+    /// Local PaddleOCR PP-OCRv5 ONNX (DBNet + SVTR CTC) with vertical rotation for stylized
+    /// game fonts and multi-language OCR.
+    PaddleOnnx,
+    /// Dedicated Japanese MangaOCR ViT+BERT ONNX model trained on Manga109 for dense furigana,
+    /// vertical bubbles, brush fonts, and screentones.
+    MangaOcr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl CaptureRegion {
+    pub fn to_rect_f(self) -> crate::types::RectF {
+        crate::types::RectF::new(self.x, self.y, self.width, self.height)
+    }
+
+    pub fn from_rect_f(r: crate::types::RectF) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    /// Active translation engine profile (`ultra_lite`, `offline`, or `byok`).
+    #[serde(default)]
+    pub translator_mode: TranslatorMode,
+    /// Active OCR engine (`win_rt` default or `paddle_onnx` for manga/stylized fonts).
+    #[serde(default)]
+    pub ocr_engine: OcrEngineMode,
+    /// Enables vertical right-to-left Manga speech-bubble clustering and bubble widening.
+    #[serde(default)]
+    pub manga_mode: bool,
+    /// Source language code (`"auto"`, `"en"`, `"ja"`, `"ru"`, `"de"`, etc.).
+    #[serde(default = "default_source_lang")]
+    pub source_lang: String,
+    /// Target language code (`"tr"`, `"en"`, `"de"`, `"ja"`, etc.).
+    #[serde(default = "default_target_lang")]
+    pub target_lang: String,
+    /// BYOK provider selection (API key itself is stored separately in `secrets.json`).
+    #[serde(default)]
+    pub byok_provider: ByokProvider,
+    /// Model name for Gemini / OpenAI / Ollama (e.g. `"gemini-2.5-flash-lite"`, `"gpt-4o-mini"`, `"qwen2.5:3b"`).
+    #[serde(default = "default_byok_model")]
+    pub byok_model: String,
+    /// Custom base endpoint URL (used by OpenAI-compatible or local Ollama).
+    #[serde(default = "default_byok_endpoint")]
+    pub byok_endpoint: String,
+    /// Number of prior translated dialogue lines fed as rolling context in BYOK mode.
+    #[serde(default = "default_context_window")]
+    pub byok_context_window: usize,
+    /// Display monitor index for DXGI Desktop Duplication (0 = primary).
+    pub monitor_index: u32,
+    /// Optional custom capture region (monitor-local physical pixels) selected via Alt+S.
+    #[serde(default)]
+    pub capture_region: Option<CaptureRegion>,
+    /// Maximum active capture cadence in Hz during motion (drops to 0 FPS when idle).
+    pub target_fps: u32,
+    /// Minimum pixel movement per frame to classify as active scroll.
+    pub scroll_velocity_threshold_px: f32,
+    /// Milliseconds the frame must remain steady before firing dirty-region OCR.
+    pub settle_delay_ms: u64,
+    /// Periodic fallback full-screen verification interval when idle (ms).
+    pub idle_rescan_ms: u64,
+    /// Maximum cached translations in L1 LRU cache (4096 entries ~= 500 KB RAM).
+    pub cache_capacity: usize,
+    /// Maximum generated tokens per text block during greedy NMT decoding.
+    pub max_decode_tokens: usize,
+    /// Number of intra-op CPU threads for ONNX Runtime inference.
+    pub nmt_intra_threads: usize,
+    /// Unload ONNX sessions from RAM after this many idle seconds without cache misses.
+    pub idle_unload_secs: u64,
+    /// Enable GPU HLSL optical flow (automatically disabled on software/low-spec adapters).
+    pub enable_gpu_optical_flow: bool,
+    /// Enable Windows EcoQoS + BELOW_NORMAL priority on background worker threads.
+    pub low_impact_scheduling: bool,
+    /// Minimum auto-fit font size in DIPs.
+    pub min_font_size: f32,
+    /// Maximum auto-fit font size in DIPs.
+    pub max_font_size: f32,
+    /// Background fill opacity (0.0..=1.0).
+    pub mask_opacity: f32,
+    /// Fade-in duration in ms for newly translated blocks.
+    pub fade_in_ms: u64,
+    /// Directory storing downloaded offline ONNX NMT model files.
+    pub model_dir: PathBuf,
+    /// Directory storing optional PaddleOCR PP-OCRv5 ONNX files.
+    #[serde(default = "default_ocr_model_dir")]
+    pub ocr_model_dir: PathBuf,
+    /// Whether to auto-download the EN->TR ONNX model if missing.
+    pub auto_download_model: bool,
+    /// Preferred OCR BCP-47 language tag (auto-falls back to profile language if missing).
+    pub preferred_ocr_lang: String,
+    /// Maximum time-to-live (ms) for an unrefreshed block before expiring.
+    pub block_ttl_ms: u64,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let base_dir = default_app_data_dir();
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let nmt_threads = (logical_cpus / 3).clamp(1, 3);
+
+        Self {
+            translator_mode: TranslatorMode::UltraLite,
+            ocr_engine: OcrEngineMode::WinRt,
+            manga_mode: false,
+            source_lang: default_source_lang(),
+            target_lang: default_target_lang(),
+            byok_provider: ByokProvider::DeeplFree,
+            byok_model: default_byok_model(),
+            byok_endpoint: default_byok_endpoint(),
+            byok_context_window: default_context_window(),
+            monitor_index: 0,
+            capture_region: None,
+            target_fps: 60,
+            scroll_velocity_threshold_px: 2.5,
+            settle_delay_ms: 95,
+            idle_rescan_ms: 2000,
+            cache_capacity: 4_096,
+            max_decode_tokens: 128,
+            nmt_intra_threads: nmt_threads,
+            idle_unload_secs: 20,
+            enable_gpu_optical_flow: true,
+            low_impact_scheduling: true,
+            min_font_size: 9.5,
+            max_font_size: 42.0,
+            mask_opacity: 0.95,
+            fade_in_ms: 80,
+            model_dir: base_dir.join("models").join("opus-mt-tc-big-en-tr"),
+            ocr_model_dir: default_ocr_model_dir(),
+            auto_download_model: true,
+            preferred_ocr_lang: "en-US".to_string(),
+            block_ttl_ms: 15_000,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        default_app_data_dir().join("config.json")
+    }
+
+    pub fn load_or_default() -> Result<Self, AppError> {
+        let path = Self::config_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| AppError::Config(format!("failed to read {}: {e}", path.display())))?;
+        let mut cfg: Self = serde_json::from_str(&raw)
+            .map_err(|e| AppError::Config(format!("failed to parse {}: {e}", path.display())))?;
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
+    pub fn save(&self) -> Result<(), AppError> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                AppError::Config(format!("failed to create {}: {e}", parent.display()))
+            })?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
+        std::fs::write(&path, json)
+            .map_err(|e| AppError::Config(format!("failed to write {}: {e}", path.display())))?;
+        Ok(())
+    }
+
+    pub fn sanitize(&mut self) {
+        if !is_valid_source_lang(&self.source_lang) {
+            self.source_lang = default_source_lang();
+        }
+        if !is_valid_target_lang(&self.target_lang) {
+            self.target_lang = default_target_lang();
+        }
+        if let Some(reg) = self.capture_region
+            && (!reg.to_rect_f().is_valid() || reg.width < 24.0 || reg.height < 24.0)
+        {
+            self.capture_region = None;
+        }
+        self.byok_context_window = self.byok_context_window.min(12);
+        self.target_fps = self.target_fps.clamp(15, 240);
+        self.scroll_velocity_threshold_px = self.scroll_velocity_threshold_px.clamp(0.5, 64.0);
+        self.settle_delay_ms = self.settle_delay_ms.clamp(20, 1000);
+        self.idle_rescan_ms = self.idle_rescan_ms.clamp(250, 15_000);
+        self.cache_capacity = self.cache_capacity.clamp(256, 65_536);
+        self.max_decode_tokens = self.max_decode_tokens.clamp(16, 512);
+        self.nmt_intra_threads = self.nmt_intra_threads.clamp(1, 8);
+        self.idle_unload_secs = self.idle_unload_secs.min(600);
+        self.min_font_size = self.min_font_size.clamp(6.0, 24.0);
+        self.max_font_size = self.max_font_size.clamp(self.min_font_size, 96.0);
+        self.mask_opacity = self.mask_opacity.clamp(0.2, 1.0);
+        self.block_ttl_ms = self.block_ttl_ms.clamp(1_000, 120_000);
+    }
+}
+
+fn default_source_lang() -> String {
+    "auto".to_string()
+}
+
+fn default_target_lang() -> String {
+    "tr".to_string()
+}
+
+fn default_byok_model() -> String {
+    "gemini-2.5-flash-lite".to_string()
+}
+
+fn default_byok_endpoint() -> String {
+    "http://localhost:11434/v1/chat/completions".to_string()
+}
+
+fn default_context_window() -> usize {
+    5
+}
+
+fn default_ocr_model_dir() -> PathBuf {
+    default_app_data_dir().join("ocr-models").join("ppocr-v5")
+}
+
+pub fn default_app_data_dir() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local_app_data).join("velox-overlay")
+    } else {
+        PathBuf::from(".").join(".velox-overlay")
+    }
+}

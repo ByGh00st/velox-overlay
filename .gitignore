@@ -1,0 +1,10 @@
+/target
+/ui/node_modules
+/ui/dist
+/src-tauri/gen
+*.pdb
+*.log
+models/
+.vscode/
+.idea/
+*.part

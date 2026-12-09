@@ -1,0 +1,132 @@
+export type TranslatorMode = "ultra_lite" | "offline" | "byok";
+
+export type ByokProvider =
+  | "deepl_free"
+  | "deepl_pro"
+  | "gemini"
+  | "open_ai_compatible"
+  | "ollama";
+
+export type OcrEngineMode = "win_rt" | "paddle_onnx" | "manga_ocr";
+
+export interface CaptureRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface MonitorDescriptor {
+  index: number;
+  device_name: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  is_primary: boolean;
+}
+
+export type ScriptFamily =
+  | "auto"
+  | "latin"
+  | "cyrillic"
+  | "japanese"
+  | "chinese"
+  | "korean"
+  | "arabic"
+  | "greek"
+  | "devanagari";
+
+export interface ByokKeyStatus {
+  provider: ByokProvider;
+  has_key: boolean;
+  masked_hint: string | null;
+  key_required: boolean;
+}
+
+export interface AppConfig {
+  translator_mode: TranslatorMode;
+  ocr_engine: OcrEngineMode;
+  manga_mode: boolean;
+  source_lang: string;
+  target_lang: string;
+  byok_provider: ByokProvider;
+  byok_model: string;
+  byok_endpoint: string;
+  byok_context_window: number;
+  monitor_index: number;
+  capture_region: CaptureRegion | null;
+  target_fps: number;
+  scroll_velocity_threshold_px: number;
+  settle_delay_ms: number;
+  idle_rescan_ms: number;
+  cache_capacity: number;
+  max_decode_tokens: number;
+  nmt_intra_threads: number;
+  idle_unload_secs: number;
+  enable_gpu_optical_flow: boolean;
+  low_impact_scheduling: boolean;
+  min_font_size: number;
+  max_font_size: number;
+  mask_opacity: number;
+  fade_in_ms: number;
+  model_dir: string;
+  ocr_model_dir: string;
+  auto_download_model: boolean;
+  preferred_ocr_lang: string;
+  block_ttl_ms: number;
+}
+
+export interface EngineStatus {
+  running: boolean;
+  visible: boolean;
+  paused: boolean;
+  ram_mb: number;
+  active_blocks: number;
+  cache_hits: number;
+  cache_misses: number;
+  last_ocr_ms: number;
+  last_nmt_ms: number;
+  last_flow_us: number;
+  render_fps: number;
+  active_ocr_lang: string;
+  active_engine: string;
+  offline_model_ready: boolean;
+  offline_pair_supported: boolean;
+  paddle_ocr_ready: boolean;
+  paddle_ocr_pack: string;
+  manga_ocr_ready: boolean;
+  active_region: CaptureRegion | null;
+  byok_key_status: ByokKeyStatus;
+  last_error: string | null;
+}
+
+export interface LanguageEntry {
+  code: string;
+  name_en: string;
+  name_tr: string;
+  native_name: string;
+  ocr_tag: string;
+  ocr_capability: string;
+  script: ScriptFamily;
+  selectable_as_target: boolean;
+  ocr_installed: boolean;
+}
+
+export interface InstalledOcrLanguage {
+  tag: string;
+  display_name: string;
+}
+
+export interface LanguageCatalog {
+  languages: LanguageEntry[];
+  installed_ocr: InstalledOcrLanguage[];
+}
+
+export interface PreviewTranslation {
+  source: string;
+  translated: string;
+  latency_ms: number;
+  engine: string;
+  ram_mb: number;
+}
