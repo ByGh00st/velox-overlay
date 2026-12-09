@@ -77,6 +77,11 @@ pub struct AppConfig {
     /// Enables vertical right-to-left Manga speech-bubble clustering and bubble widening.
     #[serde(default)]
     pub manga_mode: bool,
+    /// Enables Cinema & Game Subtitle Mode: fast 200ms lower-band polling, zero camera-pan
+    /// velocity suppression, and stable high-contrast subtitle pill rendering for fullscreen
+    /// games and movies.
+    #[serde(default)]
+    pub subtitle_mode: bool,
     /// Source language code (`"auto"`, `"en"`, `"ja"`, `"ru"`, `"de"`, etc.).
     #[serde(default = "default_source_lang")]
     pub source_lang: String,
@@ -153,6 +158,7 @@ impl Default for AppConfig {
             translator_mode: TranslatorMode::UltraLite,
             ocr_engine: OcrEngineMode::WinRt,
             manga_mode: false,
+            subtitle_mode: false,
             source_lang: default_source_lang(),
             target_lang: default_target_lang(),
             byok_provider: ByokProvider::DeeplFree,

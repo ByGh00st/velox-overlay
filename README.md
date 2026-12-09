@@ -55,9 +55,9 @@ There are both paid commercial and open-source screen translators on Windows. He
 
 ### Where Competitors Beat Velox Overlay Today (Being 100% Honest)
 - **Visual Novel Memory Hooking & Japanese Dictionaries:** **LunaTranslator** and **YomiNinja** (with Yomitan) remain unbeatable for Japanese visual novels with direct engine memory hooks and interactive furigana dictionary popups.
-- **Extreme Furigana / Hand-Painted Manga SFX:** While Velox now includes **PaddleOCR PP-OCRv5 ONNX** with automatic 90° vertical column rotation and **Right-to-Left Manga bubble clustering**, dedicated Manga109-trained models (**MangaOCR**) can still outperform general PP-OCRv5 on dense furigana ruby text.
-- **100% Offline Multi-Language:** Velox's local ONNX engine currently ships **English → Turkish**; for offline multi-language prose, pair Velox's **BYOK Ollama** mode with a local LLM (e.g., `qwen2.5:3b`) or use `Ultra-Lite` mode.
-- **Where Velox Overlay Wins:** **Architecture, resource efficiency, and live scroll UX.** Almost no paid or open-source Windows translator combines **in-place background-matched rendering**, **`WDA_EXCLUDEFROMCAPTURE` zero-flicker capture**, **HLSL GPU optical-flow scroll locking**, **optional PP-OCRv5 ONNX + Manga RTL mode**, **rolling-context BYOK (DeepL/Gemini/OpenAI/Ollama)**, **0.0% idle GPU**, and **~16–45 MB RAM** in a single MIT-licensed native Rust codebase.
+- **Hand-Painted SFX & Heavily Warped Art Text:** Velox ships three selectable local OCR backends (**WinRT OCR**, **PaddleOCR PP-OCRv5 ONNX** with 90° vertical rotation, and dedicated **MangaOCR ViT+BERT ONNX** for Japanese furigana/vertical bubbles), though heavily warped or hand-painted manga sound effects can still challenge any open-source local OCR compared to frontier vision LLMs.
+- **100% Offline Multi-Language:** Velox's local ONNX NMT engine currently ships **English → Turkish**; for offline multi-language prose, pair Velox's **BYOK Ollama** mode with a local LLM (e.g., `qwen2.5:3b`) or use `Ultra-Lite` mode.
+- **Where Velox Overlay Wins:** **Architecture, resource efficiency, and live scroll/video UX.** Almost no paid or open-source Windows translator combines **in-place background-matched rendering**, **`WDA_EXCLUDEFROMCAPTURE` zero-flicker capture**, **HLSL GPU optical-flow scroll locking**, **Cinema & Game Subtitle Mode (`Ctrl+Alt+G`)**, **built-in WinRT + PP-OCRv5 + MangaOCR**, **rolling-context BYOK (DeepL/Gemini/OpenAI/Ollama)**, **0.0% idle GPU**, and **~16–45 MB RAM** in a single MIT-licensed native Rust codebase.
 
 ---
 
@@ -70,7 +70,11 @@ There are both paid commercial and open-source screen translators on Windows. He
 ### Key Engineering Decisions
 1. **Zero Self-Capture Feedback Loop:** The transparent click-through overlay HWND calls `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`. You see the translated text on your monitor, while DXGI Desktop Duplication captures the clean original source pixels underneath with zero hide-capture-show flicker.
 2. **Decoupled Scroll Tracking:** Re-running OCR at 60 FPS is impossible on normal hardware. Instead, Velox shifts existing translated boxes immediately via **Win32 `SetWinEventHook`** (window drag), **DXGI `GetFrameMoveRects`** (native compositor scroll), and a **D3D11 HLSL Compute Shader** (16×16 SAD block-matching optical flow). A **velocity gate** pauses OCR during fast motion and scans only the newly revealed screen strip ~90 ms after scrolling stops.
-3. **Zero-FPS-Impact Low-End PC Engineering:**
+3. **Fullscreen Games & Movies — Live Cinema / Game Subtitle Mode (`Ctrl + Alt + G`):**
+   - **Topmost Z-Order Lock:** Continuously re-asserts `HWND_TOPMOST` (`SWP_NOACTIVATE`) so borderless fullscreen games and fullscreen video players (YouTube, VLC, MPV, anime streams) never cover the overlay or lose input focus.
+   - **Camera-Motion Immunity & 200 ms Subtitle Band:** Disables scroll-velocity suppression and HLSL flow during gameplay/video playback (`0.0%` GPU flow cost), polls the lower subtitle zone (or your custom `Ctrl+Alt+S` dialogue box) every **200 ms**, merges centered 2-line movie subtitles into a single sentence, and renders a stable dark cinema backdrop so moving explosions never cause box-color flicker.
+   - **No Subtitles at All (Pure English Audio)?** Press Windows 11's built-in offline **Live Captions (`Win + Ctrl + L`)**, lock Velox onto the caption bar with **`Ctrl + Alt + S`**, and enable **`Ctrl + Alt + G`** for instant live audio → caption → Turkish translation with zero extra Whisper VRAM/RAM overhead.
+4. **Zero-FPS-Impact Low-End PC Engineering:**
    - **Event-Driven Dirty Rendering:** DirectComposition + Direct2D only draws when coordinates/text change or during an 80 ms fade-in. When the screen is steady, GPU usage drops to **0.0%**.
    - **Windows EcoQoS + `THREAD_PRIORITY_BELOW_NORMAL`:** Capture and OCR/translation threads yield immediately to foreground games and apps.
    - **Automatic WARP Fallback:** PCs without DX11 hardware GPU acceleration automatically fall back to Windows WARP software rendering and disable HLSL compute shaders.
@@ -85,10 +89,11 @@ Benchmarked on a **mid-range 6-core x86-64 desktop CPU with a 4 GB Direct3D 11 G
 | Component / Mode | Observed Measurement | Notes |
 | :--- | :--- | :--- |
 | **CLI (`velox-overlay.exe`, Ultra-Lite)** | **14.8 MB** idle / **16.1–16.2 MB** active | Measured via `K32GetProcessMemoryInfo` (zero WebView) |
-| **Desktop App (`velox-desktop.exe`, Tauri v2)** | **~44 MB** native host *(WebView2 destroyed on close-to-tray)* | Closing settings destroys `msedgewebview2.exe` child RAM completely |
+| **Desktop App (`velox-desktop.exe`, Tauri v2)** | **~30–44 MB** native host *(WebView2 destroyed on close-to-tray)* | Closing settings destroys `msedgewebview2.exe` child RAM completely |
 | **Offline ONNX (`--mode offline`, EN → TR)** | **255–591 ms**/sentence → **0.1 MB** after idle unload | `opus-mt-tc-big-en-tr` INT8 + merged Q4 |
 | **L1 `xxh3_64` LRU Cache Hit (scroll-back)** | **< 0.01 ms** | Whitespace-normalized key matching |
-| **WinRT OCR (`Windows.Media.Ocr`)** | **11–15 ms** | 640×160 ROI crop |
+| **Built-in OCR Engines** | **WinRT:** 11–15 ms • **PP-OCRv5 ONNX** • **MangaOCR ViT+BERT** | Selectable in *Diller & OCR* (WinRT default, 0 extra RAM) |
+| **Cinema / Game Subtitle Mode (`Ctrl+Alt+G`)** | **200 ms** subtitle cadence / **0.0%** HLSL flow GPU | Lower-band ROI or custom `Ctrl+Alt+S` box + `HWND_TOPMOST` lock |
 | **HLSL Optical Flow (`CS_BlockMatchFlow`)** | **Exact `-32.0 px`** recovery (`81.6%` consensus) | 1280×720 synthetic scroll test on D3D11 GPU |
 | **DirectComposition Overlay Render** | **8–10.5 ms** first frame / **0.0% GPU** idle | 1920×1080 premultiplied alpha + `WDA_EXCLUDEFROMCAPTURE` |
 
@@ -129,7 +134,11 @@ Settings changed in the Desktop Control Center are automatically saved to `%LOCA
 
 ## Quick Start
 
-### 1. Build from Source (Windows 10 2004+ / Windows 11, Rust 2024, Node 20+)
+### 1. Download Prebuilt Binaries (No Rust Required)
+
+Download the latest signed/checksum-verified Windows release (`velox-desktop.exe` GUI + `velox-overlay.exe` standalone CLI + `SHA256SUMS.txt`) directly from **[GitHub Releases](../../releases)** and run immediately—no Rust or Node.js installation needed.
+
+### 2. Or Build from Source (Windows 10 2004+ / Windows 11, Rust 2024, Node 20+)
 
 ```powershell
 # 1. Build the Tauri v2 React + TypeScript frontend
@@ -140,7 +149,7 @@ npm --prefix ui run build
 cargo build --release --workspace
 ```
 
-### 2. (Recommended) Install Windows OCR Language Packs
+### 3. (Recommended) Install Windows OCR Language Packs
 
 Velox Overlay works immediately with your system's installed Windows OCR language. For best accuracy on English or non-Latin scripts (Japanese, Russian, Chinese, Korean, Arabic), run PowerShell **as Administrator**:
 
@@ -154,7 +163,7 @@ Velox Overlay works immediately with your system's installed Windows OCR languag
 
 You can also view installed OCR packs and copy one-click PowerShell install commands directly inside the **Diller & OCR** tab of the desktop app.
 
-### 3. Run
+### 4. Run
 
 ```powershell
 # Recommended: Launch the modern Tauri v2 Desktop Control Center
@@ -162,6 +171,9 @@ You can also view installed OCR packs and copy one-click PowerShell install comm
 
 # Or run the standalone ~16 MB headless CLI / tray overlay
 .\target\release\velox-overlay.exe
+
+# Fullscreen Games & Movies (200 ms Subtitle Band Mode)
+.\target\release\velox-overlay.exe --subtitle-mode --from en --to tr
 
 # Multi-language & offline CLI flags
 .\target\release\velox-overlay.exe --from ja --to tr
@@ -174,20 +186,23 @@ You can also view installed OCR packs and copy one-click PowerShell install comm
 
 ## Global Hotkeys
 
+All defaults use conflict-free **`Ctrl + Alt + Key`** combinations (intentionally avoiding bare `Alt + R` which conflicts with NVIDIA App / GeForce Experience and AMD Adrenalin overlays, and bare `Alt + Letter` menu accelerators):
+
 | Hotkey | Action |
 | :--- | :--- |
-| `Alt + T` | Toggle overlay visibility on / off |
-| `Alt + S` | Interactive region-select capture (lock to a manga panel or dialogue box) |
-| `Alt + P` | Pause / resume screen tracking |
-| `Alt + R` | Force immediate full-screen rescan |
-| `Alt + Q` | Stop active overlay engine |
+| `Ctrl + Alt + T` | Toggle overlay visibility on / off |
+| `Ctrl + Alt + S` | Interactive region-select capture (lock to a manga panel, RPG dialogue box, or Live Captions bar) |
+| `Ctrl + Alt + G` | Toggle **Cinema & Game Subtitle Mode** (200 ms subtitle band + camera-motion immunity) |
+| `Ctrl + Alt + P` | Pause / resume screen tracking |
+| `Ctrl + Alt + R` | Force immediate full-screen rescan |
+| `Ctrl + Alt + Q` | Stop active overlay engine |
 
 ---
 
 ## Current Limitations (Honest Trade-Offs)
 
-- **Exclusive Fullscreen Games & DRM Video:** True exclusive fullscreen (non-borderless) games and hardware-DRM video streams (Netflix/Widevine) block standard Windows desktop capture by OS design. Switch games to **Borderless Windowed** mode for seamless overlay support.
-- **WinRT OCR on Stylized Fonts:** Works cleanly on standard UI, web pages, PDFs, terminals, and crisp game subtitles; decorative/pixel fonts require a future PaddleOCR backend.
+- **Exclusive Fullscreen Games & Hardware-DRM Video:** True exclusive fullscreen (non-borderless) games and hardware-DRM streams (Widevine L1 / PlayReady) block standard Windows desktop capture by OS design. Switch games to **Borderless Windowed** mode (and disable browser hardware DRM / use standard players) for seamless `HWND_TOPMOST` overlay translation.
+- **Stylized Fonts & OCR Speed Trade-Off:** Default **WinRT OCR** is the fastest (~11–15 ms, 0 MB extra RAM) for UI, web, PDFs, and crisp subtitles. For stylized game fonts, vertical Japanese manga, or dense furigana, switch to the built-in **PaddleOCR PP-OCRv5 ONNX** or **MangaOCR ViT+BERT ONNX** backends inside *Diller & OCR* (higher CPU latency and ~111 MB one-time model download).
 - **Windows Only:** Relies deeply on Win32 `WDA_EXCLUDEFROMCAPTURE`, DXGI Desktop Duplication, D3D11 HLSL, DirectComposition, and WinRT OCR (Windows 10 build 19041+ / Windows 11).
 
 ---

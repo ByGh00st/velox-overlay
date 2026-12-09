@@ -45,6 +45,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if args[i] == "--to" && i + 1 < args.len() {
             cfg.target_lang = args[i + 1].clone();
             i += 2;
+        } else if args[i] == "--subtitle-mode" || args[i] == "--game-mode" {
+            cfg.subtitle_mode = true;
+            i += 1;
         } else {
             positional.push(args[i].clone());
             i += 1;
@@ -58,18 +61,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "velox-overlay v{}\n\
                  Ultra-lightweight Windows 11 real-time screen translation overlay (EN/Auto -> TR)\n\n\
                  USAGE:\n\
-                   velox-overlay [--mode ultra-lite|offline]      Start live scroll-tracking overlay\n\
+                   velox-overlay [--mode ultra-lite|offline] [--subtitle-mode]  Start live overlay\n\
                    velox-overlay --download-model                 Download offline ONNX INT8+Q4 model\n\
                    velox-overlay --translate [--mode ...] TEXT    Translate text & report latency + RAM\n\
                    velox-overlay --check-env                      Inspect WinRT OCR & mode readiness\n\n\
                  MODES:\n\
-                   ultra-lite  Default. < 25 MB RAM always, 0% CPU burst, 0 FPS game impact, auto-detect -> TR\n\
-                   offline     100% internet-free local ONNX model with 20s idle RAM auto-unload\n\n\
-                 HOTKEYS:\n\
-                   Alt+T  Toggle overlay visibility\n\
-                   Alt+P  Pause / resume tracking\n\
-                   Alt+R  Force immediate full-screen rescan\n\
-                   Alt+Q  Quit application",
+                   ultra-lite       Default. < 25 MB RAM always, 0% CPU burst, 0 FPS game impact\n\
+                   offline          100% internet-free local ONNX model with 20s idle RAM auto-unload\n\
+                   --subtitle-mode  Fast 200ms Cinema & Fullscreen Game subtitle band mode\n\n\
+                 HOTKEYS (Conflict-Free Ctrl+Alt):\n\
+                   Ctrl+Alt+T  Toggle overlay visibility\n\
+                   Ctrl+Alt+S  Interactive region-select capture\n\
+                   Ctrl+Alt+G  Toggle Cinema & Game Subtitle Mode\n\
+                   Ctrl+Alt+P  Pause / resume tracking\n\
+                   Ctrl+Alt+R  Force immediate full-screen rescan\n\
+                   Ctrl+Alt+Q  Quit application",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())

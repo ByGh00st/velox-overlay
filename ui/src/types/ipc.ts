@@ -48,6 +48,7 @@ export interface AppConfig {
   translator_mode: TranslatorMode;
   ocr_engine: OcrEngineMode;
   manga_mode: boolean;
+  subtitle_mode: boolean;
   source_lang: string;
   target_lang: string;
   byok_provider: ByokProvider;
@@ -81,6 +82,7 @@ export interface EngineStatus {
   running: boolean;
   visible: boolean;
   paused: boolean;
+  subtitle_mode: boolean;
   ram_mb: number;
   active_blocks: number;
   cache_hits: number;

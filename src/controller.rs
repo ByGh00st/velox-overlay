@@ -28,6 +28,7 @@ pub struct EngineStatusDto {
     pub running: bool,
     pub visible: bool,
     pub paused: bool,
+    pub subtitle_mode: bool,
     pub ram_mb: f64,
     pub active_blocks: u64,
     pub cache_hits: u64,
@@ -64,6 +65,7 @@ pub struct OverlayController {
     running: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    subtitle_mode: Arc<AtomicBool>,
     force_rescan: Arc<AtomicBool>,
     active_region: Arc<RwLock<Option<RectF>>>,
     telemetry: Arc<TelemetryCounters>,
@@ -82,12 +84,14 @@ impl OverlayController {
             .unwrap_or_else(|_| "yok".to_string());
 
         let initial_region = cfg.capture_region.map(CaptureRegion::to_rect_f);
+        let initial_subtitle = cfg.subtitle_mode;
 
         Self {
             config: RwLock::new(cfg),
             running: Arc::new(AtomicBool::new(false)),
             visible: Arc::new(AtomicBool::new(true)),
             paused: Arc::new(AtomicBool::new(false)),
+            subtitle_mode: Arc::new(AtomicBool::new(initial_subtitle)),
             force_rescan: Arc::new(AtomicBool::new(false)),
             active_region: Arc::new(RwLock::new(initial_region)),
             telemetry: Arc::new(TelemetryCounters::default()),
@@ -107,6 +111,8 @@ impl OverlayController {
         next.save()?;
         let was_running = self.running.load(Ordering::Acquire);
         *self.active_region.write() = next.capture_region.map(CaptureRegion::to_rect_f);
+        self.subtitle_mode
+            .store(next.subtitle_mode, Ordering::Release);
         *self.config.write() = next.clone();
 
         if was_running {
@@ -130,12 +136,15 @@ impl OverlayController {
         self.running.store(true, Ordering::Release);
         self.visible.store(true, Ordering::Release);
         self.paused.store(false, Ordering::Release);
+        self.subtitle_mode
+            .store(cfg.subtitle_mode, Ordering::Release);
         *self.last_error.write() = None;
 
         let signals = OverlayControlSignals {
             running: Arc::clone(&self.running),
             enabled: Arc::clone(&self.visible),
             paused: Arc::clone(&self.paused),
+            subtitle_mode: Arc::clone(&self.subtitle_mode),
             force_rescan: Arc::clone(&self.force_rescan),
             active_region: Arc::clone(&self.active_region),
             telemetry: Arc::clone(&self.telemetry),
@@ -201,6 +210,7 @@ impl OverlayController {
             running: self.running.load(Ordering::Acquire),
             visible: self.visible.load(Ordering::Acquire),
             paused: self.paused.load(Ordering::Acquire),
+            subtitle_mode: self.subtitle_mode.load(Ordering::Acquire),
             ram_mb: current_working_set_mb(),
             active_blocks: snap.active_blocks,
             cache_hits: snap.cache_hits,

@@ -57,6 +57,7 @@ pub struct OverlayControlSignals {
     pub running: Arc<AtomicBool>,
     pub enabled: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
+    pub subtitle_mode: Arc<AtomicBool>,
     pub force_rescan: Arc<AtomicBool>,
     pub active_region: Arc<RwLock<Option<RectF>>>,
     pub telemetry: Arc<TelemetryCounters>,
@@ -68,10 +69,12 @@ pub struct OverlayControlSignals {
 /// Runs the standalone CLI/tray 4-thread real-time screen translation overlay application.
 pub fn run_overlay_app(cfg: AppConfig) -> Result<(), AppError> {
     let initial_region = cfg.capture_region.map(|r| r.to_rect_f());
+    let initial_subtitle = cfg.subtitle_mode;
     let signals = OverlayControlSignals {
         running: Arc::new(AtomicBool::new(true)),
         enabled: Arc::new(AtomicBool::new(true)),
         paused: Arc::new(AtomicBool::new(false)),
+        subtitle_mode: Arc::new(AtomicBool::new(initial_subtitle)),
         force_rescan: Arc::new(AtomicBool::new(false)),
         active_region: Arc::new(RwLock::new(initial_region)),
         telemetry: Arc::new(TelemetryCounters::default()),
@@ -94,6 +97,7 @@ pub fn run_overlay_with_signals(
     let running = signals.running;
     let enabled = signals.enabled;
     let paused = signals.paused;
+    let subtitle_mode = signals.subtitle_mode;
     let force_rescan = signals.force_rescan;
     let active_region = signals.active_region;
     let telemetry = signals.telemetry;
@@ -120,18 +124,20 @@ pub fn run_overlay_with_signals(
     )?;
 
     // -----------------------------------------------------------------------
-    // 2. Global Hotkeys (Alt+T Toggle, Alt+P Pause, Alt+R Rescan, Alt+S Region, Alt+Q Quit)
+    // 2. Conflict-Free Global Hotkeys (Ctrl+Alt+T/S/G/P/R/Q — avoids NVIDIA/AMD Alt+R clash)
     // -----------------------------------------------------------------------
     let hotkey_manager = GlobalHotKeyManager::new()
         .map_err(|e| AppError::Config(format!("failed to initialize global hotkeys: {e}")))?;
 
-    let hk_toggle = HotKey::new(Some(Modifiers::ALT), Code::KeyT);
-    let hk_pause = HotKey::new(Some(Modifiers::ALT), Code::KeyP);
-    let hk_rescan = HotKey::new(Some(Modifiers::ALT), Code::KeyR);
-    let hk_region = HotKey::new(Some(Modifiers::ALT), Code::KeyS);
-    let hk_quit = HotKey::new(Some(Modifiers::ALT), Code::KeyQ);
+    let ctrl_alt = Some(Modifiers::CONTROL | Modifiers::ALT);
+    let hk_toggle = HotKey::new(ctrl_alt, Code::KeyT);
+    let hk_pause = HotKey::new(ctrl_alt, Code::KeyP);
+    let hk_rescan = HotKey::new(ctrl_alt, Code::KeyR);
+    let hk_region = HotKey::new(ctrl_alt, Code::KeyS);
+    let hk_subtitle = HotKey::new(ctrl_alt, Code::KeyG);
+    let hk_quit = HotKey::new(ctrl_alt, Code::KeyQ);
 
-    for hk in [hk_toggle, hk_pause, hk_rescan, hk_region, hk_quit] {
+    for hk in [hk_toggle, hk_pause, hk_rescan, hk_region, hk_subtitle, hk_quit] {
         if let Err(e) = hotkey_manager.register(hk) {
             tracing::warn!(hotkey = ?hk, error = %e, "could not register global hotkey");
         }
@@ -188,6 +194,7 @@ pub fn run_overlay_with_signals(
         let running_c = Arc::clone(&running);
         let enabled_c = Arc::clone(&enabled);
         let paused_c = Arc::clone(&paused);
+        let subtitle_c = Arc::clone(&subtitle_mode);
         let force_rescan_c = Arc::clone(&force_rescan);
         let active_region_c = Arc::clone(&active_region);
         let ocr_busy_c = Arc::clone(&ocr_busy);
@@ -202,6 +209,7 @@ pub fn run_overlay_with_signals(
                     running_c,
                     enabled_c,
                     paused_c,
+                    subtitle_c,
                     force_rescan_c,
                     active_region_c,
                     ocr_busy_c,
@@ -218,7 +226,7 @@ pub fn run_overlay_with_signals(
     };
 
     tracing::info!(
-        "velox-overlay running | Hotkeys: Alt+T (Toggle), Alt+P (Pause), Alt+R (Rescan), Alt+Q (Quit)"
+        "velox-overlay running | Hotkeys: Ctrl+Alt+T (Toggle), Ctrl+Alt+S (Region), Ctrl+Alt+G (Game/Movie Subtitle), Ctrl+Alt+P (Pause), Ctrl+Alt+R (Rescan), Ctrl+Alt+Q (Quit)"
     );
 
     // -----------------------------------------------------------------------
@@ -231,11 +239,20 @@ pub fn run_overlay_with_signals(
     let mut last_rendered_gen = u64::MAX;
     let min_frame_interval = Duration::from_micros(1_000_000 / u64::from(cfg.target_fps.clamp(30, 240)));
     let mut last_present = Instant::now() - min_frame_interval;
+    let mut last_topmost_assert = Instant::now();
 
     while running.load(Ordering::Acquire) {
         if !window.pump_messages() {
             running.store(false, Ordering::Release);
             break;
+        }
+
+        // Keep overlay above borderless fullscreen games and fullscreen video players.
+        if enabled.load(Ordering::Acquire)
+            && last_topmost_assert.elapsed() >= Duration::from_millis(500)
+        {
+            window.assert_topmost();
+            last_topmost_assert = Instant::now();
         }
 
         // Drain global hotkeys.
@@ -247,20 +264,28 @@ pub fn run_overlay_with_signals(
                 let next = !enabled.load(Ordering::Acquire);
                 enabled.store(next, Ordering::Release);
                 last_rendered_gen = u64::MAX;
-                tracing::info!(enabled = next, "overlay toggled (Alt+T)");
+                tracing::info!(enabled = next, "overlay toggled (Ctrl+Alt+T)");
             } else if ev.id == hk_pause.id() {
                 let next = !paused.load(Ordering::Acquire);
                 paused.store(next, Ordering::Release);
                 last_rendered_gen = u64::MAX;
-                tracing::info!(paused = next, "tracking paused state changed (Alt+P)");
+                tracing::info!(paused = next, "tracking paused state changed (Ctrl+Alt+P)");
             } else if ev.id == hk_rescan.id() {
                 force_rescan.store(true, Ordering::Release);
-                tracing::info!("manual full-screen rescan requested (Alt+R)");
+                tracing::info!("manual full-screen rescan requested (Ctrl+Alt+R)");
+            } else if ev.id == hk_subtitle.id() {
+                let next = !subtitle_mode.load(Ordering::Acquire);
+                subtitle_mode.store(next, Ordering::Release);
+                force_rescan.store(true, Ordering::Release);
+                tracing::info!(
+                    subtitle_mode = next,
+                    "cinema & game subtitle mode toggled (Ctrl+Alt+G)"
+                );
             } else if ev.id == hk_region.id() {
                 let mon_idx = cfg.monitor_index;
                 let reg_slot = Arc::clone(&active_region);
                 let rescan_flag = Arc::clone(&force_rescan);
-                tracing::info!("interactive region selection requested (Alt+S)");
+                tracing::info!("interactive region selection requested (Ctrl+Alt+S)");
                 let _ = thread::Builder::new()
                     .name("velox-region-select".to_string())
                     .spawn(move || {
@@ -270,7 +295,7 @@ pub fn run_overlay_with_signals(
                         }
                     });
             } else if ev.id == hk_quit.id() {
-                tracing::info!("quit hotkey pressed (Alt+Q)");
+                tracing::info!("quit hotkey pressed (Ctrl+Alt+Q)");
                 running.store(false, Ordering::Release);
             }
         }
@@ -352,6 +377,7 @@ fn capture_and_track_loop(
     running: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    subtitle_mode: Arc<AtomicBool>,
     force_rescan: Arc<AtomicBool>,
     active_region: Arc<RwLock<Option<RectF>>>,
     ocr_busy: Arc<AtomicBool>,
@@ -403,6 +429,7 @@ fn capture_and_track_loop(
         cfg.idle_rescan_ms,
         cfg.block_ttl_ms,
     );
+    tracker.set_subtitle_mode(subtitle_mode.load(Ordering::Acquire));
 
     // Supports 60 Hz (16ms), 120 Hz (8ms), and 144+ Hz (6ms) DXGI frame acquisition cadence.
     let frame_timeout_ms = (1000 / cfg.target_fps.max(15)).clamp(4, 33);
@@ -415,6 +442,8 @@ fn capture_and_track_loop(
         let now_ms = start_instant.elapsed().as_millis() as u64;
         let is_enabled = enabled.load(Ordering::Acquire);
         let is_paused = paused.load(Ordering::Acquire);
+        let is_subtitle_mode = subtitle_mode.load(Ordering::Acquire);
+        tracker.set_subtitle_mode(is_subtitle_mode);
 
         let user_region = *active_region.read();
 
@@ -428,7 +457,14 @@ fn capture_and_track_loop(
         while let Ok(scan_res) = res_rx.try_recv() {
             received_new_scan = true;
             tracker.reconcile_scan_results(now_ms, scan_res.roi, scan_res.blocks);
-            if let Some(ref flow) = gpu_flow {
+            if is_subtitle_mode {
+                // Stable high-contrast cinema backdrop prevents flickering over moving video/game scenes.
+                let cinema_bg = RgbaColor::new(0.04, 0.05, 0.08, cfg.mask_opacity);
+                for b in tracker.blocks_mut() {
+                    b.bg_color = cinema_bg;
+                    b.fg_color = RgbaColor::LIGHT_TEXT;
+                }
+            } else if let Some(ref flow) = gpu_flow {
                 let rects: Vec<RectF> = tracker.blocks().iter().map(|b| b.rect).collect();
                 if let Ok(colors) = flow.sample_box_colors(&rects) {
                     tracker.apply_sampled_colors(&colors, cfg.mask_opacity);
@@ -496,9 +532,10 @@ fn capture_and_track_loop(
 
         let (motion, dirty_rects) = match acquired {
             Some(meta) => {
-                // Skip HLSL optical flow completely if no active blocks need scroll-tracking
-                // or if WinEvent/DWM already provided the exact displacement vector (0% GPU waste!).
-                let need_gpu_flow = meta.desktop_updated
+                // Skip HLSL optical flow completely in Cinema/Game Subtitle Mode, when no active
+                // blocks need scroll-tracking, or when WinEvent/DWM already provided displacement.
+                let need_gpu_flow = !is_subtitle_mode
+                    && meta.desktop_updated
                     && hook_motion.is_none()
                     && meta.dwm_motion.is_none()
                     && !tracker.blocks().is_empty();
@@ -554,7 +591,12 @@ fn capture_and_track_loop(
                 }
             }
             ScanDecision::ScanRoi(roi) => {
+                // In Subtitle Mode, a user-locked Ctrl+Alt+S region overrides the default lower
+                // subtitle band (e.g. for RPG top dialogue boxes or Windows Live Captions).
                 let effective_roi = match user_region {
+                    Some(bounds) if is_subtitle_mode => {
+                        bounds.clamp_to_bounds(width as f32, height as f32)
+                    }
                     Some(bounds) => roi.intersection(bounds),
                     None => Some(roi),
                 };
@@ -858,10 +900,10 @@ fn build_tray_icon() -> Result<
     AppError,
 > {
     let menu = Menu::new();
-    let item_toggle = MenuItem::new("Aç / Kapat (Alt+T)", true, None);
-    let item_pause = MenuItem::new("Duraklat / Devam Et (Alt+P)", true, None);
-    let item_rescan = MenuItem::new("Ekranı Yeniden Tara (Alt+R)", true, None);
-    let item_quit = MenuItem::new("Çıkış (Alt+Q)", true, None);
+    let item_toggle = MenuItem::new("Aç / Kapat (Ctrl+Alt+T)", true, None);
+    let item_pause = MenuItem::new("Duraklat / Devam Et (Ctrl+Alt+P)", true, None);
+    let item_rescan = MenuItem::new("Ekranı Yeniden Tara (Ctrl+Alt+R)", true, None);
+    let item_quit = MenuItem::new("Çıkış (Ctrl+Alt+Q)", true, None);
 
     menu.append_items(&[
         &item_toggle,

@@ -279,8 +279,12 @@ fn merge_horizontal_lines(
             let overlap_ratio = horiz_overlap / min_w;
 
             let left_aligned = left_diff <= ref_h * 2.2;
+            let rect_cx = rect.x + rect.width * 0.5;
+            let cluster_cx = cluster.rect.x + cluster.rect.width * 0.5;
+            let center_aligned = (rect_cx - cluster_cx).abs() <= ref_h * 3.8 && overlap_ratio >= 0.25;
             let centered_or_overlapping =
-                overlap_ratio >= 0.35 && left_diff <= cluster.rect.width * 0.55;
+                (overlap_ratio >= 0.35 && left_diff <= cluster.rect.width * 0.55)
+                    || center_aligned;
 
             if !(left_aligned || centered_or_overlapping) {
                 continue;
@@ -564,6 +568,26 @@ mod tests {
         assert_eq!(blocks[1].source_text, "逃げろ");
         // Verify narrow vertical bubble was widened for horizontal Turkish readability.
         assert!(blocks[1].rect.width >= 110.0);
+    }
+
+    #[test]
+    fn merges_centered_two_line_movie_subtitle_into_single_sentence() {
+        let lines = vec![
+            mk_line("Wait!", 910.0, 910.0, 100.0, 34.0),
+            mk_line(
+                "We need to reach the extraction point before sunrise.",
+                560.0,
+                952.0,
+                800.0,
+                34.0,
+            ),
+        ];
+        let blocks = merge_lines_to_blocks_with_options(&lines, 0.0, 0.0, "en", "tr", false);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].source_text,
+            "Wait! We need to reach the extraction point before sunrise."
+        );
     }
 
     #[test]

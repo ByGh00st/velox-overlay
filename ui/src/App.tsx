@@ -8,6 +8,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  Film,
   Globe,
   Info,
   KeyRound,
@@ -42,6 +43,7 @@ const INITIAL_STATUS: EngineStatus = {
   running: false,
   visible: true,
   paused: false,
+  subtitle_mode: false,
   ram_mb: 0,
   active_blocks: 0,
   cache_hits: 0,
@@ -485,6 +487,12 @@ export default function App() {
                 </p>
               </div>
               <div className="btn-row">
+                {(config.subtitle_mode || status.subtitle_mode) && (
+                  <span className="badge badge-success">
+                    <Film size={12} />
+                    <span>Film &amp; Oyun Altyazı Modu</span>
+                  </span>
+                )}
                 {config.manga_mode && (
                   <span className="badge badge-success">
                     <BookOpen size={12} />
@@ -518,7 +526,7 @@ export default function App() {
                   className="btn"
                   disabled={selectingRegion}
                   onClick={() => void handleSelectRegion()}
-                  title="Ekranda çevrilecek özel dikdörtgen bölge seçin (Alt+S)"
+                  title="Ekranda çevrilecek özel dikdörtgen bölge seçin (Ctrl+Alt+S)"
                 >
                   <Crop size={14} />
                   <span>
@@ -526,7 +534,7 @@ export default function App() {
                       ? "Bölge Seçiliyor..."
                       : status.active_region
                         ? `Bölge: ${Math.round(status.active_region.width)}×${Math.round(status.active_region.height)}`
-                        : "Bölge Seç (Alt+S)"}
+                        : "Bölge Seç (Ctrl+Alt+S)"}
                   </span>
                 </button>
 
@@ -549,7 +557,7 @@ export default function App() {
                       className="btn btn-icon"
                       onClick={() => void handleToggleVisible()}
                       aria-label={status.visible ? "Katmanı gizle" : "Katmanı göster"}
-                      title="Katmanı Göster / Gizle (Alt+T)"
+                      title="Katmanı Göster / Gizle (Ctrl+Alt+T)"
                     >
                       {status.visible ? <Eye size={16} /> : <EyeOff size={16} />}
                     </button>
@@ -558,7 +566,7 @@ export default function App() {
                       className="btn btn-icon"
                       onClick={() => void handleTogglePause()}
                       aria-label={status.paused ? "Devam ettir" : "Duraklat"}
-                      title="Duraklat / Devam Et (Alt+P)"
+                      title="Duraklat / Devam Et (Ctrl+Alt+P)"
                     >
                       {status.paused ? <Play size={16} /> : <Pause size={16} />}
                     </button>
@@ -567,7 +575,7 @@ export default function App() {
                       className="btn btn-icon"
                       onClick={() => void handleRescan()}
                       aria-label="Ekranı yeniden tara"
-                      title="Yeniden Tara (Alt+R)"
+                      title="Yeniden Tara (Ctrl+Alt+R)"
                     >
                       <RefreshCw size={16} />
                     </button>
@@ -659,7 +667,30 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="toggle-row" style={{ marginTop: 14, paddingBottom: 0 }}>
+              <div className="toggle-row" style={{ marginTop: 14 }}>
+                <div>
+                  <div className="toggle-title">
+                    Film &amp; Tam Ekran Oyun Altyazı Modu (Ctrl+Alt+G)
+                  </div>
+                  <div className="toggle-desc">
+                    Alt altyazı bandını 200 ms hızla tarar, kamera hareketinde takibi durdurmaz
+                    ve koyu sinema altlığı çizer. Altyazısız İngilizce video/oyunlarda Windows
+                    Canlı Altyazı (Win+Ctrl+L) ile birlikte kullanabilirsiniz.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={config.subtitle_mode}
+                  aria-label="Film ve oyun altyazı modu"
+                  className={`switch ${config.subtitle_mode ? "on" : ""}`}
+                  onClick={() =>
+                    void persistConfig({ ...config, subtitle_mode: !config.subtitle_mode })
+                  }
+                />
+              </div>
+
+              <div className="toggle-row" style={{ paddingBottom: 0 }}>
                 <div>
                   <div className="toggle-title">
                     Manga &amp; Çizgi Roman Dikey Okuma Modu (Sağdan Sola)
@@ -1405,7 +1436,7 @@ export default function App() {
                   onClick={() => void handleSelectRegion()}
                 >
                   <Crop size={14} />
-                  <span>Özel Bölge Seç (Alt+S)</span>
+                  <span>Özel Bölge Seç (Ctrl+Alt+S)</span>
                 </button>
                 {status.active_region && (
                   <button
@@ -1425,28 +1456,32 @@ export default function App() {
 
             <section className="card">
               <h2 className="card-title">
-                <span>Genel Klavye Kısayolları</span>
+                <span>Genel Klavye Kısayolları (Çakışmasız Ctrl+Alt)</span>
               </h2>
               <div className="kbd-grid">
                 <div className="kbd-item">
                   <span>Çeviri Katmanını Aç / Kapat</span>
-                  <kbd>Alt + T</kbd>
+                  <kbd>Ctrl + Alt + T</kbd>
                 </div>
                 <div className="kbd-item">
-                  <span>Özel Bölge Seç (Manga / Diyalog)</span>
-                  <kbd>Alt + S</kbd>
+                  <span>Özel Bölge Seç (Manga / Diyalog / Canlı Altyazı)</span>
+                  <kbd>Ctrl + Alt + S</kbd>
+                </div>
+                <div className="kbd-item">
+                  <span>Film &amp; Oyun Altyazı Modunu Aç / Kapat</span>
+                  <kbd>Ctrl + Alt + G</kbd>
                 </div>
                 <div className="kbd-item">
                   <span>Takibi Duraklat / Devam Et</span>
-                  <kbd>Alt + P</kbd>
+                  <kbd>Ctrl + Alt + P</kbd>
                 </div>
                 <div className="kbd-item">
                   <span>Ekranı Zorla Yeniden Tara</span>
-                  <kbd>Alt + R</kbd>
+                  <kbd>Ctrl + Alt + R</kbd>
                 </div>
                 <div className="kbd-item">
                   <span>Çeviri Motorunu Durdur</span>
-                  <kbd>Alt + Q</kbd>
+                  <kbd>Ctrl + Alt + Q</kbd>
                 </div>
               </div>
             </section>

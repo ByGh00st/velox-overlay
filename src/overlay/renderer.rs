@@ -202,7 +202,10 @@ impl DirectCompositionRenderer {
             }
 
             if scene.paused && scene.enabled {
-                self.draw_status_pill(scene.screen_width as f32, "VELOX DURAKLATILDI (Alt+P)");
+                self.draw_status_pill(
+                    scene.screen_width as f32,
+                    "VELOX DURAKLATILDI (Ctrl+Alt+P)",
+                );
             }
 
             self.d2d_ctx.EndDraw(None, None)?;
@@ -276,7 +279,7 @@ impl DirectCompositionRenderer {
     }
 
     unsafe fn draw_status_pill(&self, screen_w: f32, label: &str) {
-        let pill_w = 210.0f32;
+        let pill_w = 248.0f32;
         let pill_h = 28.0f32;
         let rect = D2D_RECT_F {
             left: (screen_w - pill_w - 18.0).max(8.0),

@@ -27,8 +27,8 @@
     <text x="14" y="166" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• DWM GetFrameMoveRects</text>
     <text x="14" y="184" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• HLSL 16×16 Optical Flow</text>
     <line x1="14" y1="200" x2="221" y2="200" stroke="#E2E8F0"/>
-    <text x="14" y="222" fill="#059669" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="600">Velocity Gate (90ms settle)</text>
-    <text x="14" y="240" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11">Pauses OCR while scrolling</text>
+    <text x="14" y="222" fill="#059669" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="600">Velocity Gate &amp; Subtitle Mode</text>
+    <text x="14" y="240" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11">Scroll settle or 200ms game/movie</text>
   </g>
 
   <!-- Stage 2 -->
@@ -36,14 +36,14 @@
     <rect width="235" height="260" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
     <rect width="235" height="34" rx="12" fill="#ECFDF5"/>
     <rect y="20" width="235" height="14" fill="#ECFDF5"/>
-    <text x="14" y="22" fill="#047857" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">2. ASYNC OCR &amp; MERGER</text>
-    <text x="14" y="58" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Windows.Media.Ocr (WinRT)</text>
-    <text x="14" y="75" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11.5">Localized Dirty-ROI readback</text>
-    <text x="14" y="92" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11.5">~11–15 ms recognition latency</text>
+    <text x="14" y="22" fill="#047857" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">2. TRIPLE OCR &amp; MERGER</text>
+    <text x="14" y="58" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Selectable Local OCR Backends</text>
+    <text x="14" y="75" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• WinRT OCR (11–15 ms default)</text>
+    <text x="14" y="92" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• PP-OCRv5 + MangaOCR ONNX</text>
     <line x1="14" y1="108" x2="221" y2="108" stroke="#E2E8F0"/>
     <text x="14" y="130" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Smart Block Clustering</text>
-    <text x="14" y="148" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• Column-aware paragraph merge</text>
-    <text x="14" y="166" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• De-hyphenation &amp; noise filter</text>
+    <text x="14" y="148" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• Centered movie/game subtitles</text>
+    <text x="14" y="166" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• RTL Manga bubbles &amp; columns</text>
     <text x="14" y="184" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• Multi-script Unicode classifier</text>
     <line x1="14" y1="200" x2="221" y2="200" stroke="#E2E8F0"/>
     <text x="14" y="222" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="600">EcoQoS Below-Normal Thread</text>
@@ -55,17 +55,17 @@
     <rect width="235" height="260" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
     <rect width="235" height="34" rx="12" fill="#FEF3C7"/>
     <rect y="20" width="235" height="14" fill="#FEF3C7"/>
-    <text x="14" y="22" fill="#B45309" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">3. DUAL-ENGINE NMT</text>
+    <text x="14" y="22" fill="#B45309" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">3. TRIPLE-ENGINE NMT</text>
     <text x="14" y="58" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">L1 xxh3_64 LRU Cache</text>
     <text x="14" y="75" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11.5">&lt; 0.01 ms scroll-back hit</text>
     <line x1="14" y1="92" x2="221" y2="92" stroke="#E2E8F0"/>
     <text x="14" y="114" fill="#1D4ED8" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Ultra-Lite Mode (Default)</text>
-    <text x="14" y="131" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• ~16 MB total process RAM</text>
-    <text x="14" y="148" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• 20 languages, single batch</text>
-    <line x1="14" y1="164" x2="221" y2="164" stroke="#E2E8F0"/>
-    <text x="14" y="186" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Offline ONNX Mode</text>
-    <text x="14" y="203" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• opus-mt-tc-big-en-tr INT8+Q4</text>
-    <text x="14" y="220" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• 20s idle auto-unload (0.1 MB)</text>
+    <text x="14" y="131" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• ~16 MB RAM • 20 languages</text>
+    <line x1="14" y1="147" x2="221" y2="147" stroke="#E2E8F0"/>
+    <text x="14" y="168" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">BYOK Context &amp; Offline ONNX</text>
+    <text x="14" y="185" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• DeepL / Gemini / OpenAI / Ollama</text>
+    <text x="14" y="202" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• Local EN→TR INT8+Q4 (SHA-256)</text>
+    <text x="14" y="219" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• 20s idle auto-unload (0.1 MB)</text>
     <text x="14" y="237" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11">Arena off + zero thread spin</text>
   </g>
 
@@ -77,7 +77,7 @@
     <text x="14" y="22" fill="#4338CA" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">4. NATIVE OVERLAY</text>
     <text x="14" y="58" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">DirectComposition + D2D1</text>
     <text x="14" y="75" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11.5">Event-driven 0-FPS idle redraw</text>
-    <text x="14" y="92" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11.5">Click-through transparent HWND</text>
+    <text x="14" y="92" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11.5">HWND_TOPMOST fullscreen lock</text>
     <line x1="14" y1="108" x2="222" y2="108" stroke="#E2E8F0"/>
     <text x="14" y="130" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Visual Seam Blending</text>
     <text x="14" y="148" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">• HLSL perimeter BG sampler</text>

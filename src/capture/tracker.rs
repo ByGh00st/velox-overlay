@@ -23,6 +23,7 @@ pub struct ScrollTracker {
     settle_delay_ms: u64,
     idle_rescan_ms: u64,
     block_ttl_ms: u64,
+    subtitle_mode: bool,
 
     is_scrolling: bool,
     pending_rescan_after_motion: bool,
@@ -51,6 +52,7 @@ impl ScrollTracker {
             settle_delay_ms,
             idle_rescan_ms,
             block_ttl_ms,
+            subtitle_mode: false,
             is_scrolling: false,
             pending_rescan_after_motion: true,
             last_motion_ms: 0,
@@ -79,6 +81,32 @@ impl ScrollTracker {
         self.blocks.clear();
     }
 
+    /// Toggles Cinema & Game Subtitle Mode: decouples OCR from scene/camera motion and polls
+    /// the lower subtitle band rapidly (~200 ms) so fullscreen games and movies stay synchronized.
+    pub fn set_subtitle_mode(&mut self, enabled: bool) {
+        if self.subtitle_mode != enabled {
+            self.subtitle_mode = enabled;
+            self.blocks.clear();
+            self.is_scrolling = false;
+            self.pending_rescan_after_motion = false;
+            self.pending_dirty_union = None;
+            self.accumulated_dx = 0.0;
+            self.accumulated_dy = 0.0;
+            self.last_scan_ms = 0;
+        }
+    }
+
+    /// Default lower-third centered subtitle band for fullscreen movies and games when no
+    /// custom `Ctrl+Alt+S` capture region is locked.
+    pub fn default_subtitle_band(screen_w: f32, screen_h: f32) -> RectF {
+        RectF::new(
+            (screen_w * 0.06).floor(),
+            (screen_h * 0.68).floor(),
+            (screen_w * 0.88).ceil().max(64.0),
+            (screen_h * 0.30).ceil().max(48.0),
+        )
+    }
+
     pub fn blocks(&self) -> &[TrackedBlock] {
         &self.blocks
     }
@@ -96,6 +124,28 @@ impl ScrollTracker {
         dirty_rects: &[RectF],
         ocr_busy: bool,
     ) -> ScanDecision {
+        // Cinema & Game Subtitle Mode: video backgrounds and 3D game cameras move continuously,
+        // so bypass scroll-velocity suppression and poll the subtitle band rapidly (~200 ms).
+        if self.subtitle_mode {
+            let subtitle_ttl = self.block_ttl_ms.min(4_500);
+            self.blocks
+                .retain(|b| now_ms.saturating_sub(b.last_seen_ms) <= subtitle_ttl);
+
+            if ocr_busy {
+                return ScanDecision::Skip;
+            }
+            const SUBTITLE_POLL_MS: u64 = 200;
+            if self.last_scan_ms == 0 || now_ms.saturating_sub(self.last_scan_ms) >= SUBTITLE_POLL_MS
+            {
+                self.last_scan_ms = now_ms;
+                return ScanDecision::ScanRoi(Self::default_subtitle_band(
+                    self.screen_w,
+                    self.screen_h,
+                ));
+            }
+            return ScanDecision::Skip;
+        }
+
         // Record any non-empty dirty rects from DXGI.
         for &r in dirty_rects {
             if r.is_valid() {
@@ -361,5 +411,41 @@ mod tests {
         };
         tracker.on_frame(26, big_up, &[], false);
         assert!(tracker.blocks().is_empty());
+    }
+
+    #[test]
+    fn subtitle_mode_ignores_camera_motion_and_polls_subtitle_band_rapidly() {
+        let mut tracker = ScrollTracker::new(1920, 1080, 2.5, 90, 2000, 15_000);
+        tracker.set_subtitle_mode(true);
+
+        let fast_camera_pan = MotionVector {
+            dx: 48.0,
+            dy: -36.0,
+            confidence: 0.95,
+            source: MotionSource::GpuOpticalFlow,
+        };
+
+        // First frame immediately scans the lower subtitle band even during fast motion.
+        match tracker.on_frame(100, fast_camera_pan, &[], false) {
+            ScanDecision::ScanRoi(roi) => {
+                assert!(roi.y >= 700.0 && roi.bottom() <= 1080.0);
+            }
+            other => panic!("expected lower-band ScanRoi in subtitle mode, got {other:?}"),
+        }
+
+        // Active subtitle block stays anchored despite camera panning.
+        tracker.reconcile_scan_results(100, None, vec![mk_block(1, 600.0, 920.0, 99)]);
+        assert_eq!(
+            tracker.on_frame(180, fast_camera_pan, &[], false),
+            ScanDecision::Skip
+        );
+        assert!((tracker.blocks()[0].rect.x - 600.0).abs() < 1e-3);
+        assert!((tracker.blocks()[0].rect.y - 920.0).abs() < 1e-3);
+
+        // After 200ms cadence -> next subtitle band scan fires immediately.
+        assert!(matches!(
+            tracker.on_frame(305, fast_camera_pan, &[], false),
+            ScanDecision::ScanRoi(_)
+        ));
     }
 }
