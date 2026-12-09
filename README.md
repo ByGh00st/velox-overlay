@@ -189,12 +189,6 @@ You can also view installed OCR packs and copy one-click PowerShell install comm
 
 ---
 
-## Roadmap
-
-- [x] **v0.1.0:** DXGI + HLSL Optical Flow + WinEvent scroll lock, `WDA_EXCLUDEFROMCAPTURE` DirectComposition overlay, 20-language Ultra-Lite mode (~16 MB RAM), Offline EN→TR ONNX INT8+Q4 with idle RAM eviction, EcoQoS/WARP potato-PC support, and modern Tauri v2 desktop UI.
-- [x] **v0.2.0:** Right-to-Left vertical **Manga Mode**, optional **PaddleOCR PP-OCRv5 ONNX** backend (DBNet + 90° vertical rotation + SVTR CTC), and **Context-Aware BYOK** engine (DeepL Free/Pro, Google Gemini, OpenAI-compatible, and local Ollama with rolling dialogue memory & masked secret storage).
-- [x] **v0.3.0:** Dedicated **MangaOCR furigana ONNX** model (`ViT + 2-layer Japanese BERT`, 111 MB quantized), interactive **`Alt + S` Region-Select Capture**, **Multi-Monitor Enumeration & Selector UI**, **60 / 120 / 144 FPS** Condvar-paced triple-buffered DirectComposition scroll tracking, and automatic **ALL-CAPS comic/webtoon sentence-case normalization**.
-
 ## License
 
 Released under the [MIT License](LICENSE).
