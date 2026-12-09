@@ -59,15 +59,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("--help" | "-h") => {
             println!(
                 "velox-overlay v{}\n\
-                 Ultra-lightweight Windows 11 real-time screen translation overlay (EN/Auto -> TR)\n\n\
+                 Ultra-lightweight Windows 10/11 real-time screen translation overlay (20 languages)\n\n\
                  USAGE:\n\
-                   velox-overlay [--mode ultra-lite|offline] [--subtitle-mode]  Start live overlay\n\
-                   velox-overlay --download-model                 Download offline ONNX INT8+Q4 model\n\
-                   velox-overlay --translate [--mode ...] TEXT    Translate text & report latency + RAM\n\
+                   velox-overlay [--from auto|en|ja|...] [--to tr|en|de|...] [--mode ultra-lite|offline] [--subtitle-mode]\n\
+                   velox-overlay --download-model                 Download offline ONNX INT8+Q4 model (EN->TR)\n\
+                   velox-overlay --translate [--from ..] [--to ..] TEXT   Translate text & report latency + RAM\n\
                    velox-overlay --check-env                      Inspect WinRT OCR & mode readiness\n\n\
                  MODES:\n\
-                   ultra-lite       Default. < 25 MB RAM always, 0% CPU burst, 0 FPS game impact\n\
-                   offline          100% internet-free local ONNX model with 20s idle RAM auto-unload\n\
+                   ultra-lite       Default. < 25 MB RAM always, 0% CPU burst, 0 FPS game impact (20 languages)\n\
+                   offline          100% internet-free local ONNX model (EN->TR) with 20s idle RAM auto-unload\n\
                    --subtitle-mode  Fast 200ms Cinema & Fullscreen Game subtitle band mode\n\n\
                  HOTKEYS (Conflict-Free Ctrl+Alt):\n\
                    Ctrl+Alt+T  Toggle overlay visibility\n\

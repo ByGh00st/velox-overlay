@@ -245,6 +245,38 @@ pub fn is_valid_target_lang(code: &str) -> bool {
     find_language(code).is_some_and(|l| l.selectable_as_target)
 }
 
+/// Returns the DirectWrite BCP-47 locale tag for rendering `target_lang` text with authentic
+/// regional glyph forms (e.g. `ja-JP` vs `zh-CN` vs `zh-TW` Han unification, `ar-SA`, `tr-TR`).
+pub fn dwrite_locale_for_target(target_lang: &str) -> &'static str {
+    match target_lang.to_ascii_lowercase().as_str() {
+        "tr" => "tr-TR",
+        "en" => "en-US",
+        "de" => "de-DE",
+        "fr" => "fr-FR",
+        "es" => "es-ES",
+        "it" => "it-IT",
+        "pt" => "pt-BR",
+        "ru" => "ru-RU",
+        "uk" => "uk-UA",
+        "ja" => "ja-JP",
+        "zh-cn" => "zh-CN",
+        "zh-tw" => "zh-TW",
+        "ko" => "ko-KR",
+        "ar" => "ar-SA",
+        "nl" => "nl-NL",
+        "pl" => "pl-PL",
+        "sv" => "sv-SE",
+        "el" => "el-GR",
+        "hi" => "hi-IN",
+        _ => "en-US",
+    }
+}
+
+/// Returns `true` when `target_lang` is written right-to-left (Arabic).
+pub fn is_rtl_language(code: &str) -> bool {
+    find_language(code).is_some_and(|l| l.script == ScriptFamily::Arabic)
+}
+
 /// Returns the best WinRT OCR BCP-47 tag for the given source language code.
 pub fn recommended_ocr_tag(source_lang: &str, preferred_fallback: &str) -> String {
     if source_lang.eq_ignore_ascii_case("auto") {
@@ -306,5 +338,17 @@ mod tests {
         assert_eq!(char_script('ع'), Some(ScriptFamily::Arabic));
         assert_eq!(char_script('Ω'), Some(ScriptFamily::Greek));
         assert_eq!(char_script('ş'), Some(ScriptFamily::Latin));
+    }
+
+    #[test]
+    fn maps_target_locales_and_rtl_flags() {
+        assert_eq!(dwrite_locale_for_target("tr"), "tr-TR");
+        assert_eq!(dwrite_locale_for_target("en"), "en-US");
+        assert_eq!(dwrite_locale_for_target("ja"), "ja-JP");
+        assert_eq!(dwrite_locale_for_target("zh-CN"), "zh-CN");
+        assert_eq!(dwrite_locale_for_target("ar"), "ar-SA");
+        assert!(is_rtl_language("ar"));
+        assert!(!is_rtl_language("en"));
+        assert!(!is_rtl_language("tr"));
     }
 }

@@ -286,21 +286,46 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(ManagedController(Arc::clone(&controller)))
         .setup(move |app| {
-            let show_item =
-                MenuItem::with_id(app, "show", "Kontrol Panelini Aç", true, None::<&str>)?;
-            let toggle_item = MenuItem::with_id(
+            let is_en = app
+                .state::<ManagedController>()
+                .0
+                .config()
+                .ui_lang
+                .eq_ignore_ascii_case("en");
+            let show_item = MenuItem::with_id(
                 app,
-                "toggle",
-                "Çeviri Katmanını Aç / Kapat",
+                "show",
+                if is_en {
+                    "Open Control Center"
+                } else {
+                    "Kontrol Panelini Aç"
+                },
                 true,
                 None::<&str>,
             )?;
-            let quit_item = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
+            let toggle_item = MenuItem::with_id(
+                app,
+                "toggle",
+                if is_en {
+                    "Toggle Overlay (Ctrl+Alt+T)"
+                } else {
+                    "Çeviri Katmanını Aç / Kapat (Ctrl+Alt+T)"
+                },
+                true,
+                None::<&str>,
+            )?;
+            let quit_item = MenuItem::with_id(
+                app,
+                "quit",
+                if is_en { "Quit" } else { "Çıkış" },
+                true,
+                None::<&str>,
+            )?;
             let menu = Menu::with_items(app, &[&show_item, &toggle_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Velox Overlay — Çoklu Dil Ekran Çeviri");
+                .tooltip("Velox Overlay — Real-Time Screen Translator");
 
             if let Some(icon) = app.default_window_icon().cloned() {
                 tray_builder = tray_builder.icon(icon);

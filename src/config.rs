@@ -85,9 +85,12 @@ pub struct AppConfig {
     /// Source language code (`"auto"`, `"en"`, `"ja"`, `"ru"`, `"de"`, etc.).
     #[serde(default = "default_source_lang")]
     pub source_lang: String,
-    /// Target language code (`"tr"`, `"en"`, `"de"`, `"ja"`, etc.).
+    /// Target language code (`"tr"`, `"en"`, `"de"`, `"ja"`, `"es"`, `"ar"`, etc.).
     #[serde(default = "default_target_lang")]
     pub target_lang: String,
+    /// Desktop UI & status pill display language (`"tr"` or `"en"`).
+    #[serde(default = "default_ui_lang")]
+    pub ui_lang: String,
     /// BYOK provider selection (API key itself is stored separately in `secrets.json`).
     #[serde(default)]
     pub byok_provider: ByokProvider,
@@ -161,6 +164,7 @@ impl Default for AppConfig {
             subtitle_mode: false,
             source_lang: default_source_lang(),
             target_lang: default_target_lang(),
+            ui_lang: default_ui_lang(),
             byok_provider: ByokProvider::DeeplFree,
             byok_model: default_byok_model(),
             byok_endpoint: default_byok_endpoint(),
@@ -229,6 +233,9 @@ impl AppConfig {
         if !is_valid_target_lang(&self.target_lang) {
             self.target_lang = default_target_lang();
         }
+        if !matches!(self.ui_lang.as_str(), "tr" | "en") {
+            self.ui_lang = default_ui_lang();
+        }
         if let Some(reg) = self.capture_region
             && (!reg.to_rect_f().is_valid() || reg.width < 24.0 || reg.height < 24.0)
         {
@@ -255,6 +262,10 @@ fn default_source_lang() -> String {
 }
 
 fn default_target_lang() -> String {
+    "tr".to_string()
+}
+
+fn default_ui_lang() -> String {
     "tr".to_string()
 }
 

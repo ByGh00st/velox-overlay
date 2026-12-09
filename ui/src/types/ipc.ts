@@ -51,6 +51,7 @@ export interface AppConfig {
   subtitle_mode: boolean;
   source_lang: string;
   target_lang: string;
+  ui_lang: "tr" | "en";
   byok_provider: ByokProvider;
   byok_model: string;
   byok_endpoint: string;

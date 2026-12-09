@@ -22,7 +22,9 @@ use crate::capture::tracker::{ScanDecision, ScrollTracker};
 use crate::capture::win_event::WinEventMotionMonitor;
 use crate::config::{AppConfig, OcrEngineMode, TranslatorMode};
 use crate::error::AppError;
-use crate::lang::{is_offline_pair_supported, recommended_ocr_tag};
+use crate::lang::{
+    dwrite_locale_for_target, is_offline_pair_supported, is_rtl_language, recommended_ocr_tag,
+};
 use crate::ocr::OcrBackend;
 use crate::ocr::manga_ocr::MangaOcrBackend;
 use crate::ocr::merger::merge_lines_to_blocks_with_options;
@@ -114,13 +116,16 @@ pub fn run_overlay_with_signals(
     // -----------------------------------------------------------------------
     let window = OverlayWindow::create_for_monitor(cfg.monitor_index)?;
     let (win_w, win_h) = window.dimensions();
-    let renderer = DirectCompositionRenderer::new(
+    let renderer = DirectCompositionRenderer::new_for_locale(
         window.hwnd(),
         win_w,
         win_h,
         cfg.min_font_size,
         cfg.max_font_size,
         cfg.fade_in_ms,
+        dwrite_locale_for_target(&cfg.target_lang),
+        is_rtl_language(&cfg.target_lang),
+        &cfg.ui_lang,
     )?;
 
     // -----------------------------------------------------------------------
@@ -147,7 +152,7 @@ pub fn run_overlay_with_signals(
     // 3. Optional System Tray Icon & Menu (enabled in standalone CLI mode)
     // -----------------------------------------------------------------------
     let tray_bundle = if signals.with_tray_icon {
-        Some(build_tray_icon()?)
+        Some(build_tray_icon(&cfg.source_lang, &cfg.target_lang, &cfg.ui_lang)?)
     } else {
         None
     };
@@ -889,7 +894,11 @@ fn apply_low_impact_thread_qos() {
     }
 }
 
-fn build_tray_icon() -> Result<
+fn build_tray_icon(
+    source_lang: &str,
+    target_lang: &str,
+    ui_lang: &str,
+) -> Result<
     (
         TrayIcon,
         tray_icon::menu::MenuId,
@@ -899,11 +908,44 @@ fn build_tray_icon() -> Result<
     ),
     AppError,
 > {
+    let is_en = ui_lang.eq_ignore_ascii_case("en");
     let menu = Menu::new();
-    let item_toggle = MenuItem::new("Aç / Kapat (Ctrl+Alt+T)", true, None);
-    let item_pause = MenuItem::new("Duraklat / Devam Et (Ctrl+Alt+P)", true, None);
-    let item_rescan = MenuItem::new("Ekranı Yeniden Tara (Ctrl+Alt+R)", true, None);
-    let item_quit = MenuItem::new("Çıkış (Ctrl+Alt+Q)", true, None);
+    let item_toggle = MenuItem::new(
+        if is_en {
+            "Toggle Overlay (Ctrl+Alt+T)"
+        } else {
+            "Aç / Kapat (Ctrl+Alt+T)"
+        },
+        true,
+        None,
+    );
+    let item_pause = MenuItem::new(
+        if is_en {
+            "Pause / Resume (Ctrl+Alt+P)"
+        } else {
+            "Duraklat / Devam Et (Ctrl+Alt+P)"
+        },
+        true,
+        None,
+    );
+    let item_rescan = MenuItem::new(
+        if is_en {
+            "Force Rescan (Ctrl+Alt+R)"
+        } else {
+            "Ekranı Yeniden Tara (Ctrl+Alt+R)"
+        },
+        true,
+        None,
+    );
+    let item_quit = MenuItem::new(
+        if is_en {
+            "Quit (Ctrl+Alt+Q)"
+        } else {
+            "Çıkış (Ctrl+Alt+Q)"
+        },
+        true,
+        None,
+    );
 
     menu.append_items(&[
         &item_toggle,
@@ -915,9 +957,14 @@ fn build_tray_icon() -> Result<
     .map_err(|e| AppError::Config(format!("failed to build tray menu: {e}")))?;
 
     let icon = synthesize_tray_icon()?;
+    let tooltip = format!(
+        "Velox Overlay — {} → {}",
+        source_lang.to_uppercase(),
+        target_lang.to_uppercase()
+    );
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Velox Overlay — EN → TR Canlı Ekran Çeviri")
+        .with_tooltip(tooltip)
         .with_icon(icon)
         .build()
         .map_err(|e| AppError::Config(format!("failed to create tray icon: {e}")))?;

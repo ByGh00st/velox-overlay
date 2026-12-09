@@ -1,0 +1,343 @@
+export type UiLang = "tr" | "en";
+
+export interface UiStrings {
+  brandSub: string;
+  navOverview: string;
+  navLanguages: string;
+  navSettings: string;
+  themeDark: string;
+  themeLight: string;
+  uiLangToggle: string;
+  statusReady: string;
+  statusRunning: string;
+  statusHidden: string;
+  statusPaused: string;
+  overviewTitle: string;
+  overviewSub: string;
+  badgeSubtitleMode: string;
+  badgeMangaMode: string;
+  badgeUltraLite: string;
+  badgeOffline: string;
+  badgeByok: string;
+  heroStoppedDesc: string;
+  regionSelecting: string;
+  regionSelectBtn: string;
+  regionSelectTitle: string;
+  regionClearTitle: string;
+  btnStart: string;
+  btnStop: string;
+  langPairTitle: string;
+  offlinePairWarn: string;
+  sourceLangLabel: string;
+  targetLangLabel: string;
+  swapLangTitle: string;
+  quickTargetsLabel: string;
+  subtitleModeTitle: string;
+  subtitleModeDesc: string;
+  mangaModeTitle: string;
+  mangaModeDesc: string;
+  metricRam: string;
+  metricRamSub: string;
+  metricBlocks: string;
+  metricBlocksSub: string;
+  metricCache: string;
+  metricCacheSub: (hits: number, misses: number) => string;
+  metricOcrNmt: string;
+  previewTitle: string;
+  previewPlaceholder: string;
+  previewShortcut: string;
+  previewBusy: string;
+  previewRun: string;
+  langsPageTitle: string;
+  langsPageSub: string;
+  winrtInstalledCount: (n: number) => string;
+  ocrEngineTitle: string;
+  ready: string;
+  missing: string;
+  winrtDesc: string;
+  paddleDesc: string;
+  mangaOcrDesc: string;
+  supportedLangsTitle: (n: number) => string;
+  searchLangPlaceholder: string;
+  winrtInstalled: string;
+  winrtMissing: string;
+  setAsTarget: string;
+  activeTarget: string;
+  setAsSource: string;
+  activeSource: string;
+  copyCmdCopied: string;
+  copyCmd: string;
+  settingsTitle: string;
+  settingsSub: string;
+  interfaceLangTitle: string;
+  interfaceLangDesc: string;
+  translatorProfileTitle: string;
+  ultraLiteDesc: string;
+  byokDesc: string;
+  offlineDesc: string;
+  fpsTitle: string;
+  tuningTitle: string;
+  maskOpacity: string;
+  settleDelay: string;
+  minFontSize: string;
+  idleUnload: string;
+  offLabel: string;
+  ecoQosTitle: string;
+  ecoQosDesc: string;
+  gpuFlowTitle: string;
+  gpuFlowDesc: string;
+  monitorsTitle: string;
+  monitorsDetected: (n: number) => string;
+  primaryBadge: string;
+  resetFullscreen: string;
+  hotkeysTitle: string;
+  hkToggle: string;
+  hkRegion: string;
+  hkSubtitle: string;
+  hkPause: string;
+  hkRescan: string;
+  hkQuit: string;
+  clipboardError: string;
+  keySavedNotice: string;
+}
+
+const TR: UiStrings = {
+  brandSub: "Çoklu Dil Ekran Çeviri",
+  navOverview: "Genel Bakış",
+  navLanguages: "Diller & OCR",
+  navSettings: "Performans & Ayarlar",
+  themeDark: "Koyu Tema",
+  themeLight: "Açık Tema",
+  uiLangToggle: "Interface: English",
+  statusReady: "Hazır",
+  statusRunning: "Canlı Çeviri Aktif",
+  statusHidden: "Katman Gizli",
+  statusPaused: "Duraklatıldı",
+  overviewTitle: "Genel Bakış",
+  overviewSub:
+    "Ekrandaki metinleri orijinal konumuna sabitleyerek seçtiğiniz hedef dile gerçek zamanlı çevirin.",
+  badgeSubtitleMode: "Film & Oyun Altyazı Modu",
+  badgeMangaMode: "Manga Dikey Modu",
+  badgeUltraLite: "Ultra-Lite (<25 MB)",
+  badgeOffline: "Çevrimdışı ONNX",
+  badgeByok: "Bağlamlı BYOK",
+  heroStoppedDesc:
+    "Başlattığınızda pencereyi kapatsanız bile sistem tepsisinde WebView olmadan çalışır.",
+  regionSelecting: "Bölge Seçiliyor...",
+  regionSelectBtn: "Bölge Seç (Ctrl+Alt+S)",
+  regionSelectTitle: "Ekranda çevrilecek özel dikdörtgen bölge seçin (Ctrl+Alt+S)",
+  regionClearTitle: "Tam Ekrana Dön",
+  btnStart: "Canlı Çeviriyi Başlat",
+  btnStop: "Durdur",
+  langPairTitle: "Dil Çifti (20 Dil — İstediğiniz Hedef Dili Seçin)",
+  offlinePairWarn: "Yerel ONNX yalnızca EN → TR içindir; diğer çiftler Ultra-Lite kullanır",
+  sourceLangLabel: "Kaynak Dil (Ekrandaki Dil)",
+  targetLangLabel: "Hedef Dil (Çevrilecek Dil)",
+  swapLangTitle: "Kaynak ve hedef dili yer değiştir",
+  quickTargetsLabel: "Hızlı Hedef Dil Seçimi:",
+  subtitleModeTitle: "Film & Tam Ekran Oyun Altyazı Modu (Ctrl+Alt+G)",
+  subtitleModeDesc:
+    "Alt altyazı bandını 200 ms hızla tarar, kamera hareketinde takibi durdurmaz ve koyu sinema altlığı çizer. Altyazısız İngilizce video/oyunlarda Windows Canlı Altyazı (Win+Ctrl+L) ile birlikte kullanabilirsiniz.",
+  mangaModeTitle: "Manga & Çizgi Roman Dikey Okuma Modu (Sağdan Sola)",
+  mangaModeDesc:
+    "Dikey Japonca/Çince konuşma balonlarını sağdan sola birleştirir ve hedef dildeki çeviri için balonu yatay olarak okunaklı genişletir.",
+  metricRam: "Bellek (RAM)",
+  metricRamSub: "Çalışma kümesi",
+  metricBlocks: "Aktif Metin Kutusu",
+  metricBlocksSub: "Ekrana kilitli",
+  metricCache: "Önbellek İsabeti",
+  metricCacheSub: (h, m) => `${h} isabet / ${m} yeni`,
+  metricOcrNmt: "OCR / Çeviri",
+  previewTitle: "Hızlı Çeviri Testi",
+  previewPlaceholder: "Denemek istediğiniz herhangi bir dilde metin yazın...",
+  previewShortcut: "Kısayol: Ctrl + Enter",
+  previewBusy: "Çevriliyor...",
+  previewRun: "Şimdi Çevir",
+  langsPageTitle: "Diller & OCR Motorları",
+  langsPageSub:
+    "İstediğiniz herhangi bir dili kaynak veya hedef dil olarak tek tıkla seçin; standart uygulamalar için 11 ms WinRT OCR veya stilize oyun/manga fontları için PP-OCRv5 / MangaOCR kullanın.",
+  winrtInstalledCount: (n) => `${n} WinRT OCR Kurulu`,
+  ocrEngineTitle: "OCR Motoru Seçimi",
+  ready: "Hazır",
+  missing: "Yok",
+  winrtDesc: "Web, PDF, IDE ve standart uygulamalar için 0 MB ek bellekli en hızlı motor.",
+  paddleDesc: "Stilize oyun fontları ve çoklu alfabe için DBNet + SVTR ONNX motoru.",
+  mangaOcrDesc:
+    "Japonca manga balonları, yoğun furigana, fırça fontları ve screentone için özel ViT+BERT modeli (111 MB).",
+  supportedLangsTitle: (n) => `Desteklenen Diller (${n})`,
+  searchLangPlaceholder: "Dil ara (ör. İngilizce, Almanca, Japonca)...",
+  winrtInstalled: "WinRT Kurulu",
+  winrtMissing: "WinRT Yok",
+  setAsTarget: "Hedef Dil Yap",
+  activeTarget: "Aktif Hedef",
+  setAsSource: "Kaynak Yap",
+  activeSource: "Aktif Kaynak",
+  copyCmdCopied: "PowerShell Komutu Kopyalandı",
+  copyCmd: "WinRT Kurulum Komutu",
+  settingsTitle: "Performans & Ayarlar",
+  settingsSub:
+    "Uygulama dili, çeviri motoru, FPS hedefi ve düşük donanım optimizasyonlarını buradan yönetin.",
+  interfaceLangTitle: "Uygulama Arayüz Dili",
+  interfaceLangDesc:
+    "Kontrol paneli menüleri ve overlay durum etiketlerinin görüntüleneceği dil (çeviri hedef dilinden bağımsızdır).",
+  translatorProfileTitle: "Çeviri Motoru Profili",
+  ultraLiteDesc: "%0 CPU yükü, 0 FPS kaybı, 20 dilde otomatik algılama ve hedef dil çevirisi.",
+  byokDesc:
+    "DeepL, Gemini, OpenAI veya yerel Ollama — son 5 diyaloğu hatırlayarak 20+ dilde en yüksek doğruluk.",
+  offlineDesc: "%100 yerel EN → TR modeli. Boşta RAM'i otomatik boşaltır.",
+  fpsTitle: "Takip & Yenileme Hızı (FPS Hedefi)",
+  tuningTitle: "Görünüm & Takip İnce Ayarı",
+  maskOpacity: "Arka Plan Maske Opaklığı",
+  settleDelay: "Scroll Sonrası Tarama Beklemesi",
+  minFontSize: "Minimum Yazı Boyutu",
+  idleUnload: "Boşta ONNX Bellek Boşaltma",
+  offLabel: "Kapalı",
+  ecoQosTitle: "Oyun / Düşük Donanım Önceliği (EcoQoS)",
+  ecoQosDesc:
+    "Arka plan iş parçacıklarını düşük öncelikte çalıştırarak FPS düşüşünü önler.",
+  gpuFlowTitle: "GPU Optik Akış Scroll Takibi",
+  gpuFlowDesc:
+    "Çok eski/dahili GPU'larda kapatarak yalnızca DWM + pencere takibini kullanabilirsiniz.",
+  monitorsTitle: "Ekran (Monitör) & Bölge Yakalama",
+  monitorsDetected: (n) => `${n} Monitör Algılandı`,
+  primaryBadge: "Birincil",
+  resetFullscreen: "Tam Ekrana Sıfırla",
+  hotkeysTitle: "Genel Klavye Kısayolları (Çakışmasız Ctrl+Alt)",
+  hkToggle: "Çeviri Katmanını Aç / Kapat",
+  hkRegion: "Özel Bölge Seç (Manga / Diyalog / Canlı Altyazı)",
+  hkSubtitle: "Film & Oyun Altyazı Modunu Aç / Kapat",
+  hkPause: "Takibi Duraklat / Devam Et",
+  hkRescan: "Ekranı Zorla Yeniden Tara",
+  hkQuit: "Çeviri Motorunu Durdur",
+  clipboardError: "Pano erişimi başarısız oldu; komutu manuel kopyalayabilirsiniz.",
+  keySavedNotice: "Anahtar güvenli yerel depoya kaydedildi.",
+};
+
+const EN: UiStrings = {
+  brandSub: "Multi-Language Screen Translator",
+  navOverview: "Overview",
+  navLanguages: "Languages & OCR",
+  navSettings: "Performance & Settings",
+  themeDark: "Dark Theme",
+  themeLight: "Light Theme",
+  uiLangToggle: "Arayüz: Türkçe",
+  statusReady: "Ready",
+  statusRunning: "Live Overlay Active",
+  statusHidden: "Overlay Hidden",
+  statusPaused: "Paused",
+  overviewTitle: "Overview",
+  overviewSub:
+    "Translate on-screen text directly in place into any of 19 target languages while locked to scrolling.",
+  badgeSubtitleMode: "Movie & Game Subtitle Mode",
+  badgeMangaMode: "Manga Vertical Mode",
+  badgeUltraLite: "Ultra-Lite (<25 MB)",
+  badgeOffline: "Offline ONNX",
+  badgeByok: "Context BYOK",
+  heroStoppedDesc:
+    "Closing this window while running destroys WebView2 and keeps the native overlay in the system tray.",
+  regionSelecting: "Selecting Region...",
+  regionSelectBtn: "Select Region (Ctrl+Alt+S)",
+  regionSelectTitle: "Select a custom screen region to translate (Ctrl+Alt+S)",
+  regionClearTitle: "Reset to Full Screen",
+  btnStart: "Start Live Overlay",
+  btnStop: "Stop",
+  langPairTitle: "Language Pair (20 Languages — Pick Any Target Language)",
+  offlinePairWarn: "Local ONNX is EN → TR only; other pairs automatically use Ultra-Lite",
+  sourceLangLabel: "Source Language (On Screen)",
+  targetLangLabel: "Target Language (Translate Into)",
+  swapLangTitle: "Swap source and target languages",
+  quickTargetsLabel: "Quick Target Language:",
+  subtitleModeTitle: "Movie & Fullscreen Game Subtitle Mode (Ctrl+Alt+G)",
+  subtitleModeDesc:
+    "Polls the lower subtitle band every 200 ms, ignores camera pans, and uses a stable dark cinema backdrop. Pair with Windows Live Captions (Win+Ctrl+L) for subtitle-free audio.",
+  mangaModeTitle: "Manga & Comic Vertical Reading Mode (Right-to-Left)",
+  mangaModeDesc:
+    "Clusters vertical Japanese/Chinese speech bubbles right-to-left and widens bubbles horizontally for readable translations.",
+  metricRam: "Memory (RAM)",
+  metricRamSub: "Working set",
+  metricBlocks: "Active Text Boxes",
+  metricBlocksSub: "Locked on screen",
+  metricCache: "Cache Hit Rate",
+  metricCacheSub: (h, m) => `${h} hits / ${m} new`,
+  metricOcrNmt: "OCR / Translate",
+  previewTitle: "Quick Translation Preview",
+  previewPlaceholder: "Type text in any language to test your selected target language...",
+  previewShortcut: "Shortcut: Ctrl + Enter",
+  previewBusy: "Translating...",
+  previewRun: "Translate Now",
+  langsPageTitle: "Languages & OCR Engines",
+  langsPageSub:
+    "Pick any language as Source or Target in one click; choose 11 ms WinRT OCR for standard apps or PP-OCRv5 / MangaOCR for stylized game fonts and Japanese manga.",
+  winrtInstalledCount: (n) => `${n} WinRT OCR Installed`,
+  ocrEngineTitle: "OCR Engine Selection",
+  ready: "Ready",
+  missing: "Not Downloaded",
+  winrtDesc: "Fastest 0 MB extra-RAM engine for web, PDFs, IDEs, and crisp subtitles.",
+  paddleDesc: "Local DBNet + SVTR ONNX engine for stylized game fonts and multi-script text.",
+  mangaOcrDesc:
+    "Dedicated ViT+BERT model trained for Japanese manga furigana, brush fonts, and screentones (111 MB).",
+  supportedLangsTitle: (n) => `Supported Languages (${n})`,
+  searchLangPlaceholder: "Search language (e.g. English, German, Japanese)...",
+  winrtInstalled: "WinRT Ready",
+  winrtMissing: "WinRT Missing",
+  setAsTarget: "Set Target",
+  activeTarget: "Active Target",
+  setAsSource: "Set Source",
+  activeSource: "Active Source",
+  copyCmdCopied: "PowerShell Command Copied",
+  copyCmd: "Copy WinRT Install Cmd",
+  settingsTitle: "Performance & Settings",
+  settingsSub:
+    "Configure app interface language, translation engine, FPS target, and low-spec PC optimizations.",
+  interfaceLangTitle: "Application Interface Language",
+  interfaceLangDesc:
+    "Display language for the Control Center UI and overlay status pills (independent from your translation target language).",
+  translatorProfileTitle: "Translation Engine Profile",
+  ultraLiteDesc: "0% CPU burst, 0 FPS loss, 20-language auto-detect and any-to-any translation.",
+  byokDesc:
+    "DeepL, Gemini, OpenAI, or local Ollama — remembers prior dialogue lines for highest prose quality.",
+  offlineDesc: "100% local EN → TR ONNX model with automatic idle RAM unload.",
+  fpsTitle: "Tracking & Refresh Rate (Target FPS)",
+  tuningTitle: "Appearance & Tracking Fine-Tuning",
+  maskOpacity: "Backdrop Mask Opacity",
+  settleDelay: "Post-Scroll Scan Settle Delay",
+  minFontSize: "Minimum Font Size",
+  idleUnload: "Idle ONNX RAM Auto-Unload",
+  offLabel: "Off",
+  ecoQosTitle: "Game / Low-Spec Priority (EcoQoS)",
+  ecoQosDesc:
+    "Runs background worker threads at BELOW_NORMAL EcoQoS to protect game FPS.",
+  gpuFlowTitle: "GPU Optical Flow Scroll Tracking",
+  gpuFlowDesc:
+    "Disable on very old/integrated GPUs to rely strictly on DWM and WinEvent tracking.",
+  monitorsTitle: "Display (Monitor) & Region Capture",
+  monitorsDetected: (n) => `${n} Monitor(s) Detected`,
+  primaryBadge: "Primary",
+  resetFullscreen: "Reset to Full Screen",
+  hotkeysTitle: "Global Keyboard Shortcuts (Conflict-Free Ctrl+Alt)",
+  hkToggle: "Toggle Overlay Visibility",
+  hkRegion: "Select Custom Region (Manga / Dialogue / Live Captions)",
+  hkSubtitle: "Toggle Movie & Game Subtitle Mode",
+  hkPause: "Pause / Resume Tracking",
+  hkRescan: "Force Full-Screen Rescan",
+  hkQuit: "Stop Overlay Engine",
+  clipboardError: "Clipboard access failed; you can copy the command manually.",
+  keySavedNotice: "API key saved securely to local store.",
+};
+
+export function getUiStrings(lang: UiLang): UiStrings {
+  return lang === "en" ? EN : TR;
+}
+
+export const QUICK_TARGET_CODES: readonly string[] = [
+  "tr",
+  "en",
+  "de",
+  "es",
+  "fr",
+  "ja",
+  "ru",
+  "ko",
+  "zh-CN",
+  "ar",
+];

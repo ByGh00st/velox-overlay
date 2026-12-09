@@ -12,6 +12,7 @@ import {
   Globe,
   Info,
   KeyRound,
+  Languages,
   LayoutDashboard,
   Maximize2,
   Monitor,
@@ -24,6 +25,7 @@ import {
   Square,
   Sun,
 } from "lucide-react";
+import { getUiStrings, QUICK_TARGET_CODES, type UiLang } from "./i18n";
 import { veloxApi } from "./lib/ipc";
 import type {
   AppConfig,
@@ -338,10 +340,26 @@ export default function App() {
     }
   }, [apiKeyDraft, config]);
 
+  const uiLang: UiLang = config?.ui_lang === "en" ? "en" : "tr";
+  const t = useMemo(() => getUiStrings(uiLang), [uiLang]);
+
+  const handleToggleUiLang = useCallback(() => {
+    if (!config) return;
+    const nextLang: UiLang = uiLang === "tr" ? "en" : "tr";
+    void persistConfig({ ...config, ui_lang: nextLang });
+  }, [config, persistConfig, uiLang]);
+
   const targetLanguages = useMemo(
     () => (catalog?.languages ?? []).filter((l) => l.selectable_as_target),
     [catalog],
   );
+
+  const quickTargetLanguages = useMemo(() => {
+    const byCode = new Map(targetLanguages.map((l) => [l.code, l]));
+    return QUICK_TARGET_CODES.map((c) => byCode.get(c)).filter(
+      (l): l is NonNullable<typeof l> => Boolean(l),
+    );
+  }, [targetLanguages]);
 
   const filteredLanguages = useMemo(() => {
     const list = (catalog?.languages ?? []).filter((l) => l.code !== "auto");
@@ -364,20 +382,20 @@ export default function App() {
 
   const statusLabel = status.running
     ? status.paused
-      ? "Duraklatıldı"
+      ? t.statusPaused
       : status.visible
-        ? "Canlı Çeviri Aktif"
-        : "Katman Gizli"
-    : "Hazır";
+        ? t.statusRunning
+        : t.statusHidden
+    : t.statusReady;
 
   const modeBadgeLabel = (mode: TranslatorMode): string => {
     switch (mode) {
       case "ultra_lite":
-        return "Ultra-Lite (<25 MB)";
+        return t.badgeUltraLite;
       case "offline":
-        return "Çevrimdışı ONNX";
+        return t.badgeOffline;
       case "byok":
-        return "Bağlamlı BYOK";
+        return t.badgeByok;
     }
   };
 
@@ -413,7 +431,7 @@ export default function App() {
             </div>
             <div>
               <div className="brand-title">Velox Overlay</div>
-              <div className="brand-sub">Çoklu Dil Ekran Çeviri</div>
+              <div className="brand-sub">{t.brandSub}</div>
             </div>
           </div>
 
@@ -424,7 +442,7 @@ export default function App() {
               onClick={() => setTab("overview")}
             >
               <LayoutDashboard size={17} />
-              <span>Genel Bakış</span>
+              <span>{t.navOverview}</span>
             </button>
             <button
               type="button"
@@ -432,7 +450,7 @@ export default function App() {
               onClick={() => setTab("languages")}
             >
               <Globe size={17} />
-              <span>Diller &amp; OCR</span>
+              <span>{t.navLanguages}</span>
             </button>
             <button
               type="button"
@@ -440,7 +458,7 @@ export default function App() {
               onClick={() => setTab("settings")}
             >
               <SlidersHorizontal size={17} />
-              <span>Performans &amp; Ayarlar</span>
+              <span>{t.navSettings}</span>
             </button>
           </nav>
         </div>
@@ -458,11 +476,21 @@ export default function App() {
           <button
             type="button"
             className="nav-btn"
-            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-            aria-label="Tema değiştir"
+            onClick={handleToggleUiLang}
+            aria-label={t.uiLangToggle}
+          >
+            <Languages size={16} />
+            <span>{t.uiLangToggle}</span>
+          </button>
+
+          <button
+            type="button"
+            className="nav-btn"
+            onClick={() => setTheme((curr) => (curr === "light" ? "dark" : "light"))}
+            aria-label="Tema / Theme"
           >
             {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
-            <span>{theme === "light" ? "Koyu Tema" : "Açık Tema"}</span>
+            <span>{theme === "light" ? t.themeDark : t.themeLight}</span>
           </button>
         </div>
       </aside>
@@ -481,22 +509,20 @@ export default function App() {
           <div className="stack">
             <header className="page-header">
               <div>
-                <h1>Genel Bakış</h1>
-                <p>
-                  Ekrandaki metinleri orijinal konumuna sabitleyerek gerçek zamanlı çevirin.
-                </p>
+                <h1>{t.overviewTitle}</h1>
+                <p>{t.overviewSub}</p>
               </div>
               <div className="btn-row">
                 {(config.subtitle_mode || status.subtitle_mode) && (
                   <span className="badge badge-success">
                     <Film size={12} />
-                    <span>Film &amp; Oyun Altyazı Modu</span>
+                    <span>{t.badgeSubtitleMode}</span>
                   </span>
                 )}
                 {config.manga_mode && (
                   <span className="badge badge-success">
                     <BookOpen size={12} />
-                    <span>Manga Dikey Modu</span>
+                    <span>{t.badgeMangaMode}</span>
                   </span>
                 )}
                 <span className="badge badge-accent">
@@ -514,8 +540,8 @@ export default function App() {
                   <div className="hero-heading">{statusLabel}</div>
                   <div className="hero-desc">
                     {status.running
-                      ? `Motor: ${status.active_engine} • OCR: ${status.active_ocr_lang}`
-                      : "Başlattığınızda pencereyi kapatsanız bile sistem tepsisinde çalışır."}
+                      ? `${status.active_engine} • OCR: ${status.active_ocr_lang}`
+                      : t.heroStoppedDesc}
                   </div>
                 </div>
               </div>
@@ -526,15 +552,15 @@ export default function App() {
                   className="btn"
                   disabled={selectingRegion}
                   onClick={() => void handleSelectRegion()}
-                  title="Ekranda çevrilecek özel dikdörtgen bölge seçin (Ctrl+Alt+S)"
+                  title={t.regionSelectTitle}
                 >
                   <Crop size={14} />
                   <span>
                     {selectingRegion
-                      ? "Bölge Seçiliyor..."
+                      ? t.regionSelecting
                       : status.active_region
-                        ? `Bölge: ${Math.round(status.active_region.width)}×${Math.round(status.active_region.height)}`
-                        : "Bölge Seç (Ctrl+Alt+S)"}
+                        ? `${Math.round(status.active_region.width)}×${Math.round(status.active_region.height)}`
+                        : t.regionSelectBtn}
                   </span>
                 </button>
 
@@ -543,8 +569,8 @@ export default function App() {
                     type="button"
                     className="btn btn-icon"
                     onClick={() => void handleClearRegion()}
-                    aria-label="Tam ekrana sıfırla"
-                    title="Tam Ekrana Dön"
+                    aria-label={t.regionClearTitle}
+                    title={t.regionClearTitle}
                   >
                     <Maximize2 size={15} />
                   </button>
@@ -556,8 +582,8 @@ export default function App() {
                       type="button"
                       className="btn btn-icon"
                       onClick={() => void handleToggleVisible()}
-                      aria-label={status.visible ? "Katmanı gizle" : "Katmanı göster"}
-                      title="Katmanı Göster / Gizle (Ctrl+Alt+T)"
+                      aria-label={t.hkToggle}
+                      title={`${t.hkToggle} (Ctrl+Alt+T)`}
                     >
                       {status.visible ? <Eye size={16} /> : <EyeOff size={16} />}
                     </button>
@@ -565,8 +591,8 @@ export default function App() {
                       type="button"
                       className="btn btn-icon"
                       onClick={() => void handleTogglePause()}
-                      aria-label={status.paused ? "Devam ettir" : "Duraklat"}
-                      title="Duraklat / Devam Et (Ctrl+Alt+P)"
+                      aria-label={t.hkPause}
+                      title={`${t.hkPause} (Ctrl+Alt+P)`}
                     >
                       {status.paused ? <Play size={16} /> : <Pause size={16} />}
                     </button>
@@ -574,8 +600,8 @@ export default function App() {
                       type="button"
                       className="btn btn-icon"
                       onClick={() => void handleRescan()}
-                      aria-label="Ekranı yeniden tara"
-                      title="Yeniden Tara (Ctrl+Alt+R)"
+                      aria-label={t.hkRescan}
+                      title={`${t.hkRescan} (Ctrl+Alt+R)`}
                     >
                       <RefreshCw size={16} />
                     </button>
@@ -591,33 +617,31 @@ export default function App() {
                   {status.running ? (
                     <>
                       <Square size={14} />
-                      <span>Durdur</span>
+                      <span>{t.btnStop}</span>
                     </>
                   ) : (
                     <>
                       <Play size={14} />
-                      <span>Canlı Çeviriyi Başlat</span>
+                      <span>{t.btnStart}</span>
                     </>
                   )}
                 </button>
               </div>
             </section>
 
-            {/* Language Pair + Manga Mode Quick Toggle */}
+            {/* Language Pair + Quick Target Chips + Subtitle & Manga Quick Toggles */}
             <section className="card">
               <h2 className="card-title">
-                <span>Dil Çifti</span>
+                <span>{t.langPairTitle}</span>
                 {config.translator_mode === "offline" && !status.offline_pair_supported && (
-                  <span className="badge badge-warning">
-                    Yerel ONNX yalnızca EN → TR içindir; bu çift Ultra-Lite kullanır
-                  </span>
+                  <span className="badge badge-warning">{t.offlinePairWarn}</span>
                 )}
               </h2>
 
               <div className="lang-pair-grid">
                 <div>
                   <label className="field-label" htmlFor="source-lang">
-                    Kaynak Dil (Ekrandaki Dil)
+                    {t.sourceLangLabel}
                   </label>
                   <select
                     id="source-lang"
@@ -629,7 +653,7 @@ export default function App() {
                   >
                     {(catalog?.languages ?? []).map((lang) => (
                       <option key={lang.code} value={lang.code}>
-                        {lang.name_tr} ({lang.native_name})
+                        {uiLang === "en" ? lang.name_en : lang.name_tr} ({lang.native_name})
                       </option>
                     ))}
                   </select>
@@ -640,15 +664,15 @@ export default function App() {
                   className="btn btn-icon"
                   disabled={config.source_lang === "auto"}
                   onClick={handleSwapLanguages}
-                  aria-label="Dilleri değiştir"
-                  title="Kaynak ve hedef dili yer değiştir"
+                  aria-label={t.swapLangTitle}
+                  title={t.swapLangTitle}
                 >
                   <ArrowLeftRight size={16} />
                 </button>
 
                 <div>
                   <label className="field-label" htmlFor="target-lang">
-                    Hedef Dil (Çevrilecek Dil)
+                    {t.targetLangLabel}
                   </label>
                   <select
                     id="target-lang"
@@ -660,29 +684,45 @@ export default function App() {
                   >
                     {targetLanguages.map((lang) => (
                       <option key={lang.code} value={lang.code}>
-                        {lang.name_tr} ({lang.native_name})
+                        {uiLang === "en" ? lang.name_en : lang.name_tr} ({lang.native_name})
                       </option>
                     ))}
                   </select>
                 </div>
               </div>
 
+              <div className="quick-target-bar">
+                <span className="field-label" style={{ marginBottom: 0 }}>
+                  {t.quickTargetsLabel}
+                </span>
+                <div className="chip-row" role="group" aria-label={t.targetLangLabel}>
+                  {quickTargetLanguages.map((lang) => (
+                    <button
+                      key={lang.code}
+                      type="button"
+                      className={`chip-btn ${
+                        config.target_lang === lang.code ? "active" : ""
+                      }`}
+                      onClick={() =>
+                        void persistConfig({ ...config, target_lang: lang.code })
+                      }
+                    >
+                      {lang.native_name} ({lang.code.toUpperCase()})
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="toggle-row" style={{ marginTop: 14 }}>
                 <div>
-                  <div className="toggle-title">
-                    Film &amp; Tam Ekran Oyun Altyazı Modu (Ctrl+Alt+G)
-                  </div>
-                  <div className="toggle-desc">
-                    Alt altyazı bandını 200 ms hızla tarar, kamera hareketinde takibi durdurmaz
-                    ve koyu sinema altlığı çizer. Altyazısız İngilizce video/oyunlarda Windows
-                    Canlı Altyazı (Win+Ctrl+L) ile birlikte kullanabilirsiniz.
-                  </div>
+                  <div className="toggle-title">{t.subtitleModeTitle}</div>
+                  <div className="toggle-desc">{t.subtitleModeDesc}</div>
                 </div>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={config.subtitle_mode}
-                  aria-label="Film ve oyun altyazı modu"
+                  aria-label={t.subtitleModeTitle}
                   className={`switch ${config.subtitle_mode ? "on" : ""}`}
                   onClick={() =>
                     void persistConfig({ ...config, subtitle_mode: !config.subtitle_mode })
@@ -692,19 +732,14 @@ export default function App() {
 
               <div className="toggle-row" style={{ paddingBottom: 0 }}>
                 <div>
-                  <div className="toggle-title">
-                    Manga &amp; Çizgi Roman Dikey Okuma Modu (Sağdan Sola)
-                  </div>
-                  <div className="toggle-desc">
-                    Dikey Japonca/Çince konuşma balonlarını sağdan sola birleştirir ve Türkçe
-                    metin için balonu yatay olarak okunaklı genişletir.
-                  </div>
+                  <div className="toggle-title">{t.mangaModeTitle}</div>
+                  <div className="toggle-desc">{t.mangaModeDesc}</div>
                 </div>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={config.manga_mode}
-                  aria-label="Manga dikey modu"
+                  aria-label={t.mangaModeTitle}
                   className={`switch ${config.manga_mode ? "on" : ""}`}
                   onClick={() =>
                     void persistConfig({ ...config, manga_mode: !config.manga_mode })
@@ -714,26 +749,26 @@ export default function App() {
             </section>
 
             {/* Live Metrics */}
-            <section className="metrics-grid" aria-label="Canlı performans metrikleri">
+            <section className="metrics-grid" aria-label="Live telemetry">
               <div className="metric-card">
-                <div className="metric-label">Bellek (RAM)</div>
+                <div className="metric-label">{t.metricRam}</div>
                 <div className="metric-value">{status.ram_mb.toFixed(1)} MB</div>
-                <div className="metric-sub">Çalışma kümesi</div>
+                <div className="metric-sub">{t.metricRamSub}</div>
               </div>
               <div className="metric-card">
-                <div className="metric-label">Aktif Metin Kutusu</div>
+                <div className="metric-label">{t.metricBlocks}</div>
                 <div className="metric-value">{status.active_blocks}</div>
-                <div className="metric-sub">Ekrana kilitli</div>
+                <div className="metric-sub">{t.metricBlocksSub}</div>
               </div>
               <div className="metric-card">
-                <div className="metric-label">Önbellek İsabeti</div>
+                <div className="metric-label">{t.metricCache}</div>
                 <div className="metric-value">{cacheHitRate}</div>
                 <div className="metric-sub">
-                  {status.cache_hits} isabet / {status.cache_misses} yeni
+                  {t.metricCacheSub(status.cache_hits, status.cache_misses)}
                 </div>
               </div>
               <div className="metric-card">
-                <div className="metric-label">OCR / Çeviri</div>
+                <div className="metric-label">{t.metricOcrNmt}</div>
                 <div className="metric-value">
                   {status.last_ocr_ms}ms / {status.last_nmt_ms}ms
                 </div>
@@ -744,7 +779,7 @@ export default function App() {
             {/* Instant Preview Translator */}
             <section className="card">
               <h2 className="card-title">
-                <span>Hızlı Çeviri Testi</span>
+                <span>{t.previewTitle}</span>
                 <span className="badge">
                   {config.source_lang.toUpperCase()} → {config.target_lang.toUpperCase()}
                 </span>
@@ -758,7 +793,7 @@ export default function App() {
                     void handlePreviewTranslate();
                   }
                 }}
-                placeholder="Denemek istediğiniz herhangi bir dilde metin yazın..."
+                placeholder={t.previewPlaceholder}
               />
               <div
                 style={{
@@ -768,14 +803,14 @@ export default function App() {
                   marginTop: 10,
                 }}
               >
-                <span className="hero-desc">Kısayol: Ctrl + Enter</span>
+                <span className="hero-desc">{t.previewShortcut}</span>
                 <button
                   type="button"
                   className="btn btn-primary"
                   disabled={previewBusy || !previewInput.trim()}
                   onClick={() => void handlePreviewTranslate()}
                 >
-                  {previewBusy ? "Çevriliyor..." : "Şimdi Çevir"}
+                  {previewBusy ? t.previewBusy : t.previewRun}
                 </button>
               </div>
 
@@ -797,21 +832,18 @@ export default function App() {
           <div className="stack">
             <header className="page-header">
               <div>
-                <h1>Diller &amp; OCR Motorları</h1>
-                <p>
-                  Standart uygulamalar için 11 ms WinRT OCR veya stilize oyun &amp; manga
-                  fontları için yerel PaddleOCR PP-OCRv5 ONNX seçin.
-                </p>
+                <h1>{t.langsPageTitle}</h1>
+                <p>{t.langsPageSub}</p>
               </div>
               <span className="badge badge-success">
-                {catalog?.installed_ocr.length ?? 0} WinRT OCR Kurulu
+                {t.winrtInstalledCount(catalog?.installed_ocr.length ?? 0)}
               </span>
             </header>
 
             {/* OCR Engine Selector Card */}
             <section className="card">
               <h2 className="card-title">
-                <span>OCR Motoru Seçimi</span>
+                <span>{t.ocrEngineTitle}</span>
                 <div className="btn-row">
                   <span
                     className={`badge ${
@@ -819,14 +851,14 @@ export default function App() {
                     }`}
                   >
                     PP-OCRv5 ({status.paddle_ocr_pack}):{" "}
-                    {status.paddle_ocr_ready ? "Hazır" : "Yok"}
+                    {status.paddle_ocr_ready ? t.ready : t.missing}
                   </span>
                   <span
                     className={`badge ${
                       status.manga_ocr_ready ? "badge-success" : "badge-warning"
                     }`}
                   >
-                    MangaOCR: {status.manga_ocr_ready ? "Hazır" : "Yok"}
+                    MangaOCR: {status.manga_ocr_ready ? t.ready : t.missing}
                   </span>
                 </div>
               </h2>
@@ -842,10 +874,7 @@ export default function App() {
                     <span>Windows WinRT</span>
                     <span className="badge badge-success">11 ms</span>
                   </div>
-                  <div className="mode-desc">
-                    Web, PDF, IDE ve standart uygulamalar için 0 MB ek bellekli en hızlı
-                    motor.
-                  </div>
+                  <div className="mode-desc">{t.winrtDesc}</div>
                 </button>
 
                 <button
@@ -857,11 +886,9 @@ export default function App() {
                 >
                   <div className="mode-title">
                     <span>PaddleOCR v5</span>
-                    <span className="badge badge-accent">Oyun / Çoklu Dil</span>
+                    <span className="badge badge-accent">ONNX</span>
                   </div>
-                  <div className="mode-desc">
-                    Stilize oyun fontları ve çoklu alfabe için DBNet + SVTR ONNX motoru.
-                  </div>
+                  <div className="mode-desc">{t.paddleDesc}</div>
                 </button>
 
                 <button
@@ -875,10 +902,7 @@ export default function App() {
                     <span>MangaOCR</span>
                     <span className="badge badge-accent">Furigana JP</span>
                   </div>
-                  <div className="mode-desc">
-                    Japonca manga balonları, yoğun furigana, fırça fontları ve screentone
-                    için özel ViT+BERT modeli (111 MB).
-                  </div>
+                  <div className="mode-desc">{t.mangaOcrDesc}</div>
                 </button>
               </div>
 
@@ -936,58 +960,85 @@ export default function App() {
             {/* Supported Languages Grid */}
             <section className="card">
               <div className="card-title">
-                <span>Desteklenen Diller ({filteredLanguages.length})</span>
+                <span>{t.supportedLangsTitle(filteredLanguages.length)}</span>
                 <input
                   type="search"
                   className="text-input"
-                  style={{ maxWidth: 240 }}
-                  placeholder="Dil ara (ör. Japonca, Rusça)..."
+                  style={{ maxWidth: 260 }}
+                  placeholder={t.searchLangPlaceholder}
                   value={langQuery}
                   onChange={(e) => setLangQuery(e.target.value)}
                 />
               </div>
 
               <div className="lang-cards">
-                {filteredLanguages.map((lang) => (
-                  <div key={lang.code} className="lang-tile">
-                    <div className="lang-tile-top">
-                      <div>
-                        <div className="lang-native">{lang.native_name}</div>
-                        <div className="lang-tr">
-                          {lang.name_tr} • {lang.code}
+                {filteredLanguages.map((lang) => {
+                  const isTarget = config.target_lang === lang.code;
+                  const isSource = config.source_lang === lang.code;
+                  return (
+                    <div key={lang.code} className="lang-tile">
+                      <div className="lang-tile-top">
+                        <div>
+                          <div className="lang-native">{lang.native_name}</div>
+                          <div className="lang-tr">
+                            {uiLang === "en" ? lang.name_en : lang.name_tr} • {lang.code}
+                          </div>
                         </div>
+                        <span
+                          className={`badge ${lang.ocr_installed ? "badge-success" : ""}`}
+                        >
+                          {lang.ocr_installed ? t.winrtInstalled : t.winrtMissing}
+                        </span>
                       </div>
-                      <span
-                        className={`badge ${lang.ocr_installed ? "badge-success" : ""}`}
-                      >
-                        {lang.ocr_installed ? "WinRT Kurulu" : "WinRT Yok"}
-                      </span>
-                    </div>
 
-                    {!lang.ocr_installed && (
-                      <button
-                        type="button"
-                        className="btn"
-                        style={{ padding: "6px 10px", fontSize: 12 }}
-                        onClick={() =>
-                          void handleCopyOcrCmd(lang.code, lang.ocr_capability)
-                        }
-                      >
-                        {copiedCode === lang.code ? (
-                          <>
-                            <Check size={13} />
-                            <span>PowerShell Komutu Kopyalandı</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy size={13} />
-                            <span>WinRT Kurulum Komutunu Kopyala</span>
-                          </>
+                      <div className="lang-actions">
+                        {lang.selectable_as_target && (
+                          <button
+                            type="button"
+                            className={`chip-btn ${isTarget ? "active" : ""}`}
+                            onClick={() =>
+                              void persistConfig({ ...config, target_lang: lang.code })
+                            }
+                          >
+                            {isTarget ? `✓ ${t.activeTarget}` : t.setAsTarget}
+                          </button>
                         )}
-                      </button>
-                    )}
-                  </div>
-                ))}
+                        <button
+                          type="button"
+                          className={`chip-btn ${isSource ? "active" : ""}`}
+                          onClick={() =>
+                            void persistConfig({ ...config, source_lang: lang.code })
+                          }
+                        >
+                          {isSource ? `✓ ${t.activeSource}` : t.setAsSource}
+                        </button>
+                      </div>
+
+                      {!lang.ocr_installed && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "6px 10px", fontSize: 12 }}
+                          onClick={() =>
+                            void handleCopyOcrCmd(lang.code, lang.ocr_capability)
+                          }
+                        >
+                          {copiedCode === lang.code ? (
+                            <>
+                              <Check size={13} />
+                              <span>{t.copyCmdCopied}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy size={13} />
+                              <span>{t.copyCmd}</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </section>
           </div>
@@ -998,17 +1049,54 @@ export default function App() {
           <div className="stack">
             <header className="page-header">
               <div>
-                <h1>Performans &amp; Ayarlar</h1>
-                <p>
-                  En düşük donanımlı PC&apos;den yüksek doğruluklu Manga/RPG çevirisine kadar
-                  esnek motor profilleri.
-                </p>
+                <h1>{t.settingsTitle}</h1>
+                <p>{t.settingsSub}</p>
               </div>
             </header>
 
             <section className="card">
               <h2 className="card-title">
-                <span>Çeviri Motoru Profili</span>
+                <span>{t.interfaceLangTitle}</span>
+                <span className="badge badge-accent">
+                  {uiLang === "tr" ? "Türkçe (TR)" : "English (EN)"}
+                </span>
+              </h2>
+              <p className="hero-desc" style={{ marginBottom: 12 }}>
+                {t.interfaceLangDesc}
+              </p>
+              <div className="mode-grid-2">
+                <button
+                  type="button"
+                  className={`mode-option ${uiLang === "tr" ? "selected" : ""}`}
+                  onClick={() => void persistConfig({ ...config, ui_lang: "tr" })}
+                >
+                  <div className="mode-title">
+                    <span>Türkçe</span>
+                    <span className="badge">TR</span>
+                  </div>
+                  <div className="mode-desc">
+                    Türkçe arayüz, sistem tepsisi ve overlay durum bildirimleri.
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className={`mode-option ${uiLang === "en" ? "selected" : ""}`}
+                  onClick={() => void persistConfig({ ...config, ui_lang: "en" })}
+                >
+                  <div className="mode-title">
+                    <span>English</span>
+                    <span className="badge">EN</span>
+                  </div>
+                  <div className="mode-desc">
+                    English Control Center UI, system tray, and overlay status badges.
+                  </div>
+                </button>
+              </div>
+            </section>
+
+            <section className="card">
+              <h2 className="card-title">
+                <span>{t.translatorProfileTitle}</span>
               </h2>
               <div className="mode-grid">
                 <button
@@ -1022,9 +1110,7 @@ export default function App() {
                     <span>Ultra-Lite</span>
                     <span className="badge badge-success">~16 MB</span>
                   </div>
-                  <div className="mode-desc">
-                    %0 CPU yükü, 0 FPS kaybı, 20 dilde otomatik algılama.
-                  </div>
+                  <div className="mode-desc">{t.ultraLiteDesc}</div>
                 </button>
 
                 <button
@@ -1035,13 +1121,10 @@ export default function App() {
                   onClick={() => setTranslatorMode("byok")}
                 >
                   <div className="mode-title">
-                    <span>Bağlamlı BYOK</span>
+                    <span>{t.badgeByok}</span>
                     <span className="badge badge-accent">Manga / RPG</span>
                   </div>
-                  <div className="mode-desc">
-                    DeepL, Gemini, OpenAI veya yerel Ollama — son 5 diyaloğu hatırlayarak
-                    en yüksek doğruluk.
-                  </div>
+                  <div className="mode-desc">{t.byokDesc}</div>
                 </button>
 
                 <button
@@ -1052,12 +1135,10 @@ export default function App() {
                   onClick={() => setTranslatorMode("offline")}
                 >
                   <div className="mode-title">
-                    <span>Çevrimdışı ONNX</span>
-                    <span className="badge">İnternetsiz</span>
+                    <span>{t.badgeOffline}</span>
+                    <span className="badge">EN → TR</span>
                   </div>
-                  <div className="mode-desc">
-                    %100 yerel EN → TR modeli. Boşta RAM&apos;i otomatik boşaltır.
-                  </div>
+                  <div className="mode-desc">{t.offlineDesc}</div>
                 </button>
               </div>
             </section>
@@ -1206,7 +1287,7 @@ export default function App() {
 
             <section className="card">
               <h2 className="card-title">
-                <span>Takip &amp; Yenileme Hızı (FPS Hedefi)</span>
+                <span>{t.fpsTitle}</span>
                 <span className="badge badge-accent">{config.target_fps} FPS</span>
               </h2>
               <div className="mode-grid">
@@ -1250,12 +1331,12 @@ export default function App() {
 
             <section className="card">
               <h2 className="card-title">
-                <span>Görünüm &amp; Takip İnce Ayarı</span>
+                <span>{t.tuningTitle}</span>
               </h2>
               <div className="settings-grid">
                 <div className="slider-row">
                   <div className="slider-header">
-                    <span>Arka Plan Maske Opaklığı</span>
+                    <span>{t.maskOpacity}</span>
                     <strong>{Math.round(config.mask_opacity * 100)}%</strong>
                   </div>
                   <input
@@ -1275,7 +1356,7 @@ export default function App() {
 
                 <div className="slider-row">
                   <div className="slider-header">
-                    <span>Scroll Sonrası Tarama Beklemesi</span>
+                    <span>{t.settleDelay}</span>
                     <strong>{config.settle_delay_ms} ms</strong>
                   </div>
                   <input
@@ -1295,7 +1376,7 @@ export default function App() {
 
                 <div className="slider-row">
                   <div className="slider-header">
-                    <span>Minimum Yazı Boyutu</span>
+                    <span>{t.minFontSize}</span>
                     <strong>{config.min_font_size.toFixed(1)} px</strong>
                   </div>
                   <input
@@ -1315,11 +1396,11 @@ export default function App() {
 
                 <div className="slider-row">
                   <div className="slider-header">
-                    <span>Boşta ONNX Bellek Boşaltma</span>
+                    <span>{t.idleUnload}</span>
                     <strong>
                       {config.idle_unload_secs === 0
-                        ? "Kapalı"
-                        : `${config.idle_unload_secs} sn`}
+                        ? t.offLabel
+                        : `${config.idle_unload_secs} s`}
                     </strong>
                   </div>
                   <input
@@ -1341,19 +1422,14 @@ export default function App() {
               <div style={{ marginTop: 14 }}>
                 <div className="toggle-row">
                   <div>
-                    <div className="toggle-title">
-                      Oyun / Düşük Donanım Önceliği (EcoQoS)
-                    </div>
-                    <div className="toggle-desc">
-                      Arka plan iş parçacıklarını düşük öncelikte çalıştırarak FPS
-                      düşüşünü önler.
-                    </div>
+                    <div className="toggle-title">{t.ecoQosTitle}</div>
+                    <div className="toggle-desc">{t.ecoQosDesc}</div>
                   </div>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={config.low_impact_scheduling}
-                    aria-label="EcoQoS düşük öncelik"
+                    aria-label={t.ecoQosTitle}
                     className={`switch ${config.low_impact_scheduling ? "on" : ""}`}
                     onClick={() =>
                       void persistConfig({
@@ -1366,11 +1442,8 @@ export default function App() {
 
                 <div className="toggle-row">
                   <div>
-                    <div className="toggle-title">GPU Optik Akış Scroll Takibi</div>
-                    <div className="toggle-desc">
-                      Çok eski/dahili GPU&apos;larda kapatarak yalnızca DWM + pencere
-                      takibini kullanabilirsiniz.
-                    </div>
+                    <div className="toggle-title">{t.gpuFlowTitle}</div>
+                    <div className="toggle-desc">{t.gpuFlowDesc}</div>
                   </div>
                   <button
                     type="button"
@@ -1392,10 +1465,8 @@ export default function App() {
             {/* Multi-Monitor & Region Selector Card */}
             <section className="card">
               <h2 className="card-title">
-                <span>Ekran (Monitör) &amp; Bölge Yakalama</span>
-                <span className="badge">
-                  {monitors.length} Monitör Algılandı
-                </span>
+                <span>{t.monitorsTitle}</span>
+                <span className="badge">{t.monitorsDetected(monitors.length)}</span>
               </h2>
               <div className="mode-grid-2">
                 {monitors.map((mon) => (
@@ -1416,14 +1487,14 @@ export default function App() {
                     <div className="mode-title">
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                         <Monitor size={15} />
-                        <span>Monitör {mon.index + 1}</span>
+                        <span>Monitor {mon.index + 1}</span>
                       </span>
                       {mon.is_primary && (
-                        <span className="badge badge-success">Birincil</span>
+                        <span className="badge badge-success">{t.primaryBadge}</span>
                       )}
                     </div>
                     <div className="mode-desc">
-                      {mon.width} × {mon.height} px • Konum ({mon.left}, {mon.top})
+                      {mon.width} × {mon.height} px • ({mon.left}, {mon.top})
                     </div>
                   </button>
                 ))}
@@ -1436,7 +1507,7 @@ export default function App() {
                   onClick={() => void handleSelectRegion()}
                 >
                   <Crop size={14} />
-                  <span>Özel Bölge Seç (Ctrl+Alt+S)</span>
+                  <span>{t.regionSelectBtn}</span>
                 </button>
                 {status.active_region && (
                   <button
@@ -1446,7 +1517,7 @@ export default function App() {
                   >
                     <Maximize2 size={14} />
                     <span>
-                      Tam Ekrana Sıfırla ({Math.round(status.active_region.width)}×
+                      {t.resetFullscreen} ({Math.round(status.active_region.width)}×
                       {Math.round(status.active_region.height)})
                     </span>
                   </button>
@@ -1456,31 +1527,31 @@ export default function App() {
 
             <section className="card">
               <h2 className="card-title">
-                <span>Genel Klavye Kısayolları (Çakışmasız Ctrl+Alt)</span>
+                <span>{t.hotkeysTitle}</span>
               </h2>
               <div className="kbd-grid">
                 <div className="kbd-item">
-                  <span>Çeviri Katmanını Aç / Kapat</span>
+                  <span>{t.hkToggle}</span>
                   <kbd>Ctrl + Alt + T</kbd>
                 </div>
                 <div className="kbd-item">
-                  <span>Özel Bölge Seç (Manga / Diyalog / Canlı Altyazı)</span>
+                  <span>{t.hkRegion}</span>
                   <kbd>Ctrl + Alt + S</kbd>
                 </div>
                 <div className="kbd-item">
-                  <span>Film &amp; Oyun Altyazı Modunu Aç / Kapat</span>
+                  <span>{t.hkSubtitle}</span>
                   <kbd>Ctrl + Alt + G</kbd>
                 </div>
                 <div className="kbd-item">
-                  <span>Takibi Duraklat / Devam Et</span>
+                  <span>{t.hkPause}</span>
                   <kbd>Ctrl + Alt + P</kbd>
                 </div>
                 <div className="kbd-item">
-                  <span>Ekranı Zorla Yeniden Tara</span>
+                  <span>{t.hkRescan}</span>
                   <kbd>Ctrl + Alt + R</kbd>
                 </div>
                 <div className="kbd-item">
-                  <span>Çeviri Motorunu Durdur</span>
+                  <span>{t.hkQuit}</span>
                   <kbd>Ctrl + Alt + Q</kbd>
                 </div>
               </div>

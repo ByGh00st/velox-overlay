@@ -28,7 +28,7 @@
 
 ## Desktop Control Center
 
-Clean, modern Windows 11 desktop interface built with **Tauri v2 + React 19 + strict TypeScript** (light & dark themes), while the actual screen overlay renders natively in **Rust + DirectComposition + Direct2D/DirectWrite** so there is zero WebView overhead on your screen.
+Clean, modern Windows 11 desktop interface built with **Tauri v2 + React 19 + strict TypeScript** (light & dark themes, **bilingual English / Turkish UI**, and 1-click target language switching across 19 target languages including automatic DirectWrite CJK locales and Arabic RTL rendering), while the actual screen overlay renders natively in **Rust + DirectComposition + Direct2D/DirectWrite** with zero WebView overhead on your screen.
 
 <div align="center">
   <img src="docs/assets/ui-preview.svg" alt="Velox Overlay Desktop UI Preview" width="92%" />
@@ -120,6 +120,9 @@ Settings changed in the Desktop Control Center are automatically saved to `%LOCA
   "translator_mode": "ultra_lite",
   "source_lang": "auto",
   "target_lang": "tr",
+  "ui_lang": "tr",
+  "subtitle_mode": false,
+  "manga_mode": false,
   "settle_delay_ms": 95,
   "idle_unload_secs": 20,
   "enable_gpu_optical_flow": true,
@@ -175,7 +178,9 @@ You can also view installed OCR packs and copy one-click PowerShell install comm
 # Fullscreen Games & Movies (200 ms Subtitle Band Mode)
 .\target\release\velox-overlay.exe --subtitle-mode --from en --to tr
 
-# Multi-language & offline CLI flags
+# Multi-language (any-to-any across 20 languages) & offline CLI flags
+.\target\release\velox-overlay.exe --from ja --to en
+.\target\release\velox-overlay.exe --from en --to de
 .\target\release\velox-overlay.exe --from ja --to tr
 .\target\release\velox-overlay.exe --mode offline --from en --to tr
 .\target\release\velox-overlay.exe --translate --from de --to tr "Einstellungen und Anzeigeoptionen"

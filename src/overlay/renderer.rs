@@ -20,8 +20,9 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
+    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -31,7 +32,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
-use windows::core::{Interface, w};
+use windows::core::{Interface, PCWSTR, w};
 use windows_numerics::Vector2;
 
 use crate::error::RenderError;
@@ -50,6 +51,9 @@ pub struct DirectCompositionRenderer {
     min_font_size: f32,
     max_font_size: f32,
     fade_in_ms: u64,
+    target_locale_utf16: Vec<u16>,
+    is_rtl: bool,
+    paused_label: String,
 }
 
 impl DirectCompositionRenderer {
@@ -60,6 +64,31 @@ impl DirectCompositionRenderer {
         min_font_size: f32,
         max_font_size: f32,
         fade_in_ms: u64,
+    ) -> Result<Self, RenderError> {
+        Self::new_for_locale(
+            hwnd,
+            width,
+            height,
+            min_font_size,
+            max_font_size,
+            fade_in_ms,
+            "tr-TR",
+            false,
+            "tr",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_locale(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        min_font_size: f32,
+        max_font_size: f32,
+        fade_in_ms: u64,
+        target_locale: &str,
+        is_rtl: bool,
+        ui_lang: &str,
     ) -> Result<Self, RenderError> {
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut d3d_device: Option<ID3D11Device> = None;
@@ -168,6 +197,14 @@ impl DirectCompositionRenderer {
             (d2d_ctx, dwrite, brush)
         };
 
+        let mut target_locale_utf16: Vec<u16> = target_locale.encode_utf16().collect();
+        target_locale_utf16.push(0);
+        let paused_label = if ui_lang.eq_ignore_ascii_case("en") {
+            "VELOX PAUSED (Ctrl+Alt+P)".to_string()
+        } else {
+            "VELOX DURAKLATILDI (Ctrl+Alt+P)".to_string()
+        };
+
         Ok(Self {
             _d3d_device: d3d_device,
             _dcomp_device: dcomp_device,
@@ -180,6 +217,9 @@ impl DirectCompositionRenderer {
             min_font_size,
             max_font_size,
             fade_in_ms: fade_in_ms.max(1),
+            target_locale_utf16,
+            is_rtl,
+            paused_label,
         })
     }
 
@@ -202,10 +242,7 @@ impl DirectCompositionRenderer {
             }
 
             if scene.paused && scene.enabled {
-                self.draw_status_pill(
-                    scene.screen_width as f32,
-                    "VELOX DURAKLATILDI (Ctrl+Alt+P)",
-                );
+                self.draw_status_pill(scene.screen_width as f32, &self.paused_label);
             }
 
             self.d2d_ctx.EndDraw(None, None)?;
@@ -371,8 +408,13 @@ impl DirectCompositionRenderer {
         };
         let utf16: Vec<u16> = text.encode_utf16().collect();
 
-        // SAFETY: Valid UTF-16 slice and DirectWrite COM factory.
+        // SAFETY: Valid UTF-16 slice, NUL-terminated locale buffer, and DirectWrite COM factory.
         unsafe {
+            let locale = if semi_bold {
+                w!("en-US")
+            } else {
+                PCWSTR(self.target_locale_utf16.as_ptr())
+            };
             let format = self.dwrite.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
@@ -380,10 +422,16 @@ impl DirectCompositionRenderer {
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 font_size,
-                w!("tr-TR"),
+                locale,
             )?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            if !semi_bold && self.is_rtl {
+                format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            } else {
+                format.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT)?;
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            }
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
 
             let layout = self
