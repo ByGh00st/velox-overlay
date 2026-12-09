@@ -361,6 +361,144 @@ fn live_overlay_window_and_dcomp_render() {
     let _ = D2D_RECT_F::default();
 }
 
+/// Live DirectWrite verification on narrow Manga/Webtoon speech bubbles with long
+/// agglutinative Turkish translations — proves zero text clipping and edge-safe clamping.
+#[test]
+fn live_manga_webtoon_long_turkish_bubble_fits_without_overflow() {
+    let win = OverlayWindow::create_primary().expect("OverlayWindow init failed");
+    let (ow, oh) = win.dimensions();
+    let renderer = DirectCompositionRenderer::new_for_locale(
+        win.hwnd(),
+        ow,
+        oh,
+        9.5,
+        42.0,
+        80,
+        "tr-TR",
+        false,
+        "tr",
+    )
+    .expect("DirectCompositionRenderer init failed");
+
+    let cases = [
+        (
+            "Webtoon narration box",
+            RectF::new(420.0, 220.0, 145.0, 115.0),
+            "Işık zerresi sessizlik içinde yükseldi ve karanlık girdabı delip geçti; kızgın yağa soğuk su dökülmüşçesine girdap hemen köpürüp şiddetle patladı,",
+        ),
+        (
+            "Narrow vertical manga bubble",
+            RectF::new(780.0, 180.0, 92.0, 150.0),
+            "Eğer hemen şimdi buradan uzaklaşmazsak karanlık ruhlar hepimizi yutacak, kimse sağ çıkamayacak!",
+        ),
+        (
+            "Screen-corner tight speech bubble",
+            RectF::new((ow as f32 - 110.0).max(20.0), (oh as f32 - 110.0).max(20.0), 96.0, 88.0),
+            "Dur! O kapıyı açarsan mühür kırılır ve tüm şehir yok olur!",
+        ),
+        (
+            "Standard 2-line movie subtitle",
+            RectF::new(360.0, (oh as f32 - 140.0).max(40.0), 760.0, 68.0),
+            "Bekle! Gün doğmadan önce tahliye noktasına ulaşmamız gerekiyor, yoksa her şey biter.",
+        ),
+    ];
+
+    for (label, bubble, tr_text) in cases {
+        let m = renderer
+            .measure_fitted_block(tr_text, bubble, 20.0, ow as f32, oh as f32)
+            .expect("DirectWrite measurement failed");
+        eprintln!(
+            "[BUBBLE LIVE] {label}: orig={:.0}x{:.0} -> final={:.0}x{:.0} font={:.1}pt text={:.1}x{:.1} fits={}",
+            bubble.width,
+            bubble.height,
+            m.rendered_box.width,
+            m.rendered_box.height,
+            m.font_size,
+            m.text_width,
+            m.text_height,
+            m.fits_without_clipping
+        );
+        assert!(
+            m.fits_without_clipping,
+            "{label} overflowed: text={:.1}x{:.1} in box={:.1}x{:.1}",
+            m.text_width, m.text_height, m.rendered_box.width, m.rendered_box.height
+        );
+        assert!(
+            m.rendered_box.x >= 0.0
+                && m.rendered_box.y >= 0.0
+                && m.rendered_box.right() <= ow as f32
+                && m.rendered_box.bottom() <= oh as f32,
+            "{label} expanded outside monitor bounds ({ow}x{oh}): {:?}",
+            m.rendered_box
+        );
+    }
+}
+
+/// Stress-tests DXGI SwapChain + DirectComposition VSync synchronization across 24 consecutive
+/// frames (scrolling boxes, paused pill, clear frame, topmost assertion) to catch driver sync stalls.
+#[test]
+fn live_dcomp_vsync_multi_frame_sync_stress() {
+    let win = OverlayWindow::create_primary().expect("OverlayWindow init failed");
+    let (ow, oh) = win.dimensions();
+    let renderer = DirectCompositionRenderer::new(win.hwnd(), ow, oh, 9.5, 42.0, 80)
+        .expect("DirectCompositionRenderer init failed");
+
+    let t0 = Instant::now();
+    for frame in 0..24u64 {
+        if frame % 6 == 0 {
+            win.assert_topmost();
+        }
+        let blocks = if frame == 23 {
+            Vec::new()
+        } else {
+            vec![TrackedBlock {
+                id: 1,
+                rect: RectF::new(120.0, 120.0 + (frame as f32 * 6.0), 420.0, 44.0),
+                source_hash: 7,
+                source_text: "Frame sync verification".to_string(),
+                translated_text: format!("DirectComposition kare senkronizasyonu #{frame}"),
+                bg_color: RgbaColor::DARK_BG,
+                fg_color: RgbaColor::LIGHT_TEXT,
+                avg_line_height: 22.0,
+                created_at_ms: 0,
+                last_seen_ms: frame * 16,
+                hwnd: 0,
+            }]
+        };
+        let scene = OverlayScene {
+            generation: frame + 1,
+            enabled: true,
+            paused: frame == 12,
+            screen_width: ow,
+            screen_height: oh,
+            now_ms: frame * 16,
+            blocks,
+        };
+        renderer
+            .render(&scene, frame * 16)
+            .expect("DirectComposition multi-frame VSync render failed");
+    }
+    let elapsed_ms = t0.elapsed().as_millis();
+    eprintln!("[SYNC LIVE] 24 DirectComposition VSync frames + Commit() completed in {elapsed_ms}ms");
+}
+
+/// Verifies live PerMonitorV2 physical pixel agreement between `list_monitors()` and `OverlayWindow`.
+#[test]
+fn live_dpi_and_monitor_enumeration_invariants() {
+    let monitors = velox_overlay::capture::monitors::list_monitors();
+    assert!(!monitors.is_empty());
+    let primary = &monitors[0];
+    let win = OverlayWindow::create_for_monitor(primary.index)
+        .expect("OverlayWindow::create_for_monitor failed");
+    let (ow, oh) = win.dimensions();
+    eprintln!(
+        "[DPI LIVE] monitor[0]={} {}x{} dpi_scale={:.2} overlay={}x{}",
+        primary.device_name, primary.width, primary.height, primary.dpi_scale, ow, oh
+    );
+    assert_eq!((ow, oh), (primary.width, primary.height));
+    assert!(primary.dpi_scale >= 0.75 && primary.dpi_scale <= 4.0);
+}
+
 /// Live offline ONNX INT8 EN->TR translation benchmark (run with `-- --ignored --nocapture`).
 #[test]
 #[ignore]

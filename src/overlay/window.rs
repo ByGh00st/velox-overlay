@@ -30,8 +30,9 @@ impl OverlayWindow {
     }
 
     pub fn create_for_monitor(monitor_index: u32) -> Result<Self, RenderError> {
-        // Ensure 1:1 physical pixel alignment with DXGI Desktop Duplication on scaled displays.
-        // SAFETY: Safe process-wide DPI awareness declaration; error ignored if already set.
+        // Ensure 1:1 physical pixel alignment with DXGI Desktop Duplication on 125%/150%/200%
+        // scaled displays and mixed-DPI dual-monitor desktops.
+        // SAFETY: Process-wide idempotent DPI awareness declaration; safe to call before HWND creation.
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -57,13 +58,18 @@ impl OverlayWindow {
             let _ = RegisterClassExW(&wc);
         }
 
+        // Extended styles:
+        // - `WS_EX_NOREDIRECTIONBITMAP`: skips GDI redirection surface (required for zero-copy DirectComposition)
+        // - `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`: 100% click-through without stealing game/app focus
+        // - `WS_EX_TOPMOST | WS_EX_TOOLWINDOW`: stays above borderless fullscreen windows and hidden from Alt+Tab
         let ex_style = WS_EX_NOREDIRECTIONBITMAP
             | WS_EX_TRANSPARENT
             | WS_EX_TOPMOST
             | WS_EX_NOACTIVATE
             | WS_EX_TOOLWINDOW;
 
-        // SAFETY: Creates a borderless click-through topmost window covering the target monitor.
+        // SAFETY: Creates a borderless click-through topmost HWND covering `monitor_index`'s physical rect.
+        // Ownership transfers to `OverlayWindow` and is deterministically destroyed in `Drop`.
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,

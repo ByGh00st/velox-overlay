@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIOutput1,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIOutput, IDXGIOutput1,
     IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -27,6 +28,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::core::Interface;
 
+use crate::capture::monitors::list_monitors;
 use crate::error::CaptureError;
 use crate::types::{MotionSource, MotionVector, RectF};
 
@@ -249,12 +251,47 @@ impl DxgiDuplicator {
         monitor_index: u32,
     ) -> Result<(CaptureBackend, u32, u32), CaptureError> {
         let dxgi_device: IDXGIDevice = device.cast()?;
+        let target_mon = list_monitors()
+            .into_iter()
+            .find(|m| m.index == monitor_index);
+
         // SAFETY: Valid COM interface traversal `IDXGIDevice -> IDXGIAdapter -> IDXGIOutput1`.
+        // Outputs are matched by Windows physical `DesktopCoordinates` / `DeviceName` first so
+        // dual-monitor port enumeration order on AMD/NVIDIA/Intel GPUs never mismatches the UI.
         unsafe {
             let adapter = dxgi_device.GetAdapter()?;
-            let output = adapter
-                .EnumOutputs(monitor_index)
-                .map_err(|_| CaptureError::OutputNotFound(monitor_index))?;
+            let mut matched_output: Option<IDXGIOutput> = None;
+
+            if let Some(ref wanted) = target_mon {
+                let mut i = 0u32;
+                while let Ok(candidate) = adapter.EnumOutputs(i) {
+                    if let Ok(desc) = candidate.GetDesc() {
+                        let rc = desc.DesktopCoordinates;
+                        let nul = desc
+                            .DeviceName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.DeviceName.len());
+                        let dev_name = String::from_utf16_lossy(&desc.DeviceName[..nul]);
+                        let coords_match = rc.left == wanted.left
+                            && rc.top == wanted.top
+                            && (rc.right - rc.left) as u32 == wanted.width
+                            && (rc.bottom - rc.top) as u32 == wanted.height;
+                        if coords_match || dev_name.eq_ignore_ascii_case(&wanted.device_name) {
+                            matched_output = Some(candidate);
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+
+            let output = match matched_output {
+                Some(out) => out,
+                None => adapter
+                    .EnumOutputs(monitor_index)
+                    .map_err(|_| CaptureError::OutputNotFound(monitor_index))?,
+            };
             let desc = output.GetDesc()?;
             let origin_x = desc.DesktopCoordinates.left;
             let origin_y = desc.DesktopCoordinates.top;
@@ -267,7 +304,14 @@ impl DxgiDuplicator {
             let output1: IDXGIOutput1 = output.cast()?;
             match output1.DuplicateOutput(device) {
                 Ok(duplication) => {
-                    tracing::info!(width, height, "capture backend: DXGI Desktop Duplication (zero-copy VRAM)");
+                    tracing::info!(
+                        monitor_index,
+                        origin_x,
+                        origin_y,
+                        width,
+                        height,
+                        "capture backend: DXGI Desktop Duplication (zero-copy VRAM)"
+                    );
                     Ok((CaptureBackend::Dxgi(duplication), width, height))
                 }
                 Err(err)
@@ -389,7 +433,7 @@ impl DxgiDuplicator {
             if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
                 return Ok(None);
             }
-            if err.code() == DXGI_ERROR_ACCESS_LOST {
+            if is_recoverable_dxgi_reset(err.code()) {
                 return Err(CaptureError::AccessLost);
             }
             return Err(CaptureError::Win32(err));
@@ -402,9 +446,12 @@ impl DxgiDuplicator {
                 && let Some(res) = resource
             {
                 let src_tex: ID3D11Texture2D = res.cast()?;
-                // SAFETY: Both textures are identical dimensions and format on the same D3D11 device.
+                // SAFETY: Both textures share identical dimensions, `DXGI_FORMAT_B8G8R8A8_UNORM`,
+                // and owning D3D11 device. Calling `Flush()` submits the VRAM copy to the GPU
+                // command queue before `ReleaseFrame()` returns the surface to DWM on multi-engine drivers.
                 unsafe {
                     self.context.CopyResource(&self.frame_texture, &src_tex);
+                    self.context.Flush();
                 }
             }
 
@@ -607,5 +654,30 @@ impl DxgiDuplicator {
         }
 
         Ok((w, h, out))
+    }
+}
+
+/// Classifies DXGI Desktop Duplication HRESULTs that require clean output/device recreation
+/// (display mode switch, UAC secure desktop, GPU driver TDR reset, or RDP session switch).
+#[inline]
+pub(crate) fn is_recoverable_dxgi_reset(code: windows::core::HRESULT) -> bool {
+    code == DXGI_ERROR_ACCESS_LOST
+        || code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+        || code == DXGI_ERROR_SESSION_DISCONNECTED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_dxgi_driver_reset_and_session_switch_errors() {
+        assert!(is_recoverable_dxgi_reset(DXGI_ERROR_ACCESS_LOST));
+        assert!(is_recoverable_dxgi_reset(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_recoverable_dxgi_reset(DXGI_ERROR_DEVICE_RESET));
+        assert!(is_recoverable_dxgi_reset(DXGI_ERROR_SESSION_DISCONNECTED));
+        assert!(!is_recoverable_dxgi_reset(DXGI_ERROR_WAIT_TIMEOUT));
+        assert!(!is_recoverable_dxgi_reset(E_ACCESSDENIED));
     }
 }

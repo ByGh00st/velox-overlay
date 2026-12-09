@@ -50,7 +50,7 @@ There are both paid commercial and open-source screen translators on Windows. He
 | **Typical RAM** | **16–45 MB** | 150–400 MB | 250–900 MB | 200–700 MB | 450–950 MB | 180–350 MB |
 | **Idle GPU** | **0.0%** | Low–Med | Low–Med | Low–Med | Medium | 0.0% |
 | **Offline Mode** | **EN→TR / Ollama** | ❌ Cloud | OCR Only | ✅ Plugins | OCR + Local | ❌ Cloud |
-| **Manga / Fonts** | **✅ MangaOCR + v5** | ✅ Cloud | ✅ Paddle | ✅ Best | ✅ Paddle | ❌ No |
+| **Games & Movies** | **✅ 200ms Band + Topmost** | ⚠️ Manual Box | ✅ Box Mode | ✅ Hook + Box | ⚠️ Manual Box | ❌ No |
 | **Prose Quality** | **✅ BYOK + Lite** | ✅ High | ✅ API | ✅ High | ✅ High | ✅ Best |
 
 ### Where Competitors Beat Velox Overlay Today (Being 100% Honest)

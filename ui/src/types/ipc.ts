@@ -24,6 +24,7 @@ export interface MonitorDescriptor {
   width: number;
   height: number;
   is_primary: boolean;
+  dpi_scale: number;
 }
 
 export type ScriptFamily =

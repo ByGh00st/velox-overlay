@@ -1494,7 +1494,8 @@ export default function App() {
                       )}
                     </div>
                     <div className="mode-desc">
-                      {mon.width} × {mon.height} px • ({mon.left}, {mon.top})
+                      {mon.width} × {mon.height} px • {Math.round((mon.dpi_scale || 1) * 100)}% DPI
+                      {" • "}({mon.left}, {mon.top})
                     </div>
                   </button>
                 ))}
