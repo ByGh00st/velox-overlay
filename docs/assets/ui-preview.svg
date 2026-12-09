@@ -64,7 +64,7 @@
   <rect x="276" y="96" width="40" height="40" rx="11" fill="#D1FAE5"/>
   <circle cx="296" cy="116" r="6" fill="#059669"/>
   <text x="328" y="112" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="14" font-weight="700">Canlı Çeviri Aktif</text>
-  <text x="328" y="130" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">ultra-lite (auto → tr) • OCR: WinRT (11 ms) • WebView2 destroyed on tray minimize</text>
+  <text x="328" y="130" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11.5">ultra-lite (auto → tr) • OCR: WinRT (11 ms) • Tray: 0 MB WebView</text>
   <rect x="748" y="99" width="132" height="34" rx="9" fill="#FFFFFF" stroke="#CBD5E1"/>
   <text x="814" y="120" text-anchor="middle" fill="#334155" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">Bölge (Ctrl+Alt+S)</text>
   <rect x="890" y="99" width="104" height="34" rx="9" fill="#DC2626"/>
