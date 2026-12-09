@@ -27,8 +27,8 @@ pub struct UltraLiteTranslator {
 impl UltraLiteTranslator {
     pub fn new(source_lang: &str, target_lang: &str) -> Self {
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_global(Some(Duration::from_secs(3)))
+            .timeout_connect(Some(Duration::from_secs(2)))
             .user_agent(CHROME_USER_AGENT)
             .build();
         let agent: ureq::Agent = config.into();
@@ -65,7 +65,7 @@ impl UltraLiteTranslator {
                 reason: e.to_string(),
             })?;
 
-        parse_gtx_response(&body)
+        parse_gtx_response(&body, &self.source_lang, &self.target_lang)
     }
 }
 
@@ -136,9 +136,24 @@ impl Translator for UltraLiteTranslator {
     }
 }
 
-fn parse_gtx_response(body: &str) -> Result<String, TranslateError> {
+fn parse_gtx_response(
+    body: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<String, TranslateError> {
     let json: Value = serde_json::from_str(body)
         .map_err(|e| TranslateError::Tokenizer(format!("invalid translate JSON: {e}")))?;
+
+    // When auto-detecting single items, if Google reports the source is already in `target_lang`
+    // (e.g. already Turkish text without diacritics), skip painting an unnecessary overlay box.
+    if source_lang.eq_ignore_ascii_case("auto")
+        && let Some(detected) = json.get(2).and_then(Value::as_str)
+        && detected.eq_ignore_ascii_case(target_lang)
+        && !body.contains("[[[VX9]]]")
+    {
+        return Ok(String::new());
+    }
+
     let Some(segments) = json.get(0).and_then(Value::as_array) else {
         return Err(TranslateError::Tokenizer(
             "unexpected translation response format".to_string(),
@@ -182,7 +197,11 @@ mod tests {
     #[test]
     fn parses_multi_segment_gtx_json() {
         let sample = r#"[[["Merhaba dünya. ","Hello world. ",null,null,10],["Nasılsın?","How are you?",null,null,10]],null,"en"]"#;
-        let parsed = parse_gtx_response(sample).expect("must parse");
+        let parsed = parse_gtx_response(sample, "auto", "tr").expect("must parse");
         assert_eq!(parsed, "Merhaba dünya. Nasılsın?");
+
+        // Auto-detected text already in target language (`"tr"`) returns empty so no redundant box paints.
+        let already_tr = r#"[[["Ayarlar","Ayarlar",null,null,10]],null,"tr"]"#;
+        assert_eq!(parse_gtx_response(already_tr, "auto", "tr").unwrap(), "");
     }
 }

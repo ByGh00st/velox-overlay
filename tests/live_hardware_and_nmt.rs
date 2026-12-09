@@ -358,6 +358,27 @@ fn live_overlay_window_and_dcomp_render() {
         oh,
         t0.elapsed().as_micros()
     );
+
+    // CRITICAL CLICK-THROUGH PROOF: Verify Win32 `WindowFromPoint` at screen center does NOT
+    // hit our topmost 1920x1080 overlay HWND (clicks must pass straight through to apps below!).
+    let hit = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(
+            windows::Win32::Foundation::POINT {
+                x: (ow / 2) as i32,
+                y: (oh / 2) as i32,
+            },
+        )
+    };
+    eprintln!(
+        "[CLICK-THROUGH LIVE] overlay_hwnd={:?} window_from_point={:?}",
+        win.hwnd(),
+        hit
+    );
+    assert_ne!(
+        hit,
+        win.hwnd(),
+        "Overlay HWND intercepted WindowFromPoint hit-test! Mouse clicks would be blocked!"
+    );
     let _ = D2D_RECT_F::default();
 }
 

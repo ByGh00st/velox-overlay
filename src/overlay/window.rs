@@ -4,12 +4,13 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_QUIT, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HTTRANSPARENT,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
+    WM_DESTROY, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -59,10 +60,13 @@ impl OverlayWindow {
         }
 
         // Extended styles:
-        // - `WS_EX_NOREDIRECTIONBITMAP`: skips GDI redirection surface (required for zero-copy DirectComposition)
-        // - `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`: 100% click-through without stealing game/app focus
-        // - `WS_EX_TOPMOST | WS_EX_TOOLWINDOW`: stays above borderless fullscreen windows and hidden from Alt+Tab
+        // - `WS_EX_NOREDIRECTIONBITMAP`: skips GDI redirection surface (zero-copy DirectComposition)
+        // - `WS_EX_LAYERED | WS_EX_TRANSPARENT`: REQUIRED pair on Windows 10/11 for true kernel-level
+        //   mouse click-through (without `WS_EX_LAYERED`, `WS_EX_TRANSPARENT` swallows all clicks!)
+        // - `WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`: never steals focus, stays above
+        //   borderless fullscreen windows, and stays hidden from Alt+Tab.
         let ex_style = WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_LAYERED
             | WS_EX_TRANSPARENT
             | WS_EX_TOPMOST
             | WS_EX_NOACTIVATE
@@ -176,11 +180,17 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_DESTROY {
-        // SAFETY: Signals the UI thread message loop to exit cleanly.
-        unsafe { PostQuitMessage(0) };
-        return LRESULT(0);
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DESTROY => {
+            // SAFETY: Signals the UI thread message loop to exit cleanly.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => {
+            // SAFETY: Standard default window procedure forwarding.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
-    // SAFETY: Standard default window procedure forwarding.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

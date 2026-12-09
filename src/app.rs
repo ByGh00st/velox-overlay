@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,17 +9,20 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use parking_lot::{Condvar, Mutex, RwLock};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadInformation, SetThreadPriority,
     THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
     THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, ThreadPowerThrottling,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
 
 use crate::audio::wasapi::run_wasapi_loopback_capture;
 use crate::audio::whisper_onnx::{WhisperModelPaths, WhisperOnnxRecognizer};
 use crate::cache::TranslationCache;
 use crate::capture::dxgi::DxgiDuplicator;
 use crate::capture::gpu_flow::GpuFlowEngine;
+use crate::capture::monitors::monitor_rect_for_index;
 use crate::capture::tracker::{ScanDecision, ScrollTracker};
 use crate::capture::win_event::WinEventMotionMonitor;
 use crate::config::{AppConfig, OcrEngineMode, TranslatorMode};
@@ -65,6 +68,9 @@ pub struct OverlayControlSignals {
     pub subtitle_mode: Arc<AtomicBool>,
     pub audio_caption_mode: Arc<AtomicBool>,
     pub force_rescan: Arc<AtomicBool>,
+    /// Optional native HWND of the host Control Center window so Velox never self-OCRs
+    /// or paints translation boxes over its own settings interface.
+    pub excluded_host_hwnd: Arc<AtomicIsize>,
     pub active_region: Arc<RwLock<Option<RectF>>>,
     pub telemetry: Arc<TelemetryCounters>,
     pub active_ocr_lang: Arc<RwLock<String>>,
@@ -84,6 +90,7 @@ pub fn run_overlay_app(cfg: AppConfig) -> Result<(), AppError> {
         subtitle_mode: Arc::new(AtomicBool::new(initial_subtitle)),
         audio_caption_mode: Arc::new(AtomicBool::new(initial_audio)),
         force_rescan: Arc::new(AtomicBool::new(false)),
+        excluded_host_hwnd: Arc::new(AtomicIsize::new(0)),
         active_region: Arc::new(RwLock::new(initial_region)),
         telemetry: Arc::new(TelemetryCounters::default()),
         active_ocr_lang: Arc::new(RwLock::new(String::new())),
@@ -108,6 +115,7 @@ pub fn run_overlay_with_signals(
     let subtitle_mode = signals.subtitle_mode;
     let audio_caption_mode = signals.audio_caption_mode;
     let force_rescan = signals.force_rescan;
+    let excluded_host_hwnd = signals.excluded_host_hwnd;
     let active_region = signals.active_region;
     let telemetry = signals.telemetry;
     let active_ocr_lang = signals.active_ocr_lang;
@@ -215,6 +223,7 @@ pub fn run_overlay_with_signals(
         let cfg_w = cfg.clone();
         let running_w = Arc::clone(&running);
         let audio_mode_w = Arc::clone(&audio_caption_mode);
+        let excluded_hwnd_w = Arc::clone(&excluded_host_hwnd);
         let audio_slot_w = Arc::clone(&audio_caption_slot);
         let wake_w = Arc::clone(&render_wake);
         let ocr_busy_w = Arc::clone(&ocr_busy);
@@ -228,6 +237,7 @@ pub fn run_overlay_with_signals(
                     cfg_w,
                     running_w,
                     audio_mode_w,
+                    excluded_hwnd_w,
                     audio_slot_w,
                     wake_w,
                     ocr_busy_w,
@@ -766,6 +776,7 @@ fn ocr_nmt_worker_loop(
     cfg: AppConfig,
     running: Arc<AtomicBool>,
     audio_caption_mode: Arc<AtomicBool>,
+    excluded_host_hwnd: Arc<AtomicIsize>,
     audio_caption_slot: Arc<RwLock<Option<TrackedBlock>>>,
     render_wake: Arc<(Mutex<u64>, Condvar)>,
     ocr_busy: Arc<AtomicBool>,
@@ -969,14 +980,24 @@ fn ocr_nmt_worker_loop(
 
         match ocr_res {
             Ok(lines) => {
-                let merged = merge_lines_to_blocks_with_options(
+                let excluded_rect = host_window_local_rect(
+                    excluded_host_hwnd.load(Ordering::Acquire),
+                    cfg.monitor_index,
+                );
+                let merged: Vec<_> = merge_lines_to_blocks_with_options(
                     &lines,
                     job.offset_x,
                     job.offset_y,
                     &cfg.source_lang,
                     &cfg.target_lang,
                     cfg.manga_mode,
-                );
+                )
+                .into_iter()
+                .filter(|blk| {
+                    // Never self-OCR or paint over our own visible Velox Control Center window.
+                    !excluded_rect.is_some_and(|ex| rect_center_inside(blk.rect, ex))
+                })
+                .collect();
                 let sources: Vec<String> = merged.iter().map(|b| b.source_text.clone()).collect();
 
                 if !sources.is_empty() {
@@ -986,7 +1007,11 @@ fn ocr_nmt_worker_loop(
                             let blocks: Vec<TrackedBlock> = merged
                                 .into_iter()
                                 .zip(translated)
-                                .filter(|(_, tr)| !tr.trim().is_empty())
+                                .filter(|(blk, tr)| {
+                                    let trimmed = tr.trim();
+                                    !trimmed.is_empty()
+                                        && !is_effectively_same_text(&blk.source_text, trimmed)
+                                })
                                 .map(|(blk, tr)| TrackedBlock {
                                     id: 0,
                                     rect: blk.rect,
@@ -1173,4 +1198,60 @@ fn synthesize_tray_icon() -> Result<Icon, AppError> {
 
     Icon::from_rgba(rgba, W as u32, H as u32)
         .map_err(|e| AppError::Config(format!("failed to synthesize tray icon: {e}")))
+}
+
+/// Returns the monitor-local physical rectangle of the visible host Control Center HWND
+/// (if open), preventing Velox from self-OCR'ing and painting over its own Settings window.
+fn host_window_local_rect(raw_hwnd: isize, monitor_index: u32) -> Option<RectF> {
+    if raw_hwnd == 0 {
+        return None;
+    }
+    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    let mut rc = RECT::default();
+    // SAFETY: Read-only Win32 visibility and bounds query on a host window handle.
+    let valid = unsafe { IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut rc).is_ok() };
+    if !valid {
+        return None;
+    }
+    let mon = monitor_rect_for_index(monitor_index);
+    let w = (rc.right - rc.left) as f32;
+    let h = (rc.bottom - rc.top) as f32;
+    let local = RectF::new((rc.left - mon.left) as f32, (rc.top - mon.top) as f32, w, h);
+    local.is_valid().then_some(local)
+}
+
+#[inline]
+fn rect_center_inside(inner: RectF, container: RectF) -> bool {
+    let cx = inner.x + inner.width * 0.5;
+    let cy = inner.y + inner.height * 0.5;
+    cx >= container.x && cx <= container.right() && cy >= container.y && cy <= container.bottom()
+}
+
+/// Returns `true` when `translated` is effectively identical to `source` (ignoring case,
+/// whitespace, and outer punctuation), preventing the overlay from painting opaque boxes
+/// over brand names, code tokens, or text already written in the target language.
+pub(crate) fn is_effectively_same_text(source: &str, translated: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let a = norm(source);
+    let b = norm(translated);
+    a.is_empty() || b.is_empty() || a == b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_unchanged_and_already_target_language_overlays() {
+        assert!(is_effectively_same_text("Ayarlar", "ayarlar"));
+        assert!(is_effectively_same_text("YouTube", "YouTube."));
+        assert!(is_effectively_same_text("Velox Overlay!", "velox overlay"));
+        assert!(!is_effectively_same_text("Settings", "Ayarlar"));
+        assert!(!is_effectively_same_text("Open File", "Dosyayı Aç"));
+    }
 }

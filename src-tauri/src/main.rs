@@ -44,7 +44,7 @@ fn get_config(state: State<'_, ManagedController>) -> AppConfig {
 }
 
 #[tauri::command]
-fn save_config(
+async fn save_config(
     state: State<'_, ManagedController>,
     config: AppConfig,
 ) -> Result<AppConfig, String> {
@@ -54,19 +54,38 @@ fn save_config(
     if !is_valid_target_lang(&config.target_lang) {
         return Err(format!("geçersiz hedef dil: {}", config.target_lang));
     }
-    state.0.update_config(config).map_err(|e| e.to_string())
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.update_config(config).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("save_config join error: {e}"))?
 }
 
 #[tauri::command]
-fn start_overlay(state: State<'_, ManagedController>) -> Result<EngineStatusDto, String> {
-    state.0.start().map_err(|e| e.to_string())?;
-    Ok(state.0.status())
+async fn start_overlay(
+    app: AppHandle,
+    state: State<'_, ManagedController>,
+) -> Result<EngineStatusDto, String> {
+    register_host_window_hwnd(&app, &state.0);
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.start().map_err(|e| e.to_string())?;
+        Ok(ctrl.status())
+    })
+    .await
+    .map_err(|e| format!("start_overlay join error: {e}"))?
 }
 
 #[tauri::command]
-fn stop_overlay(state: State<'_, ManagedController>) -> EngineStatusDto {
-    state.0.stop();
-    state.0.status()
+async fn stop_overlay(state: State<'_, ManagedController>) -> Result<EngineStatusDto, String> {
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.stop();
+        ctrl.status()
+    })
+    .await
+    .map_err(|e| format!("stop_overlay join error: {e}"))
 }
 
 #[tauri::command]
@@ -269,12 +288,23 @@ fn save_byok_key(
         .map_err(|e| e.to_string())
 }
 
+/// Registers the main Control Center window's Win32 HWND with `OverlayController` so the
+/// live OCR worker never self-captures or paints translation boxes over Velox's own UI.
+fn register_host_window_hwnd(app: &AppHandle, ctrl: &OverlayController) {
+    if let Some(win) = app.get_webview_window("main")
+        && let Ok(hwnd) = win.hwnd()
+    {
+        ctrl.set_excluded_host_hwnd(hwnd.0 as isize);
+    }
+}
+
 /// Opens or recreates the main settings WebView window on demand so closing to tray
 /// completely destroys `msedgewebview2.exe` child processes and reclaims 100% of WebView RAM.
 fn show_or_recreate_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.set_focus();
+        register_host_window_hwnd(app, &app.state::<ManagedController>().0);
         return;
     }
     if let Some(win_cfg) = app.config().app.windows.first()
@@ -282,6 +312,7 @@ fn show_or_recreate_main_window(app: &AppHandle) {
     {
         let _ = win.show();
         let _ = win.set_focus();
+        register_host_window_hwnd(app, &app.state::<ManagedController>().0);
     }
 }
 
@@ -379,10 +410,14 @@ fn main() {
                 })
                 .build(app)?;
 
+            // Register initial Settings HWND so live OCR never self-captures our own UI.
+            register_host_window_hwnd(app.handle(), &app.state::<ManagedController>().0);
+
             // When launched via Windows Startup (`--minimized`), immediately start the live
             // overlay and close the initial WebView2 settings window so RAM stays minimal in tray.
             if start_minimized {
                 let ctrl = app.state::<ManagedController>();
+                ctrl.0.set_excluded_host_hwnd(0);
                 let _ = ctrl.0.start();
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.close();

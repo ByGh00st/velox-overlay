@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -73,6 +73,7 @@ pub struct OverlayController {
     subtitle_mode: Arc<AtomicBool>,
     audio_caption_mode: Arc<AtomicBool>,
     force_rescan: Arc<AtomicBool>,
+    excluded_host_hwnd: Arc<AtomicIsize>,
     active_region: Arc<RwLock<Option<RectF>>>,
     telemetry: Arc<TelemetryCounters>,
     active_ocr_lang: Arc<RwLock<String>>,
@@ -101,6 +102,7 @@ impl OverlayController {
             subtitle_mode: Arc::new(AtomicBool::new(initial_subtitle)),
             audio_caption_mode: Arc::new(AtomicBool::new(initial_audio)),
             force_rescan: Arc::new(AtomicBool::new(false)),
+            excluded_host_hwnd: Arc::new(AtomicIsize::new(0)),
             active_region: Arc::new(RwLock::new(initial_region)),
             telemetry: Arc::new(TelemetryCounters::default()),
             active_ocr_lang: Arc::new(RwLock::new(initial_ocr)),
@@ -108,6 +110,12 @@ impl OverlayController {
             last_error: Arc::new(RwLock::new(None)),
             engine_thread: Mutex::new(None),
         }
+    }
+
+    /// Registers the host desktop Control Center's native Win32 HWND so live OCR never
+    /// self-captures or overlays its own UI window.
+    pub fn set_excluded_host_hwnd(&self, raw_hwnd: isize) {
+        self.excluded_host_hwnd.store(raw_hwnd, Ordering::Release);
     }
 
     pub fn config(&self) -> AppConfig {
@@ -159,6 +167,7 @@ impl OverlayController {
             subtitle_mode: Arc::clone(&self.subtitle_mode),
             audio_caption_mode: Arc::clone(&self.audio_caption_mode),
             force_rescan: Arc::clone(&self.force_rescan),
+            excluded_host_hwnd: Arc::clone(&self.excluded_host_hwnd),
             active_region: Arc::clone(&self.active_region),
             telemetry: Arc::clone(&self.telemetry),
             active_ocr_lang: Arc::clone(&self.active_ocr_lang),
