@@ -214,4 +214,4 @@ All defaults use conflict-free **`Ctrl + Alt + Key`** combinations (intentionall
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for full release history.

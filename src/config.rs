@@ -105,7 +105,7 @@ pub struct AppConfig {
     pub byok_context_window: usize,
     /// Display monitor index for DXGI Desktop Duplication (0 = primary).
     pub monitor_index: u32,
-    /// Optional custom capture region (monitor-local physical pixels) selected via Alt+S.
+    /// Optional custom capture region (monitor-local physical pixels) selected via Ctrl+Alt+S.
     #[serde(default)]
     pub capture_region: Option<CaptureRegion>,
     /// Maximum active capture cadence in Hz during motion (drops to 0 FPS when idle).

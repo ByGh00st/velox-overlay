@@ -324,7 +324,7 @@ impl OcrBackend for MangaOcrBackend {
 
         let mut boxes = extract_dbnet_boxes(&prob_map, det_w, det_h, width, height, 0.28);
 
-        // If the user selected a focused single-bubble ROI via Alt+S and DBNet returned nothing,
+        // If the user selected a focused single-bubble ROI via Ctrl+Alt+S and DBNet returned nothing,
         // feed the entire selected bubble directly into MangaOCR ViT+BERT!
         if boxes.is_empty() && width <= 480 && height <= 480 {
             boxes.push(RectF::new(0.0, 0.0, width as f32, height as f32));
