@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, State, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindowBuilder};
 use tracing_subscriber::EnvFilter;
 
 use velox_overlay::capture::monitors::MonitorDescriptor;
@@ -253,6 +254,22 @@ fn save_byok_key(
         .map_err(|e| e.to_string())
 }
 
+/// Opens or recreates the main settings WebView window on demand so closing to tray
+/// completely destroys `msedgewebview2.exe` child processes and reclaims 100% of WebView RAM.
+fn show_or_recreate_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+    if let Some(win_cfg) = app.config().app.windows.first()
+        && let Ok(win) = WebviewWindowBuilder::from_config(app, win_cfg).and_then(|b| b.build())
+    {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -261,12 +278,23 @@ fn main() {
         .init();
 
     let controller = Arc::new(OverlayController::new());
+    let explicit_quit = Arc::new(AtomicBool::new(false));
+    let quit_flag_menu = Arc::clone(&explicit_quit);
+    let quit_flag_run = Arc::clone(&explicit_quit);
+    let ctrl_run = Arc::clone(&controller);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(ManagedController(Arc::clone(&controller)))
-        .setup(|app| {
-            let show_item = MenuItem::with_id(app, "show", "Kontrol Panelini Aç", true, None::<&str>)?;
-            let toggle_item = MenuItem::with_id(app, "toggle", "Çeviri Katmanını Aç / Kapat", true, None::<&str>)?;
+        .setup(move |app| {
+            let show_item =
+                MenuItem::with_id(app, "show", "Kontrol Panelini Aç", true, None::<&str>)?;
+            let toggle_item = MenuItem::with_id(
+                app,
+                "toggle",
+                "Çeviri Katmanını Aç / Kapat",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &toggle_item, &quit_item])?;
 
@@ -278,14 +306,10 @@ fn main() {
                 tray_builder = tray_builder.icon(icon);
             }
 
+            let qf = Arc::clone(&quit_flag_menu);
             tray_builder
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
-                    }
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show" => show_or_recreate_main_window(app),
                     "toggle" => {
                         let ctrl = app.state::<ManagedController>();
                         if ctrl.0.status().running {
@@ -295,6 +319,7 @@ fn main() {
                         }
                     }
                     "quit" => {
+                        qf.store(true, Ordering::Release);
                         let ctrl = app.state::<ManagedController>();
                         ctrl.0.stop();
                         app.exit(0);
@@ -307,26 +332,13 @@ fn main() {
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
-                        && let Some(win) = tray.app_handle().get_webview_window("main")
                     {
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        show_or_recreate_main_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
 
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            // If the live overlay is running, closing the control window hides it to tray
-            // instead of terminating the active translation session.
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let ctrl = window.app_handle().state::<ManagedController>();
-                if ctrl.0.status().running {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
@@ -348,6 +360,18 @@ fn main() {
             get_byok_status,
             save_byok_key,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to launch Velox Overlay desktop app");
+        .build(tauri::generate_context!())
+        .expect("failed to build Velox Overlay desktop app");
+
+    app.run(move |_app_handle, event| {
+        // When the user closes the Settings window while the live overlay is running,
+        // let the WebView2 window destroy completely (reclaiming 100% of msedgewebview2.exe RAM!)
+        // while keeping the tray + native DirectComposition overlay alive in the background.
+        if let RunEvent::ExitRequested { api, .. } = event
+            && !quit_flag_run.load(Ordering::Acquire)
+            && ctrl_run.status().running
+        {
+            api.prevent_exit();
+        }
+    });
 }

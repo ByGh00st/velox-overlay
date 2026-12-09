@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use ndarray::Array4;
@@ -13,11 +12,10 @@ use parking_lot::Mutex;
 
 use crate::error::OcrError;
 use crate::ocr::OcrBackend;
+use crate::translate::downloader::download_verified_atomic;
 use crate::types::{OcrLine, RectF};
 
 const HF_PPOCR_BASE: &str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main";
-const CHROME_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Maps a Velox source language code to the matching `monkt/paddleocr-onnx` PP-OCRv5 language pack.
 /// Note: PP-OCRv5 `chinese` is PaddleOCR's unified CJK + Japanese (Kana/Kanji) + English recognizer.
@@ -92,40 +90,12 @@ pub fn ensure_paddle_ocr_pack(
             return Err(OcrError::NoRecognizerAvailable);
         }
         let url = format!("{HF_PPOCR_BASE}/{rel}");
-        tracing::info!(pack, file = rel, "downloading PaddleOCR PP-OCRv5 ONNX asset");
-        download_asset_atomic(&url, dest, min_bytes)?;
+        tracing::info!(pack, file = rel, "downloading SHA-256 verified PaddleOCR PP-OCRv5 asset");
+        download_verified_atomic(&url, dest, min_bytes, None)
+            .map_err(|_| OcrError::NoRecognizerAvailable)?;
     }
 
     Ok(paths)
-}
-
-fn download_asset_atomic(url: &str, dest: &Path, min_bytes: u64) -> Result<(), OcrError> {
-    let part = dest.with_extension("part");
-    let cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(240)))
-        .user_agent(CHROME_USER_AGENT)
-        .build();
-    let agent: ureq::Agent = cfg.into();
-
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|_| OcrError::NoRecognizerAvailable)?;
-    let mut reader = resp.into_body().into_reader();
-    let mut file = File::create(&part).map_err(|_| OcrError::NoRecognizerAvailable)?;
-    let written = io::copy(&mut reader, &mut file).map_err(|_| OcrError::NoRecognizerAvailable)?;
-    let _ = file.flush();
-    drop(file);
-
-    if written < min_bytes {
-        let _ = fs::remove_file(&part);
-        return Err(OcrError::NoRecognizerAvailable);
-    }
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    fs::rename(&part, dest).map_err(|_| OcrError::NoRecognizerAvailable)?;
-    Ok(())
 }
 
 struct PaddleSessions {

@@ -1,5 +1,4 @@
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use ndarray::{Array2, Array4, ArrayD};
@@ -13,6 +12,7 @@ use parking_lot::Mutex;
 use crate::error::OcrError;
 use crate::ocr::OcrBackend;
 use crate::ocr::onnx_ocr::{extract_dbnet_boxes, preprocess_det_bgra};
+use crate::translate::downloader::download_verified_atomic;
 use crate::types::{OcrLine, RectF};
 
 const HF_MANGA_OCR_ONNX: &str =
@@ -21,8 +21,6 @@ const HF_MANGA_OCR_VOCAB: &str =
     "https://huggingface.co/kha-white/manga-ocr-base/resolve/main/vocab.txt";
 const HF_PPOCR_DET_V5: &str =
     "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v5/det.onnx";
-const CHROME_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const MANGA_CLS_ID: i64 = 2;
 const MANGA_SEP_ID: i64 = 3;
@@ -97,40 +95,15 @@ pub fn ensure_manga_ocr_model(
         if !allow_download {
             return Err(OcrError::NoRecognizerAvailable);
         }
-        tracing::info!(file = %dest.display(), "downloading dedicated MangaOCR furigana ONNX asset");
-        download_atomic(url, dest, min_bytes)?;
+        tracing::info!(
+            file = %dest.display(),
+            "downloading SHA-256 verified MangaOCR furigana ONNX asset"
+        );
+        download_verified_atomic(url, dest, min_bytes, None)
+            .map_err(|_| OcrError::NoRecognizerAvailable)?;
     }
 
     Ok(paths)
-}
-
-fn download_atomic(url: &str, dest: &Path, min_bytes: u64) -> Result<(), OcrError> {
-    let part = dest.with_extension("part");
-    let cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(240)))
-        .user_agent(CHROME_USER_AGENT)
-        .build();
-    let agent: ureq::Agent = cfg.into();
-
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|_| OcrError::NoRecognizerAvailable)?;
-    let mut reader = resp.into_body().into_reader();
-    let mut file = File::create(&part).map_err(|_| OcrError::NoRecognizerAvailable)?;
-    let written = io::copy(&mut reader, &mut file).map_err(|_| OcrError::NoRecognizerAvailable)?;
-    let _ = file.flush();
-    drop(file);
-
-    if written < min_bytes {
-        let _ = fs::remove_file(&part);
-        return Err(OcrError::NoRecognizerAvailable);
-    }
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    fs::rename(&part, dest).map_err(|_| OcrError::NoRecognizerAvailable)?;
-    Ok(())
 }
 
 struct MangaSessions {

@@ -84,8 +84,8 @@ Benchmarked on a **mid-range 6-core x86-64 desktop CPU with a 4 GB Direct3D 11 G
 
 | Component / Mode | Observed Measurement | Notes |
 | :--- | :--- | :--- |
-| **CLI (`velox-overlay.exe`, Ultra-Lite)** | **14.8 MB** idle / **16.1–16.2 MB** active | Measured via `K32GetProcessMemoryInfo` |
-| **Desktop App (`velox-desktop.exe`, Tauri v2)** | **44.7 MB** resident RAM | Full React 19 UI + tray + controller |
+| **CLI (`velox-overlay.exe`, Ultra-Lite)** | **14.8 MB** idle / **16.1–16.2 MB** active | Measured via `K32GetProcessMemoryInfo` (zero WebView) |
+| **Desktop App (`velox-desktop.exe`, Tauri v2)** | **~44 MB** native host *(WebView2 destroyed on close-to-tray)* | Closing settings destroys `msedgewebview2.exe` child RAM completely |
 | **Offline ONNX (`--mode offline`, EN → TR)** | **255–591 ms**/sentence → **0.1 MB** after idle unload | `opus-mt-tc-big-en-tr` INT8 + merged Q4 |
 | **L1 `xxh3_64` LRU Cache Hit (scroll-back)** | **< 0.01 ms** | Whitespace-normalized key matching |
 | **WinRT OCR (`Windows.Media.Ocr`)** | **11–15 ms** | 640×160 ROI crop |
@@ -97,9 +97,12 @@ Benchmarked on a **mid-range 6-core x86-64 desktop CPU with a 4 GB Direct3D 11 G
 ## Privacy & Security Architecture
 
 - **Zero Telemetry & Zero Analytics:** No crash reporters, no usage beacons, no account sign-in, and no background updater.
-- **100% Local Option (`--mode offline`):** Captures, OCRs, translates, and renders entirely on your local machine with zero network calls once model weights are cached.
-- **Hardened Tauri v2 Desktop Shell:** Ships with a strict Content Security Policy (`default-src 'self'; object-src 'none'`), `withGlobalTauri: false`, typed input-validated IPC commands, and least-privilege capabilities (`core:default` only—no shell execution or arbitrary filesystem scope).
-- **Safe Asset Downloads:** Offline model weights are downloaded to `.part` temporary files, size-verified, and atomically renamed into `%LOCALAPPDATA%\velox-overlay\models\`.
+- **Transparent Network Behavior by Mode:**
+  - **`Ultra-Lite` (Default):** Sends **only** detected OCR text strings (never screenshots or images) over HTTPS to Google Translate's public endpoint (`translate.googleapis.com`) via batched keep-alive requests; repeated lines resolve locally from the `xxh3_64` cache with zero network traffic.
+  - **`Offline` (`--mode offline`) & `BYOK Ollama`:** **100% local, zero outbound network traffic** once model weights are downloaded.
+  - **`BYOK` (DeepL / Gemini / OpenAI):** Sends OCR text + rolling context directly to your chosen provider using your own key stored locally in `%LOCALAPPDATA%\velox-overlay\secrets.json` (never echoed back over IPC).
+- **Hardened Tauri v2 Desktop Shell & WebView2 Memory Hygiene:** Ships with a strict Content Security Policy (`default-src 'self'; object-src 'none'`), `withGlobalTauri: false`, typed input-validated IPC commands, and least-privilege capabilities (`core:default` only). Closing the Control Center window to tray **destroys the WebView2 instance** completely (reclaiming `msedgewebview2.exe` RAM) while keeping the native Rust overlay running; clicking the tray icon recreates the UI on demand.
+- **SHA-256 Verified Atomic Asset Downloads:** Model weights download to temporary `.part` files with **streaming SHA-256 verification** (pinned SHA-256 digests for core offline NMT ONNX files and Hugging Face LFS `X-Linked-Etag` SHA-256 verification for OCR packs) before atomic rename into `%LOCALAPPDATA%\velox-overlay\`.
 
 ---
 
