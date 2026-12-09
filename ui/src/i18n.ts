@@ -98,6 +98,7 @@ export interface UiStrings {
   hkPause: string;
   hkRescan: string;
   hkQuit: string;
+  hkHardShutdown: string;
   clipboardError: string;
   keySavedNotice: string;
   dlPaddleReady: (pack: string) => string;
@@ -259,6 +260,7 @@ const TR: UiStrings = {
   hkPause: "Takibi Duraklat / Devam Et",
   hkRescan: "Ekranı Zorla Yeniden Tara",
   hkQuit: "Çeviri Motorunu Durdur",
+  hkHardShutdown: "Acil Kapatma — Hard Shutdown (Anında Çıkış)",
   clipboardError: "Pano erişimi başarısız oldu; komutu manuel kopyalayabilirsiniz.",
   keySavedNotice: "Anahtar güvenli yerel depoya kaydedildi.",
   dlPaddleReady: (pack) => `PP-OCRv5 (${pack}) Kurulu`,
@@ -423,6 +425,7 @@ const EN: UiStrings = {
   hkPause: "Pause / Resume Tracking",
   hkRescan: "Force Full-Screen Rescan",
   hkQuit: "Stop Overlay Engine",
+  hkHardShutdown: "Hard Shutdown (Instant Emergency Exit)",
   clipboardError: "Clipboard access failed; you can copy the command manually.",
   keySavedNotice: "API key saved securely to local store.",
   dlPaddleReady: (pack) => `PP-OCRv5 (${pack}) Installed`,

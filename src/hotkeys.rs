@@ -22,6 +22,8 @@ pub struct HotkeyConfig {
     pub rescan: String,
     #[serde(default = "default_quit")]
     pub quit: String,
+    #[serde(default = "default_hard_shutdown")]
+    pub hard_shutdown: String,
 }
 
 impl Default for HotkeyConfig {
@@ -34,6 +36,7 @@ impl Default for HotkeyConfig {
             pause: default_pause(),
             rescan: default_rescan(),
             quit: default_quit(),
+            hard_shutdown: default_hard_shutdown(),
         }
     }
 }
@@ -49,6 +52,7 @@ impl HotkeyConfig {
         sanitize_one(&mut self.pause, &defs.pause);
         sanitize_one(&mut self.rescan, &defs.rescan);
         sanitize_one(&mut self.quit, &defs.quit);
+        sanitize_one(&mut self.hard_shutdown, &defs.hard_shutdown);
     }
 }
 
@@ -79,6 +83,9 @@ fn default_rescan() -> String {
 }
 fn default_quit() -> String {
     "Ctrl+Alt+Q".to_string()
+}
+fn default_hard_shutdown() -> String {
+    "Ctrl+Alt+X".to_string()
 }
 
 /// Validates and canonicalizes a hotkey string (e.g. `"ctrl + alt + t"` -> `"Ctrl+Alt+T"`).
@@ -197,6 +204,10 @@ fn parse_key_code(lower: &str) -> Option<(Code, &'static str)> {
         "f10" => Some((Code::F10, "F10")),
         "f11" => Some((Code::F11, "F11")),
         "f12" => Some((Code::F12, "F12")),
+        "end" => Some((Code::End, "End")),
+        "delete" | "del" => Some((Code::Delete, "Delete")),
+        "backspace" => Some((Code::Backspace, "Backspace")),
+        "pause" => Some((Code::Pause, "Pause")),
         _ => None,
     }
 }
@@ -209,7 +220,10 @@ mod tests {
     fn parses_and_normalizes_custom_hotkeys_and_rejects_bare_keys() {
         assert_eq!(normalize_hotkey_string("ctrl + shift + f9").unwrap(), "Ctrl+Shift+F9");
         assert_eq!(normalize_hotkey_string("alt+ctrl+a").unwrap(), "Ctrl+Alt+A");
+        assert_eq!(normalize_hotkey_string("ctrl+alt+end").unwrap(), "Ctrl+Alt+End");
         assert!(parse_hotkey_string("Ctrl+Alt+G").is_ok());
+        assert!(parse_hotkey_string("Ctrl+Alt+X").is_ok());
+        assert_eq!(HotkeyConfig::default().hard_shutdown, "Ctrl+Alt+X");
         // Bare keys without modifiers must be rejected so typing is never hijacked.
         assert!(parse_hotkey_string("T").is_err());
         assert!(parse_hotkey_string("Ctrl+").is_err());

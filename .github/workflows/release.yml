@@ -59,13 +59,32 @@ jobs:
       - name: Cache Rust Build Artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build CLI Binary & Tauri Windows Installers (NSIS + MSI)
+      - name: Build CLI Binary & Tauri Windows Installers (NSIS + MSI, OPSEC-Stripped)
         shell: pwsh
         run: |
+          $repoRoot = (Get-Location).Path
+          $userHome = $env:USERPROFILE
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $userHome ".cargo" }
+          $env:RUSTFLAGS = "--remap-path-prefix=$repoRoot=/velox --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$userHome=/home -C link-arg=/DEBUG:NONE"
+
           cargo build --release --bin velox-overlay
           npx --yes @tauri-apps/cli@2 build --bundles nsis,msi
           if ((Test-Path target\release\DirectML.dll) -and ((Get-Item target\release\DirectML.dll).Length -eq 0)) {
             Remove-Item target\release\DirectML.dll -Force
+          }
+
+          # Verify zero host paths or PDB strings leaked into release executables (ASCII + UTF-16).
+          foreach ($bin in @("target\release\velox-overlay.exe", "target\release\velox-desktop.exe")) {
+            $bytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot $bin))
+            $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+            $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+            $hitsA = [regex]::Matches($ascii, '(?i)(C:\\Users\\|\.pdb)')
+            $hitsU = [regex]::Matches($utf16, '(?i)(C:\\Users\\|\.pdb)')
+            $total = $hitsA.Count + $hitsU.Count
+            Write-Host "[release-opsec] $bin -> LEAK_HITS=$total"
+            if ($total -gt 0) {
+              throw "Release binary $bin contains $total embedded host/PDB strings!"
+            }
           }
 
       - name: Stage Release Artifacts & SHA-256 Checksums

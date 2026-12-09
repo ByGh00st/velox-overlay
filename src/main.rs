@@ -80,7 +80,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                    Ctrl+Alt+A  Toggle Live System Audio Captions (WASAPI + Whisper)\n\
                    Ctrl+Alt+P  Pause / resume tracking\n\
                    Ctrl+Alt+R  Force immediate full-screen rescan\n\
-                   Ctrl+Alt+Q  Quit application",
+                   Ctrl+Alt+Q  Stop active overlay engine\n\
+                   Ctrl+Alt+X  Hard shutdown (instant emergency process exit)",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())

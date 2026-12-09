@@ -55,6 +55,7 @@ const DEFAULT_HOTKEYS: HotkeyConfig = {
   pause: "Ctrl+Alt+P",
   rescan: "Ctrl+Alt+R",
   quit: "Ctrl+Alt+Q",
+  hard_shutdown: "Ctrl+Alt+X",
 };
 
 const INITIAL_STATUS: EngineStatus = {
@@ -122,6 +123,8 @@ function formatRecordedHotkey(e: KeyboardEvent): string | null {
     normalizedKey = key.toUpperCase();
   } else if (/^F([1-9]|1[0-2])$/i.test(key)) {
     normalizedKey = key.toUpperCase();
+  } else if (key === "End" || key === "Delete" || key === "Backspace" || key === "Pause") {
+    normalizedKey = key;
   }
   if (!normalizedKey) return null;
   return [...mods, normalizedKey].join("+");
@@ -543,6 +546,7 @@ export default function App() {
     { field: "pause", label: t.hkPause },
     { field: "rescan", label: t.hkRescan },
     { field: "quit", label: t.hkQuit },
+    { field: "hard_shutdown", label: t.hkHardShutdown },
   ];
 
   return (

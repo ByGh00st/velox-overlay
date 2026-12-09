@@ -53,6 +53,7 @@ export interface HotkeyConfig {
   pause: string;
   rescan: string;
   quit: string;
+  hard_shutdown: string;
 }
 
 export interface AppConfig {

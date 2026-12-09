@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# Strip CodeView/RSDS PDB debug directory paths from release PE32+ binaries.
+rustflags = ["-C", "link-arg=/DEBUG:NONE"]

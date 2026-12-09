@@ -120,6 +120,7 @@ Benchmarked on a **mid-range 6-core x86-64 desktop CPU with a 4 GB Direct3D 11 G
   - **`BYOK` (DeepL / Gemini / OpenAI):** Sends detected text + rolling context directly to your chosen provider using your own key stored locally in `%LOCALAPPDATA%\velox-overlay\secrets.json` (write-only; never echoed back over IPC).
 - **Hardened Tauri v2 Shell & WebView2 Memory Hygiene:** Strict Content Security Policy (`default-src 'self'; object-src 'none'`), `withGlobalTauri: false`, typed input-validated IPC commands, and least-privilege capabilities (`core:default` only). Closing Settings to tray **destroys WebView2** completely while keeping the native Rust overlay running; clicking the tray icon recreates the UI on demand.
 - **SHA-256 Verified Atomic Asset Downloads:** Every downloaded ONNX model writes to a temporary `.part` file and verifies **streaming SHA-256** (pinned digests for Offline NMT and Whisper-Tiny ONNX, plus Hugging Face LFS `X-Linked-Etag` SHA-256 for PP-OCRv5 & MangaOCR) before atomic rename into `%LOCALAPPDATA%\velox-overlay\`.
+- **Clean OPSEC-Stripped Release Binaries:** Release `.exe` builds strip CodeView/RSDS `.pdb` debug directories (`/DEBUG:NONE`) and remap compiler source/registry paths (`--remap-path-prefix`) with automated post-build verification in CI and `scripts/build_release_clean.ps1` so zero local host paths or usernames leak into binaries.
 
 ---
 
@@ -143,7 +144,8 @@ Settings changed in the Desktop Control Center are automatically saved to `%LOCA
     "audio": "Ctrl+Alt+A",
     "pause": "Ctrl+Alt+P",
     "rescan": "Ctrl+Alt+R",
-    "quit": "Ctrl+Alt+Q"
+    "quit": "Ctrl+Alt+Q",
+    "hard_shutdown": "Ctrl+Alt+X"
   },
   "target_fps": 60,
   "settle_delay_ms": 95,
@@ -169,8 +171,9 @@ Download the latest SHA-256 checksum-verified Windows release (**NSIS Setup `.ex
 npm --prefix ui install
 npm --prefix ui run build
 
-# 2. Build both the Desktop UI and ultra-lightweight CLI binary
-cargo build --release --workspace
+# 2. Build both the Desktop UI and ultra-lightweight CLI binary (OPSEC-stripped & verified)
+.\scripts\build_release_clean.ps1
+# (Or standard: cargo build --release --workspace)
 ```
 
 ### 3. (Recommended) Install Windows OCR Language Packs
@@ -222,7 +225,8 @@ All defaults use conflict-free **`Ctrl + Alt + Key`** combinations (avoiding NVI
 | `Ctrl + Alt + A` | Toggle **Live System Audio Captions** (100% local WASAPI Loopback + Whisper-Tiny ONNX) |
 | `Ctrl + Alt + P` | Pause / resume screen tracking |
 | `Ctrl + Alt + R` | Force immediate full-screen rescan |
-| `Ctrl + Alt + Q` | Stop active overlay engine |
+| `Ctrl + Alt + Q` | Stop active overlay engine (keeps Control Center / tray open) |
+| `Ctrl + Alt + X` | **Hard Shutdown** — instantly destroys overlay and terminates the entire process (`< 1 ms`, zero wait) |
 
 ---
 

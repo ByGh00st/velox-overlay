@@ -166,6 +166,8 @@ pub fn run_overlay_with_signals(
         .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyA));
     let hk_quit = parse_hotkey_string(&cfg.hotkeys.quit)
         .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyQ));
+    let hk_hard_shutdown = parse_hotkey_string(&cfg.hotkeys.hard_shutdown)
+        .unwrap_or_else(|_| HotKey::new(ctrl_alt, Code::KeyX));
 
     for hk in [
         hk_toggle,
@@ -175,6 +177,7 @@ pub fn run_overlay_with_signals(
         hk_subtitle,
         hk_audio,
         hk_quit,
+        hk_hard_shutdown,
     ] {
         if let Err(e) = hotkey_manager.register(hk) {
             tracing::warn!(hotkey = ?hk, error = %e, "could not register global hotkey");
@@ -376,8 +379,16 @@ pub fn run_overlay_with_signals(
                         }
                     });
             } else if ev.id == hk_quit.id() {
-                tracing::info!("quit hotkey pressed (Ctrl+Alt+Q)");
+                tracing::info!("quit hotkey pressed ({})", cfg.hotkeys.quit);
                 running.store(false, Ordering::Release);
+            } else if ev.id == hk_hard_shutdown.id() {
+                tracing::warn!(
+                    hotkey = %cfg.hotkeys.hard_shutdown,
+                    "hard shutdown hotkey triggered — clearing overlay and terminating process immediately"
+                );
+                // Drop overlay HWND first so screen clears instantly, then exit with zero thread-join wait.
+                drop(window);
+                std::process::exit(0);
             }
         }
 
