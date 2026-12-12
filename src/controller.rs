@@ -80,6 +80,7 @@ pub struct OverlayController {
     active_engine: Arc<RwLock<String>>,
     last_error: Arc<RwLock<Option<String>>>,
     engine_thread: Mutex<Option<JoinHandle<()>>>,
+    model_download_lock: Mutex<()>,
 }
 
 impl OverlayController {
@@ -109,6 +110,7 @@ impl OverlayController {
             active_engine: Arc::new(RwLock::new("Beklemede".to_string())),
             last_error: Arc::new(RwLock::new(None)),
             engine_thread: Mutex::new(None),
+            model_download_lock: Mutex::new(()),
         }
     }
 
@@ -184,6 +186,7 @@ impl OverlayController {
             telemetry: Arc::clone(&self.telemetry),
             active_ocr_lang: Arc::clone(&self.active_ocr_lang),
             active_engine: Arc::clone(&self.active_engine),
+            last_error: Arc::clone(&self.last_error),
             with_tray_icon: false, // Tauri manages the desktop window/tray surface.
         };
         let running_flag = Arc::clone(&self.running);
@@ -288,11 +291,11 @@ impl OverlayController {
         let (translated, engine) = match cfg.translator_mode {
             TranslatorMode::Offline => {
                 if !is_offline_pair_supported(src, dst) {
-                    return Err(AppError::Translate(crate::error::TranslateError::ModelMissing(
-                        format!(
+                    return Err(AppError::Translate(
+                        crate::error::TranslateError::ModelMissing(format!(
                             "Offline translation supports English → Turkish; selected pair is {src} → {dst}. No text was sent to an online service."
-                        ),
-                    )));
+                        )),
+                    ));
                 }
                 let local = MarianOnnxTranslator::load(
                     &cfg.model_dir,
@@ -337,6 +340,7 @@ impl OverlayController {
     }
 
     pub fn download_offline_model(&self) -> Result<String, AppError> {
+        let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
         let paths = ensure_en_tr_model(&cfg.model_dir, true)?;
         Ok(paths
@@ -348,18 +352,35 @@ impl OverlayController {
     }
 
     pub fn download_paddle_ocr_pack(&self) -> Result<String, AppError> {
+        let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
         let paths = ensure_paddle_ocr_pack(&cfg.ocr_model_dir, &cfg.source_lang, true)?;
         Ok(paths.pack_name)
     }
 
+    /// Downloads English OCR + local EN→TR translation models, configures the matching pair,
+    /// and starts the overlay so the user can recover from remote translation rate limits.
+    pub fn setup_local_english_to_turkish(&self) -> Result<EngineStatusDto, AppError> {
+        let _download_guard = self.model_download_lock.lock();
+        let mut cfg = self.config.read().clone();
+        ensure_paddle_ocr_pack(&cfg.ocr_model_dir, "en", true)?;
+        ensure_en_tr_model(&cfg.model_dir, true)?;
+
+        configure_local_english_to_turkish(&mut cfg);
+        self.update_config(cfg)?;
+        self.start()?;
+        Ok(self.status())
+    }
+
     pub fn download_manga_ocr_model(&self) -> Result<String, AppError> {
+        let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
         let paths = ensure_manga_ocr_model(&cfg.ocr_model_dir, true)?;
         Ok(paths.encoder_onnx.display().to_string())
     }
 
     pub fn download_whisper_model(&self) -> Result<String, AppError> {
+        let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
         let paths = ensure_whisper_model(&cfg.audio_model_dir, true)?;
         Ok(paths.encoder_onnx.display().to_string())
@@ -412,6 +433,14 @@ impl OverlayController {
     }
 }
 
+fn configure_local_english_to_turkish(cfg: &mut AppConfig) {
+    cfg.source_lang = "en".to_string();
+    cfg.target_lang = "tr".to_string();
+    cfg.translator_mode = TranslatorMode::Offline;
+    cfg.ocr_engine = crate::config::OcrEngineMode::PaddleOnnx;
+    cfg.preferred_ocr_lang = "en-US".to_string();
+}
+
 impl Default for OverlayController {
     fn default() -> Self {
         Self::new()
@@ -421,5 +450,29 @@ impl Default for OverlayController {
 impl Drop for OverlayController {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_setup_selects_matching_english_ocr_and_turkish_translation() {
+        let mut cfg = AppConfig {
+            source_lang: "auto".to_string(),
+            target_lang: "ja".to_string(),
+            translator_mode: TranslatorMode::UltraLite,
+            ocr_engine: crate::config::OcrEngineMode::WinRt,
+            ..AppConfig::default()
+        };
+
+        configure_local_english_to_turkish(&mut cfg);
+
+        assert_eq!(cfg.source_lang, "en");
+        assert_eq!(cfg.target_lang, "tr");
+        assert_eq!(cfg.translator_mode, TranslatorMode::Offline);
+        assert_eq!(cfg.ocr_engine, crate::config::OcrEngineMode::PaddleOnnx);
+        assert_eq!(cfg.preferred_ocr_lang, "en-US");
     }
 }

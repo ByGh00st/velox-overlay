@@ -4,6 +4,7 @@
   "description": "Least-privilege capability for Velox Overlay main desktop window.",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-hide"
   ]
 }

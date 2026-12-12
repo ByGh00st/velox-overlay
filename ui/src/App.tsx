@@ -29,6 +29,7 @@ import {
   Square,
   Sun,
 } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getUiStrings, QUICK_TARGET_CODES, type UiLang } from "./i18n";
 import { veloxApi } from "./lib/ipc";
 import type {
@@ -161,6 +162,8 @@ export default function App() {
   const [downloadingModel, setDownloadingModel] = useState(false);
   const [downloadingPaddle, setDownloadingPaddle] = useState(false);
   const [downloadingManga, setDownloadingManga] = useState(false);
+  const [downloadingLocalSetup, setDownloadingLocalSetup] = useState(false);
+  const [pendingOcrEngine, setPendingOcrEngine] = useState<OcrEngineMode | null>(null);
   const [downloadingWhisper, setDownloadingWhisper] = useState(false);
   const [selectingRegion, setSelectingRegion] = useState(false);
   const [togglingAutostart, setTogglingAutostart] = useState(false);
@@ -296,6 +299,14 @@ export default function App() {
     }
   }, [status.running]);
 
+  const handleHideControlCenter = useCallback(async () => {
+    try {
+      await getCurrentWindow().hide();
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
   const handleToggleVisible = useCallback(async () => {
     try {
       setStatus(await veloxApi.toggleVisible());
@@ -341,11 +352,12 @@ export default function App() {
       );
       setPreviewResult(res);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message.includes("RATE_LIMITED") ? t.rateLimitedError : message);
     } finally {
       setPreviewBusy(false);
     }
-  }, [config, previewInput]);
+  }, [config, previewInput, t.rateLimitedError]);
 
   const handleCopyOcrCmd = useCallback(
     async (code: string, capability: string) => {
@@ -376,29 +388,74 @@ export default function App() {
     }
   }, []);
 
-  const handleDownloadPaddle = useCallback(async () => {
-    setDownloadingPaddle(true);
-    setErrorMsg(null);
-    try {
-      await veloxApi.downloadPaddleOcr();
-      setStatus(await veloxApi.getStatus());
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDownloadingPaddle(false);
-    }
-  }, []);
+  const downloadAndActivateOcrEngine = useCallback(
+    async (engine: OcrEngineMode): Promise<boolean> => {
+      if (!config) return false;
+      setDownloadingPaddle(engine === "paddle_onnx");
+      setDownloadingManga(engine === "manga_ocr");
+      setErrorMsg(null);
+      try {
+        if (engine === "paddle_onnx") await veloxApi.downloadPaddleOcr();
+        if (engine === "manga_ocr") await veloxApi.downloadMangaOcr();
+        await configSaveQueue.current;
+        const latestConfig = await veloxApi.getConfig();
+        await persistConfig({ ...latestConfig, ocr_engine: engine });
+        setStatus(await veloxApi.getStatus());
+        return true;
+      } catch (err: unknown) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+        return false;
+      } finally {
+        setDownloadingPaddle(false);
+        setDownloadingManga(false);
+      }
+    },
+    [config, persistConfig],
+  );
 
-  const handleDownloadMangaOcr = useCallback(async () => {
-    setDownloadingManga(true);
+  const handleActivateOcrEngine = useCallback(
+    (engine: OcrEngineMode) => {
+      if (!config) return;
+      const needsDownload =
+        (engine === "paddle_onnx" && !status.paddle_ocr_ready) ||
+        (engine === "manga_ocr" && !status.manga_ocr_ready);
+      if (needsDownload) {
+        setPendingOcrEngine(engine);
+        return;
+      }
+      void persistConfig({ ...config, ocr_engine: engine });
+    },
+    [config, persistConfig, status.manga_ocr_ready, status.paddle_ocr_ready],
+  );
+
+  const handleDownloadPaddle = useCallback(
+    () => void downloadAndActivateOcrEngine("paddle_onnx"),
+    [downloadAndActivateOcrEngine],
+  );
+
+  const handleDownloadMangaOcr = useCallback(
+    () => void downloadAndActivateOcrEngine("manga_ocr"),
+    [downloadAndActivateOcrEngine],
+  );
+
+  const handleConfirmOcrDownload = useCallback(async () => {
+    if (!pendingOcrEngine) return;
+    await downloadAndActivateOcrEngine(pendingOcrEngine);
+    setPendingOcrEngine(null);
+  }, [downloadAndActivateOcrEngine, pendingOcrEngine]);
+
+  const handleLocalEnglishToTurkishSetup = useCallback(async () => {
+    setDownloadingLocalSetup(true);
     setErrorMsg(null);
     try {
-      await veloxApi.downloadMangaOcr();
-      setStatus(await veloxApi.getStatus());
+      setStatus(await veloxApi.setupLocalEnglishToTurkish());
+      setConfig(await veloxApi.getConfig());
+      setPreviewResult(null);
+      await getCurrentWindow().hide();
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setDownloadingManga(false);
+      setDownloadingLocalSetup(false);
     }
   }, []);
 
@@ -528,8 +585,7 @@ export default function App() {
   };
 
   const setOcrEngine = (engine: OcrEngineMode) => {
-    if (!config) return;
-    void persistConfig({ ...config, ocr_engine: engine });
+    void handleActivateOcrEngine(engine);
   };
 
   const handleProviderChange = (provider: ByokProvider) => {
@@ -555,6 +611,11 @@ export default function App() {
     { field: "quit", label: t.hkQuit },
     { field: "hard_shutdown", label: t.hkHardShutdown },
   ];
+
+  const pendingOcrLabel =
+    pendingOcrEngine === "manga_ocr"
+      ? "MangaOCR (~111 MB)"
+      : `PP-OCRv5 (${status.paddle_ocr_pack})`;
 
   return (
     <div className="app-shell">
@@ -647,7 +708,7 @@ export default function App() {
             <span>{theme === "light" ? t.themeDark : t.themeLight}</span>
           </button>
 
-          <div className="sidebar-version">v0.5.1 • Rust + DComp</div>
+          <div className="sidebar-version">v0.5.2 • Rust + DComp</div>
         </div>
       </aside>
 
@@ -656,7 +717,54 @@ export default function App() {
         {(errorMsg || status.last_error) && (
           <div className="alert alert-error" role="alert" style={{ marginBottom: 14 }}>
             <Info size={16} />
-            <span>{errorMsg ?? status.last_error}</span>
+            <span>
+              {(errorMsg ?? status.last_error)?.includes("RATE_LIMITED")
+                ? t.rateLimitedError
+                : errorMsg ?? status.last_error}
+            </span>
+          </div>
+        )}
+
+        {pendingOcrEngine && (
+          <div className="confirm-backdrop">
+            <section
+              className="confirm-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="ocr-download-title"
+              aria-describedby="ocr-download-description"
+            >
+              <div className="confirm-icon">
+                <Download size={20} />
+              </div>
+              <h2 id="ocr-download-title">{pendingOcrLabel}</h2>
+              <p id="ocr-download-description">{t.ocrDownloadPrompt(pendingOcrLabel)}</p>
+              <div className="btn-row confirm-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={downloadingPaddle || downloadingManga}
+                  onClick={() => setPendingOcrEngine(null)}
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={downloadingPaddle || downloadingManga}
+                  onClick={() => void handleConfirmOcrDownload()}
+                >
+                  <Download size={14} />
+                  <span>
+                    {downloadingPaddle || downloadingManga
+                      ? pendingOcrEngine === "manga_ocr"
+                        ? t.dlMangaBusy
+                        : t.dlPaddleBusy
+                      : t.confirmDownload}
+                  </span>
+                </button>
+              </div>
+            </section>
           </div>
         )}
 
@@ -742,6 +850,15 @@ export default function App() {
                   <>
                     <button
                       type="button"
+                      className="btn"
+                      onClick={() => void handleHideControlCenter()}
+                      title={t.hidePanelHint}
+                    >
+                      <EyeOff size={15} />
+                      <span>{t.hideControlCenter}</span>
+                    </button>
+                    <button
+                      type="button"
                       className="btn btn-icon"
                       onClick={() => void handleToggleVisible()}
                       aria-label={t.hkToggle}
@@ -790,6 +907,13 @@ export default function App() {
                 </button>
               </div>
             </section>
+
+            {status.running && (
+              <div className="alert alert-info" role="status">
+                <Info size={15} />
+                <span>{t.hidePanelHint}</span>
+              </div>
+            )}
 
             {/* Language Pair + Quick Target Chips + Quick Mode Pills */}
             <section className="card">
@@ -1213,6 +1337,7 @@ export default function App() {
                   className={`mode-option ${
                     config.ocr_engine === "win_rt" ? "selected" : ""
                   }`}
+                  disabled={downloadingPaddle || downloadingManga || downloadingLocalSetup}
                   onClick={() => setOcrEngine("win_rt")}
                 >
                   <div className="mode-title">
@@ -1227,6 +1352,7 @@ export default function App() {
                   className={`mode-option ${
                     config.ocr_engine === "paddle_onnx" ? "selected" : ""
                   }`}
+                  disabled={downloadingPaddle || downloadingManga || downloadingLocalSetup}
                   onClick={() => setOcrEngine("paddle_onnx")}
                 >
                   <div className="mode-title">
@@ -1241,6 +1367,7 @@ export default function App() {
                   className={`mode-option ${
                     config.ocr_engine === "manga_ocr" ? "selected" : ""
                   }`}
+                  disabled={downloadingPaddle || downloadingManga || downloadingLocalSetup}
                   onClick={() => setOcrEngine("manga_ocr")}
                 >
                   <div className="mode-title">
@@ -1255,7 +1382,7 @@ export default function App() {
                 <button
                   type="button"
                   className="btn"
-                  disabled={downloadingPaddle || status.paddle_ocr_ready}
+                  disabled={downloadingPaddle || downloadingLocalSetup || status.paddle_ocr_ready}
                   onClick={() => void handleDownloadPaddle()}
                 >
                   <Download size={15} />
@@ -1271,7 +1398,7 @@ export default function App() {
                 <button
                   type="button"
                   className="btn"
-                  disabled={downloadingManga || status.manga_ocr_ready}
+                  disabled={downloadingManga || downloadingLocalSetup || status.manga_ocr_ready}
                   onClick={() => void handleDownloadMangaOcr()}
                 >
                   <Download size={15} />
@@ -1287,7 +1414,7 @@ export default function App() {
                 <button
                   type="button"
                   className="btn"
-                  disabled={downloadingModel || status.offline_model_ready}
+                  disabled={downloadingModel || downloadingLocalSetup || status.offline_model_ready}
                   onClick={() => void handleDownloadOffline()}
                 >
                   <Download size={15} />
@@ -1298,6 +1425,22 @@ export default function App() {
                         ? t.dlOfflineBusy
                         : t.dlOfflineAction}
                   </span>
+                </button>
+              </div>
+
+              <div style={{ marginTop: 18, paddingTop: 16, borderTop: "1px solid var(--border)" }}>
+                <h3 style={{ margin: "0 0 6px" }}>{t.localSetupTitle}</h3>
+                <p className="hero-desc" style={{ margin: "0 0 12px" }}>
+                  {t.localSetupDesc}
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={downloadingLocalSetup || downloadingPaddle || downloadingManga}
+                  onClick={() => void handleLocalEnglishToTurkishSetup()}
+                >
+                  <Download size={15} />
+                  <span>{downloadingLocalSetup ? t.localSetupBusy : t.localSetupAction}</span>
                 </button>
               </div>
             </section>

@@ -175,12 +175,8 @@ async fn translate_preview(
     let ctrl = Arc::clone(&state.0);
     let owned_text = trimmed.to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        ctrl.translate_preview(
-            &owned_text,
-            source_lang.as_deref(),
-            target_lang.as_deref(),
-        )
-        .map_err(|e| e.to_string())
+        ctrl.translate_preview(&owned_text, source_lang.as_deref(), target_lang.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("worker join error: {e}"))?
@@ -194,6 +190,19 @@ async fn download_offline_model(state: State<'_, ManagedController>) -> Result<S
     })
     .await
     .map_err(|e| format!("download worker join error: {e}"))?
+}
+
+#[tauri::command]
+async fn setup_local_english_to_turkish(
+    state: State<'_, ManagedController>,
+) -> Result<EngineStatusDto, String> {
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.setup_local_english_to_turkish()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("local setup worker join error: {e}"))?
 }
 
 #[tauri::command]
@@ -266,10 +275,7 @@ fn clear_capture_region(state: State<'_, ManagedController>) -> Result<AppConfig
 }
 
 #[tauri::command]
-fn get_byok_status(
-    state: State<'_, ManagedController>,
-    provider: ByokProvider,
-) -> ByokKeyStatus {
+fn get_byok_status(state: State<'_, ManagedController>, provider: ByokProvider) -> ByokKeyStatus {
     state.0.get_byok_status(provider)
 }
 
@@ -438,6 +444,7 @@ fn main() {
             get_languages,
             translate_preview,
             download_offline_model,
+            setup_local_english_to_turkish,
             download_paddle_ocr,
             download_manga_ocr,
             download_whisper_model,

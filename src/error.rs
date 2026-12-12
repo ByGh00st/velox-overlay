@@ -7,7 +7,10 @@ pub enum CaptureError {
     #[error("no active display output found at index {0}")]
     OutputNotFound(u32),
     #[error("HLSL shader compilation failed ({entry}): {message}")]
-    ShaderCompile { entry: &'static str, message: String },
+    ShaderCompile {
+        entry: &'static str,
+        message: String,
+    },
     #[error("D3D11/DXGI API error: {0}")]
     Win32(#[from] windows::core::Error),
     #[error("invalid capture dimensions: {width}x{height}")]
@@ -30,6 +33,10 @@ pub enum TranslateError {
     ModelMissing(String),
     #[error("failed to download model asset {url}: {reason}")]
     DownloadFailed { url: String, reason: String },
+    #[error(
+        "RATE_LIMITED: Google Translate returned HTTP 429; wait briefly or use the one-click offline English → Turkish setup"
+    )]
+    RateLimited,
     #[error("ONNX Runtime error: {0}")]
     Ort(String),
     #[error("tokenizer error: {0}")]

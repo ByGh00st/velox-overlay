@@ -114,7 +114,8 @@ Benchmarked on a **mid-range 6-core x86-64 desktop CPU with a 4 GB Direct3D 11 G
 - **Local capture and transcription:** Screen frames stay on the device. Raw WASAPI audio is processed locally by Whisper and is not uploaded. The resulting transcript is translated using the selected translation mode, so transcript text can leave the device in online modes.
 - **Transparent Network Behavior by Mode:**
   - **`Ultra-Lite` (Default):** Sends detected text and speech transcripts over HTTPS to Google Translate at `translate.googleapis.com`; screenshots and raw audio are not sent. Cached translations avoid repeat requests.
-  - **`Offline`:** The bundled ONNX translator supports **English → Turkish only**. Unsupported pairs and missing models stop with an error; the app does not silently switch to an online translator. Model downloads require a network connection.
+  - **`Offline`:** The bundled ONNX translator supports **English → Turkish only**. Unsupported pairs and missing models stop with an error; the app does not silently switch to an online translator. Model downloads require a network connection. The **Languages & OCR** page has a one-click setup that downloads the English OCR and translation models, selects the matching local engines, and starts the overlay.
+  - If Google Translate returns **HTTP 429**, Ultra-Lite has been rate-limited. Wait before retrying, or use the one-click local English → Turkish setup; the app will show the actionable error instead of silently dropping screen translations.
   - **`BYOK`:** Sends text and rolling context to the configured provider. API keys are stored in `%LOCALAPPDATA%\velox-overlay\secrets.json` as a local JSON file; the app does not encrypt this file, and the UI never reads the plaintext key back over IPC. The default Ollama endpoint is local, but a custom endpoint may be remote.
 - **Desktop shell:** The Tauri window uses a Content Security Policy, `withGlobalTauri: false`, and the `core:default` capability set. Closing Settings while the overlay runs closes the WebView window; the tray can recreate it.
 - **Model downloads:** Files are downloaded to temporary `.part` files and checked against pinned SHA-256 digests or a Hugging Face SHA-256 LFS header when available, plus a minimum size, before use.
@@ -183,6 +184,10 @@ Velox Overlay works immediately with your system's installed Windows OCR languag
 ```
 
 You can also view installed OCR packs and copy one-click PowerShell install commands directly inside the **Languages & OCR (Diller & OCR)** tab of the desktop app.
+
+For English → Turkish, use **One-Click Local English → Turkish Setup** on that tab instead. It downloads the local English OCR and translation models, switches to the matching OCR/translation engines, and starts the overlay without requiring a Windows language-pack install or Google Translate access.
+
+Selecting a missing PP-OCRv5 or MangaOCR engine asks before downloading; confirming downloads and activates it. While the overlay is running, use **Hide Panel & Translate Screen** so Velox can see the application behind its own Control Center. Reopen the Control Center from the Velox system-tray icon.
 
 ### 4. Run
 

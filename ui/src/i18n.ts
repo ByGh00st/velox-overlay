@@ -110,6 +110,16 @@ export interface UiStrings {
   dlOfflineReady: string;
   dlOfflineBusy: string;
   dlOfflineAction: string;
+  localSetupTitle: string;
+  localSetupDesc: string;
+  localSetupAction: string;
+  localSetupBusy: string;
+  rateLimitedError: string;
+  hideControlCenter: string;
+  hidePanelHint: string;
+  ocrDownloadPrompt: (engine: string) => string;
+  confirmDownload: string;
+  cancel: string;
   byokTitle: string;
   byokOllamaBadge: string;
   byokKeySavedBadge: (hint: string) => string;
@@ -212,9 +222,10 @@ const TR: UiStrings = {
   ready: "Hazır",
   missing: "Yok",
   winrtDesc: "Web, PDF, IDE ve standart uygulamalar için 0 MB ek bellekli en hızlı motor.",
-  paddleDesc: "Stilize oyun fontları ve çoklu alfabe için DBNet + SVTR ONNX motoru.",
+  paddleDesc:
+    "Stilize oyun fontları ve çoklu alfabe için DBNet + SVTR ONNX. Model yoksa seçtiğinizde indirme onayı çıkar.",
   mangaOcrDesc:
-    "Japonca manga balonları, yoğun furigana, fırça fontları ve screentone için özel ViT+BERT modeli (111 MB).",
+    "Japonca manga balonları, yoğun furigana, fırça fontları ve screentone için özel ViT+BERT modeli (111 MB). Model yoksa seçtiğinizde indirme onayı çıkar.",
   supportedLangsTitle: (n) => `Desteklenen Diller (${n})`,
   searchLangPlaceholder: "Dil ara (ör. İngilizce, Almanca, Japonca)...",
   winrtInstalled: "WinRT Kurulu",
@@ -265,13 +276,26 @@ const TR: UiStrings = {
   keySavedNotice: "Anahtar yerel dosyaya kaydedildi.",
   dlPaddleReady: (pack) => `PP-OCRv5 (${pack}) Kurulu`,
   dlPaddleBusy: "PP-OCRv5 İndiriliyor...",
-  dlPaddleAction: (pack) => `PP-OCRv5 (${pack}) İndir`,
+  dlPaddleAction: (pack) => `PP-OCRv5 (${pack}) İndir ve Kullan`,
   dlMangaReady: "MangaOCR Furigana Kurulu",
   dlMangaBusy: "MangaOCR İndiriliyor (~111 MB)...",
-  dlMangaAction: "MangaOCR Modelini İndir (~111 MB)",
+  dlMangaAction: "MangaOCR İndir ve Kullan (~111 MB)",
   dlOfflineReady: "Çevrimdışı EN→TR Hazır",
   dlOfflineBusy: "Model İndiriliyor...",
   dlOfflineAction: "Çevrimdışı EN→TR İndir",
+  localSetupTitle: "Tek Tık Yerel İngilizce → Türkçe Kurulum",
+  localSetupDesc:
+    "İngilizce OCR ve EN→TR çeviri modellerini indirir, eşleşen motorları seçer, katmanı başlatır ve bu paneli gizleyerek hedef ekranı açar. Google kotasına bağlı değildir.",
+  localSetupAction: "Yerel Kur ve Başlat",
+  localSetupBusy: "OCR ve çeviri modelleri indiriliyor...",
+  rateLimitedError:
+    "Google Translate istek sınırına ulaştı (HTTP 429). Biraz bekleyin veya bu sayfadaki tek tık yerel EN→TR kurulumunu kullanın.",
+  hideControlCenter: "Paneli Gizle ve Ekranı Çevir",
+  hidePanelHint:
+    "Kontrol paneli açıkken kendi penceresindeki yazılar taranmaz. Paneli gizleyin; tepsideki Velox simgesine tıklayarak geri açabilirsiniz.",
+  ocrDownloadPrompt: (engine) => `${engine} bu cihazda kurulu değil. Model dosyalarını indirip bu OCR motorunu etkinleştireyim mi?`,
+  confirmDownload: "İndir ve Etkinleştir",
+  cancel: "Vazgeç",
   byokTitle: "Bağlamlı BYOK Yapılandırması",
   byokOllamaBadge: "Yerel Ollama (Anahtar Gerekmez)",
   byokKeySavedBadge: (hint) => `Anahtar Kayıtlı (${hint})`,
@@ -377,9 +401,10 @@ const EN: UiStrings = {
   ready: "Ready",
   missing: "Not Downloaded",
   winrtDesc: "Fastest 0 MB extra-RAM engine for web, PDFs, IDEs, and crisp subtitles.",
-  paddleDesc: "Local DBNet + SVTR ONNX engine for stylized game fonts and multi-script text.",
+  paddleDesc:
+    "Local DBNet + SVTR ONNX for stylized game fonts and multiple scripts. If missing, selecting it asks before downloading.",
   mangaOcrDesc:
-    "Dedicated ViT+BERT model trained for Japanese manga furigana, brush fonts, and screentones (111 MB).",
+    "Dedicated ViT+BERT model trained for Japanese manga furigana, brush fonts, and screentones (111 MB). If missing, selecting it asks before downloading.",
   supportedLangsTitle: (n) => `Supported Languages (${n})`,
   searchLangPlaceholder: "Search language (e.g. English, German, Japanese)...",
   winrtInstalled: "WinRT Ready",
@@ -430,13 +455,26 @@ const EN: UiStrings = {
   keySavedNotice: "API key saved to the local file.",
   dlPaddleReady: (pack) => `PP-OCRv5 (${pack}) Installed`,
   dlPaddleBusy: "Downloading PP-OCRv5...",
-  dlPaddleAction: (pack) => `Download PP-OCRv5 (${pack})`,
+  dlPaddleAction: (pack) => `Download & Use PP-OCRv5 (${pack})`,
   dlMangaReady: "MangaOCR Furigana Installed",
   dlMangaBusy: "Downloading MangaOCR (~111 MB)...",
-  dlMangaAction: "Download MangaOCR (~111 MB)",
+  dlMangaAction: "Download & Use MangaOCR (~111 MB)",
   dlOfflineReady: "Offline EN→TR Ready",
   dlOfflineBusy: "Downloading Model...",
   dlOfflineAction: "Download Offline EN→TR",
+  localSetupTitle: "One-Click Local English → Turkish Setup",
+  localSetupDesc:
+    "Downloads English OCR and EN→TR models, selects the matching local engines, starts the overlay, and hides this panel to expose the screen. No Google Translate quota required.",
+  localSetupAction: "Set Up Locally & Start",
+  localSetupBusy: "Downloading OCR and translation models...",
+  rateLimitedError:
+    "Google Translate rate-limited this request (HTTP 429). Wait a moment or use the one-click local EN→TR setup on this page.",
+  hideControlCenter: "Hide Panel & Translate Screen",
+  hidePanelHint:
+    "Text inside the Control Center is excluded from capture. Hide this panel; click the Velox tray icon to reopen it.",
+  ocrDownloadPrompt: (engine) => `${engine} is not installed. Download the model files and enable this OCR engine?`,
+  confirmDownload: "Download & Enable",
+  cancel: "Cancel",
   byokTitle: "Context-Aware BYOK Configuration",
   byokOllamaBadge: "Local Ollama (No Key Required)",
   byokKeySavedBadge: (hint) => `Key Saved (${hint})`,

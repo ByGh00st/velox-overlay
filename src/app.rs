@@ -90,6 +90,7 @@ pub struct OverlayControlSignals {
     pub telemetry: Arc<TelemetryCounters>,
     pub active_ocr_lang: Arc<RwLock<String>>,
     pub active_engine: Arc<RwLock<String>>,
+    pub last_error: Arc<RwLock<Option<String>>>,
     pub with_tray_icon: bool,
 }
 
@@ -110,6 +111,7 @@ pub fn run_overlay_app(cfg: AppConfig) -> Result<(), AppError> {
         telemetry: Arc::new(TelemetryCounters::default()),
         active_ocr_lang: Arc::new(RwLock::new(String::new())),
         active_engine: Arc::new(RwLock::new(String::new())),
+        last_error: Arc::new(RwLock::new(None)),
         with_tray_icon: true,
     };
     run_overlay_with_signals(cfg, signals)
@@ -135,6 +137,7 @@ pub fn run_overlay_with_signals(
     let telemetry = signals.telemetry;
     let active_ocr_lang = signals.active_ocr_lang;
     let active_engine = signals.active_engine;
+    let last_error = signals.last_error;
     let scene_slot: Arc<RwLock<Arc<OverlayScene>>> =
         Arc::new(RwLock::new(Arc::new(OverlayScene::default())));
     let audio_caption_slot: Arc<RwLock<Option<TrackedBlock>>> = Arc::new(RwLock::new(None));
@@ -248,6 +251,7 @@ pub fn run_overlay_with_signals(
         let telemetry_w = Arc::clone(&telemetry);
         let active_ocr_w = Arc::clone(&active_ocr_lang);
         let active_eng_w = Arc::clone(&active_engine);
+        let last_error_w = Arc::clone(&last_error);
         thread::Builder::new()
             .name("velox-ocr-nmt".to_string())
             .spawn(move || {
@@ -262,6 +266,7 @@ pub fn run_overlay_with_signals(
                     telemetry_w,
                     active_ocr_w,
                     active_eng_w,
+                    last_error_w,
                     job_rx,
                     audio_rx,
                     res_tx,
@@ -325,7 +330,8 @@ pub fn run_overlay_with_signals(
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u64;
     let mut last_rendered_gen = u64::MAX;
-    let min_frame_interval = Duration::from_micros(1_000_000 / u64::from(cfg.target_fps.clamp(30, 240)));
+    let min_frame_interval =
+        Duration::from_micros(1_000_000 / u64::from(cfg.target_fps.clamp(30, 240)));
     let mut last_present = Instant::now() - min_frame_interval;
     let mut last_topmost_assert = Instant::now();
 
@@ -365,10 +371,7 @@ pub fn run_overlay_with_signals(
                 let next = !subtitle_mode.load(Ordering::Acquire);
                 subtitle_mode.store(next, Ordering::Release);
                 force_rescan.store(true, Ordering::Release);
-                tracing::info!(
-                    subtitle_mode = next,
-                    "cinema & game subtitle mode toggled"
-                );
+                tracing::info!(subtitle_mode = next, "cinema & game subtitle mode toggled");
             } else if ev.id == hk_audio.id() {
                 let next = !audio_caption_mode.load(Ordering::Acquire);
                 audio_caption_mode.store(next, Ordering::Release);
@@ -408,8 +411,13 @@ pub fn run_overlay_with_signals(
         }
 
         // Drain system tray menu events (standalone mode).
-        if let Some((_, ref menu_toggle_id, ref menu_pause_id, ref menu_rescan_id, ref menu_quit_id)) =
-            tray_bundle
+        if let Some((
+            _,
+            ref menu_toggle_id,
+            ref menu_pause_id,
+            ref menu_rescan_id,
+            ref menu_quit_id,
+        )) = tray_bundle
         {
             while let Ok(ev) = menu_rx.try_recv() {
                 if ev.id == *menu_toggle_id {
@@ -442,8 +450,13 @@ pub fn run_overlay_with_signals(
                 }
             })
         };
-        let audio_gen_tag = live_audio_block.as_ref().map_or(0u64, |b| b.id ^ b.last_seen_ms);
-        let composite_gen = base_scene.generation.wrapping_mul(31).wrapping_add(audio_gen_tag);
+        let audio_gen_tag = live_audio_block
+            .as_ref()
+            .map_or(0u64, |b| b.id ^ b.last_seen_ms);
+        let composite_gen = base_scene
+            .generation
+            .wrapping_mul(31)
+            .wrapping_add(audio_gen_tag);
         let any_fading = base_scene.enabled
             && (base_scene
                 .blocks
@@ -650,7 +663,8 @@ fn capture_and_track_loop(
                         tracker.resize(width, height);
                     }
                     if let Some(ref mut flow) = gpu_flow {
-                        let _ = flow.rebind_frame_texture(duplicator.frame_texture(), width, height);
+                        let _ =
+                            flow.rebind_frame_texture(duplicator.frame_texture(), width, height);
                     }
                 }
                 continue;
@@ -672,9 +686,7 @@ fn capture_and_track_loop(
                     && meta.dwm_motion.is_none()
                     && !tracker.blocks().is_empty();
 
-                let gpu_motion = if need_gpu_flow
-                    && let Some(ref mut flow) = gpu_flow
-                {
+                let gpu_motion = if need_gpu_flow && let Some(ref mut flow) = gpu_flow {
                     let flow_t0 = Instant::now();
                     let mv = flow.compute_motion().unwrap_or(MotionVector::ZERO);
                     telemetry
@@ -809,6 +821,7 @@ fn ocr_nmt_worker_loop(
     telemetry: Arc<TelemetryCounters>,
     active_ocr_lang: Arc<RwLock<String>>,
     active_engine: Arc<RwLock<String>>,
+    last_error: Arc<RwLock<Option<String>>>,
     job_rx: Receiver<ScanJob>,
     audio_rx: Receiver<Vec<f32>>,
     res_tx: Sender<ScanResult>,
@@ -833,7 +846,13 @@ fn ocr_nmt_worker_loop(
                     tracing::warn!(error = %err, "PaddleOCR ONNX pack not ready; falling back to WinRT OCR");
                     let ocr_tag = recommended_ocr_tag(&cfg.source_lang, &cfg.preferred_ocr_lang);
                     match WinRtOcrBackend::new(&ocr_tag) {
-                        Ok(o) => Box::new(o),
+                        Ok(o) => {
+                            *last_error.write() = Some(format!(
+                                "PaddleOCR model is unavailable ({err}); using Windows OCR ({}) instead. Download and select PaddleOCR to recognize the selected source language accurately.",
+                                o.language_tag()
+                            ));
+                            Box::new(o)
+                        }
                         Err(e) => {
                             tracing::error!(error = %e, "WinRT OCR initialization failed");
                             return;
@@ -849,7 +868,13 @@ fn ocr_nmt_worker_loop(
                     tracing::warn!(error = %err, "MangaOCR ONNX model not ready; falling back to WinRT OCR");
                     let ocr_tag = recommended_ocr_tag(&cfg.source_lang, &cfg.preferred_ocr_lang);
                     match WinRtOcrBackend::new(&ocr_tag) {
-                        Ok(o) => Box::new(o),
+                        Ok(o) => {
+                            *last_error.write() = Some(format!(
+                                "MangaOCR model is unavailable ({err}); using Windows OCR ({}) instead. Download and select MangaOCR to recognize manga text accurately.",
+                                o.language_tag()
+                            ));
+                            Box::new(o)
+                        }
                         Err(e) => {
                             tracing::error!(error = %e, "WinRT OCR initialization failed");
                             return;
@@ -861,7 +886,15 @@ fn ocr_nmt_worker_loop(
         OcrEngineMode::WinRt => {
             let ocr_tag = recommended_ocr_tag(&cfg.source_lang, &cfg.preferred_ocr_lang);
             match WinRtOcrBackend::new(&ocr_tag) {
-                Ok(o) => Box::new(o),
+                Ok(o) => {
+                    if !o.is_preferred_installed() {
+                        *last_error.write() = Some(format!(
+                            "Requested Windows OCR language {ocr_tag} is not installed; using {}. Install the language pack or choose PaddleOCR for one-click local setup.",
+                            o.language_tag()
+                        ));
+                    }
+                    Box::new(o)
+                }
                 Err(err) => {
                     tracing::error!(error = %err, "WinRT OCR initialization failed");
                     return;
@@ -957,9 +990,15 @@ fn ocr_nmt_worker_loop(
             if whisper_recognizer.is_none()
                 && WhisperModelPaths::from_dir(&cfg.audio_model_dir).is_ready()
             {
-                match WhisperOnnxRecognizer::load(&cfg.audio_model_dir, false, cfg.nmt_intra_threads) {
+                match WhisperOnnxRecognizer::load(
+                    &cfg.audio_model_dir,
+                    false,
+                    cfg.nmt_intra_threads,
+                ) {
                     Ok(w) => whisper_recognizer = Some(w),
-                    Err(err) => tracing::warn!(error = %err, "failed to load Whisper ONNX recognizer"),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to load Whisper ONNX recognizer")
+                    }
                 }
             }
             if let Some(ref recognizer) = whisper_recognizer {
@@ -975,7 +1014,9 @@ fn ocr_nmt_worker_loop(
                             let cap_w = (win_w as f32 * 0.72).clamp(320.0, 1280.0);
                             let cap_h = (win_h as f32 * 0.085).clamp(52.0, 96.0);
                             let cap_x = ((win_w as f32 - cap_w) * 0.5).max(8.0);
-                            let cap_y = (win_h as f32 * 0.85).min(win_h as f32 - cap_h - 16.0).max(8.0);
+                            let cap_y = (win_h as f32 * 0.85)
+                                .min(win_h as f32 - cap_h - 16.0)
+                                .max(8.0);
                             let (src_hash, norm) = TranslationCache::hash_text(&spoken);
                             *audio_caption_slot.write() = Some(TrackedBlock {
                                 id: audio_caption_seq,
@@ -1049,6 +1090,7 @@ fn ocr_nmt_worker_loop(
                 if !sources.is_empty() {
                     match translator.translate_batch_cached(&sources) {
                         Ok(translated) => {
+                            *last_error.write() = None;
                             let now_ms = start_instant.elapsed().as_millis() as u64;
                             let blocks: Vec<TrackedBlock> = merged
                                 .into_iter()
@@ -1078,6 +1120,7 @@ fn ocr_nmt_worker_loop(
                             });
                         }
                         Err(err) => {
+                            *last_error.write() = Some(err.to_string());
                             tracing::warn!(error = %err, "NMT batch translation failed");
                         }
                     }
@@ -1089,6 +1132,7 @@ fn ocr_nmt_worker_loop(
                 }
             }
             Err(err) => {
+                *last_error.write() = Some(err.to_string());
                 tracing::warn!(error = %err, "WinRT OCR recognition error");
             }
         }

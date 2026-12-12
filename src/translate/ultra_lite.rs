@@ -5,8 +5,7 @@ use serde_json::Value;
 use crate::error::TranslateError;
 use crate::translate::Translator;
 
-const CHROME_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Rare separator allowing an entire screen of 10-25 text blocks to be translated in ONE
 /// single persistent keep-alive HTTP round-trip (~50-120 ms, ~0% CPU, < 25 MB RAM total).
@@ -53,24 +52,27 @@ impl UltraLiteTranslator {
             self.source_lang, self.target_lang, encoded
         );
 
-        let mut resp = self
-            .agent
-            .get(&url)
-            .call()
-            .map_err(|e| TranslateError::DownloadFailed {
-                url: "translate.googleapis.com".to_string(),
-                reason: e.to_string(),
-            })?;
+        let mut resp = self.agent.get(&url).call().map_err(map_request_error)?;
 
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| TranslateError::DownloadFailed {
-                url: "translate.googleapis.com".to_string(),
-                reason: e.to_string(),
-            })?;
+        let body =
+            resp.body_mut()
+                .read_to_string()
+                .map_err(|e| TranslateError::DownloadFailed {
+                    url: "translate.googleapis.com".to_string(),
+                    reason: e.to_string(),
+                })?;
 
         parse_gtx_response(&body, &self.source_lang, &self.target_lang)
+    }
+}
+
+fn map_request_error(err: ureq::Error) -> TranslateError {
+    match err {
+        ureq::Error::StatusCode(429) => TranslateError::RateLimited,
+        other => TranslateError::DownloadFailed {
+            url: "translate.googleapis.com".to_string(),
+            reason: other.to_string(),
+        },
     }
 }
 
@@ -208,5 +210,12 @@ mod tests {
         // Auto-detected text already in target language (`"tr"`) returns empty so no redundant box paints.
         let already_tr = r#"[[["Ayarlar","Ayarlar",null,null,10]],null,"tr"]"#;
         assert_eq!(parse_gtx_response(already_tr, "auto", "tr").unwrap(), "");
+    }
+
+    #[test]
+    fn explains_google_translate_rate_limits_as_an_actionable_error() {
+        let err = map_request_error(ureq::Error::StatusCode(429));
+        assert!(matches!(err, TranslateError::RateLimited));
+        assert!(err.to_string().contains("RATE_LIMITED"));
     }
 }

@@ -2,6 +2,16 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [0.5.2] - 2026-12-12
+
+### Fixed
+- Report Google Translate HTTP 429 as a rate-limit error with a clear local setup action; surface live OCR and translation failures in the control center.
+- Stop silently selecting an unavailable OCR backend: choosing PaddleOCR or MangaOCR prompts before downloading a missing model, then activates it after confirmation.
+- Explain that the control-center window is excluded from OCR and provide a one-click hide action while the overlay is running.
+
+### Added
+- Add one-click English → Turkish offline setup that downloads English OCR and translation models, configures the matching engines, starts the overlay, and hides the control center.
+
 ## [0.5.1] - 2026-12-12
 
 ### Fixed

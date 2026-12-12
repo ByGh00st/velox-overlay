@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 600" width="1040" height="600" role="img" aria-label="Velox Overlay v0.5.1 Desktop Control Center Preview">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 600" width="1040" height="600" role="img" aria-label="Velox Overlay v0.5.2 Desktop Control Center Preview">
   <defs>
     <linearGradient id="vLogo" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#2563EB"/>
@@ -48,7 +48,7 @@
   <!-- Theme button & version -->
   <rect x="16" y="536" width="198" height="30" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
   <text x="115" y="555" text-anchor="middle" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="500">Koyu Tema / Dark Mode</text>
-  <text x="115" y="584" text-anchor="middle" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="10.5">v0.5.1 • Rust + DComp</text>
+  <text x="115" y="584" text-anchor="middle" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="10.5">v0.5.2 • Rust + DComp</text>
 
   <!-- Main Workspace Header -->
   <text x="258" y="42" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="21" font-weight="700">Genel Bakış</text>

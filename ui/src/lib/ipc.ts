@@ -47,6 +47,8 @@ export const veloxApi = {
     }),
   downloadOfflineModel: (): Promise<string> =>
     call<string>("download_offline_model"),
+  setupLocalEnglishToTurkish: (): Promise<EngineStatus> =>
+    call<EngineStatus>("setup_local_english_to_turkish"),
   downloadPaddleOcr: (): Promise<string> => call<string>("download_paddle_ocr"),
   downloadMangaOcr: (): Promise<string> => call<string>("download_manga_ocr"),
   downloadWhisperModel: (): Promise<string> => call<string>("download_whisper_model"),
