@@ -194,6 +194,13 @@ export default function App() {
         setStatus(st);
         setCatalog(langs);
         setMonitors(mons);
+        // A saved OCR choice can outlive its model files (for example after a reinstall).
+        // Ask on startup too; only prompting on a fresh click leaves this broken state silent.
+        if (cfg.ocr_engine === "paddle_onnx" && !st.paddle_ocr_ready) {
+          setPendingOcrEngine("paddle_onnx");
+        } else if (cfg.ocr_engine === "manga_ocr" && !st.manga_ocr_ready) {
+          setPendingOcrEngine("manga_ocr");
+        }
       })
       .catch((err: unknown) => {
         if (!active) return;
@@ -616,6 +623,13 @@ export default function App() {
     pendingOcrEngine === "manga_ocr"
       ? "MangaOCR (~111 MB)"
       : `PP-OCRv5 (${status.paddle_ocr_pack})`;
+  const currentError = errorMsg ?? status.last_error;
+  const paddleModelMissing = currentError?.includes("PaddleOCR model is unavailable") ?? false;
+  const byokKeyMissing = Boolean(
+    config?.translator_mode === "byok" &&
+      status.byok_key_status.key_required &&
+      !status.byok_key_status.has_key,
+  );
 
   return (
     <div className="app-shell">
@@ -708,20 +722,54 @@ export default function App() {
             <span>{theme === "light" ? t.themeDark : t.themeLight}</span>
           </button>
 
-          <div className="sidebar-version">v0.5.2 • Rust + DComp</div>
+          <div className="sidebar-version">v0.5.3 • Rust + DComp</div>
         </div>
       </aside>
 
       {/* Main Scrollable Workspace */}
       <main className="content">
-        {(errorMsg || status.last_error) && (
+        {(currentError || byokKeyMissing) && (
           <div className="alert alert-error" role="alert" style={{ marginBottom: 14 }}>
             <Info size={16} />
-            <span>
-              {(errorMsg ?? status.last_error)?.includes("RATE_LIMITED")
+            <span style={{ flex: 1 }}>
+              {paddleModelMissing
+                ? t.paddleModelUnavailable
+                : currentError?.includes("RATE_LIMITED")
                 ? t.rateLimitedError
-                : errorMsg ?? status.last_error}
+                : currentError}
             </span>
+            {byokKeyMissing && <span style={{ flex: 1 }}>{t.byokMissingKeyError}</span>}
+            {paddleModelMissing && (
+              <button
+                type="button"
+                className="btn"
+                disabled={downloadingPaddle}
+                onClick={handleDownloadPaddle}
+              >
+                <Download size={14} />
+                {downloadingPaddle ? t.dlPaddleBusy : t.confirmDownload}
+              </button>
+            )}
+            {byokKeyMissing && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={downloadingLocalSetup}
+                  onClick={() => void handleLocalEnglishToTurkishSetup()}
+                >
+                  <Download size={14} />
+                  {downloadingLocalSetup ? t.localSetupBusy : t.localSetupAction}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setTranslatorMode("ultra_lite")}
+                >
+                  {t.useUltraLite}
+                </button>
+              </>
+            )}
           </div>
         )}
 

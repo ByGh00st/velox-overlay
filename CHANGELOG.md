@@ -2,6 +2,13 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [0.5.3] - 2026-12-13
+
+### Fixed
+- Ask to install a previously selected OCR model when it is missing at startup, and show a direct download action in the warning.
+- Explain missing BYOK API keys separately and offer an immediate local EN→TR setup or key-free translator switch.
+- Localize the missing PaddleOCR warning and stop asking users to reselect an engine that is already selected.
+
 ## [0.5.2] - 2026-12-12
 
 ### Fixed

@@ -115,6 +115,9 @@ export interface UiStrings {
   localSetupAction: string;
   localSetupBusy: string;
   rateLimitedError: string;
+  paddleModelUnavailable: string;
+  byokMissingKeyError: string;
+  useUltraLite: string;
   hideControlCenter: string;
   hidePanelHint: string;
   ocrDownloadPrompt: (engine: string) => string;
@@ -290,6 +293,11 @@ const TR: UiStrings = {
   localSetupBusy: "OCR ve çeviri modelleri indiriliyor...",
   rateLimitedError:
     "Google Translate istek sınırına ulaştı (HTTP 429). Biraz bekleyin veya bu sayfadaki tek tık yerel EN→TR kurulumunu kullanın.",
+  paddleModelUnavailable:
+    "PaddleOCR modeli kurulu değil; şu anda Windows OCR kullanılıyor. Modeli indirip etkinleştirin.",
+  byokMissingKeyError:
+    "BYOK çevirisi için API anahtarı gerekli. Anahtar girin veya anahtarsız Ultra-Lite çevirisine geçin.",
+  useUltraLite: "Anahtarsız çeviriye geç",
   hideControlCenter: "Paneli Gizle ve Ekranı Çevir",
   hidePanelHint:
     "Kontrol paneli açıkken kendi penceresindeki yazılar taranmaz. Paneli gizleyin; tepsideki Velox simgesine tıklayarak geri açabilirsiniz.",
@@ -469,6 +477,11 @@ const EN: UiStrings = {
   localSetupBusy: "Downloading OCR and translation models...",
   rateLimitedError:
     "Google Translate rate-limited this request (HTTP 429). Wait a moment or use the one-click local EN→TR setup on this page.",
+  paddleModelUnavailable:
+    "The PaddleOCR model is not installed; Windows OCR is active as a fallback. Download and enable the model.",
+  byokMissingKeyError:
+    "BYOK translation needs an API key. Enter one or switch to key-free Ultra-Lite translation.",
+  useUltraLite: "Switch to key-free translation",
   hideControlCenter: "Hide Panel & Translate Screen",
   hidePanelHint:
     "Text inside the Control Center is excluded from capture. Hide this panel; click the Velox tray icon to reopen it.",

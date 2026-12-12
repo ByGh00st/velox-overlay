@@ -848,7 +848,7 @@ fn ocr_nmt_worker_loop(
                     match WinRtOcrBackend::new(&ocr_tag) {
                         Ok(o) => {
                             *last_error.write() = Some(format!(
-                                "PaddleOCR model is unavailable ({err}); using Windows OCR ({}) instead. Download and select PaddleOCR to recognize the selected source language accurately.",
+                                "PaddleOCR model is unavailable ({err}); using Windows OCR ({}) instead. Open Languages & OCR to download PaddleOCR or use the one-click local setup.",
                                 o.language_tag()
                             ));
                             Box::new(o)
@@ -870,7 +870,7 @@ fn ocr_nmt_worker_loop(
                     match WinRtOcrBackend::new(&ocr_tag) {
                         Ok(o) => {
                             *last_error.write() = Some(format!(
-                                "MangaOCR model is unavailable ({err}); using Windows OCR ({}) instead. Download and select MangaOCR to recognize manga text accurately.",
+                                "MangaOCR model is unavailable ({err}); using Windows OCR ({}) instead. Open Languages & OCR to download MangaOCR.",
                                 o.language_tag()
                             ));
                             Box::new(o)
