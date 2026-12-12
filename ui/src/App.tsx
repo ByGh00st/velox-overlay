@@ -647,7 +647,7 @@ export default function App() {
             <span>{theme === "light" ? t.themeDark : t.themeLight}</span>
           </button>
 
-          <div className="sidebar-version">v0.5.0 • Rust + DComp</div>
+          <div className="sidebar-version">v0.5.1 • Rust + DComp</div>
         </div>
       </aside>
 

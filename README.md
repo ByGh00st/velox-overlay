@@ -168,7 +168,7 @@ Download the Windows installer (`.exe` or `.msi`), portable desktop app, or CLI 
 .\scripts\build_release_clean.ps1
 ```
 
-The script builds the frontend itself, so no separate `npm install` or frontend build step is needed. GitHub Actions uses a Windows runner to build the CLI, desktop app, installers, and checksums. A push to `main` also publishes or updates the release tag derived from the version in `Cargo.toml`; pull requests run the build and test workflow without publishing a release.
+The script builds the frontend itself, so no separate `npm install` or frontend build step is needed. GitHub Actions uses a Windows runner to build the CLI, desktop app, installers, and checksums. Pushes to `main` run CI only; pushing a new `vX.Y.Z` tag builds and publishes one release for that version.
 
 ### 3. (Recommended) Install Windows OCR Language Packs
 

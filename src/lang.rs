@@ -324,7 +324,9 @@ mod tests {
         assert!(is_valid_source_lang("ru"));
 
         assert!(is_offline_pair_supported("en", "tr"));
-        assert!(is_offline_pair_supported("auto", "tr"));
+        // Auto Detect may resolve to any input language, while the bundled offline model only
+        // supports English → Turkish. Reject it so unknown input is never sent to the wrong model.
+        assert!(!is_offline_pair_supported("auto", "tr"));
         assert!(!is_offline_pair_supported("ja", "tr"));
         assert!(!is_offline_pair_supported("tr", "en"));
     }

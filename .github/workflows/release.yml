@@ -2,11 +2,8 @@ name: Auto Release Windows Binaries & Installers
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*.*.*"
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -23,22 +20,28 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve Release Tag from Cargo.toml
+      - name: Validate release tag against package versions
         id: meta
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
-          } else {
-            $cargo = Get-Content -Raw Cargo.toml
-            if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
-              $tag = "v$($Matches[1])"
-            } else {
-              throw "Could not parse package version from Cargo.toml"
-            }
+          $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
+          if ($tag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw "Release tags must use vMAJOR.MINOR.PATCH: $tag"
+          }
+          $tagVersion = $tag.Substring(1)
+          $cargo = Get-Content -Raw Cargo.toml
+          $tauriCargo = Get-Content -Raw src-tauri/Cargo.toml
+          $tauriConfig = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+          $uiPackage = Get-Content -Raw ui/package.json | ConvertFrom-Json
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Could not parse Cargo.toml version" }
+          $versions = @($Matches[1], $null, $tauriConfig.version, $uiPackage.version)
+          if ($tauriCargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Could not parse src-tauri/Cargo.toml version" }
+          $versions[1] = $Matches[1]
+          if (@($versions | Where-Object { $_ -ne $tagVersion }).Count -gt 0) {
+            throw "Tag $tag does not match package versions: $($versions -join ', ')"
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Target release tag: $tag"
+          Write-Host "Validated release tag: $tag"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -59,7 +62,7 @@ jobs:
       - name: Cache Rust Build Artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build CLI Binary & Tauri Windows Installers (NSIS + MSI, OPSEC-Stripped)
+      - name: Build CLI Binary & Tauri Windows Installers (NSIS + MSI)
         shell: pwsh
         run: |
           $repoRoot = (Get-Location).Path
@@ -73,7 +76,7 @@ jobs:
             Remove-Item target\release\DirectML.dll -Force
           }
 
-          # Verify zero host paths or PDB strings leaked into release executables (ASCII + UTF-16).
+          # Verify release executables do not contain host paths or PDB strings (ASCII + UTF-16).
           foreach ($bin in @("target\release\velox-overlay.exe", "target\release\velox-desktop.exe")) {
             $bytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot $bin))
             $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
@@ -81,7 +84,7 @@ jobs:
             $hitsA = [regex]::Matches($ascii, '(?i)(C:\\Users\\|\.pdb)')
             $hitsU = [regex]::Matches($utf16, '(?i)(C:\\Users\\|\.pdb)')
             $total = $hitsA.Count + $hitsU.Count
-            Write-Host "[release-opsec] $bin -> LEAK_HITS=$total"
+            Write-Host "[release-scan] $bin -> MATCHES=$total"
             if ($total -gt 0) {
               throw "Release binary $bin contains $total embedded host/PDB strings!"
             }
@@ -118,7 +121,7 @@ jobs:
           $hashes | Out-File -FilePath dist-release\SHA256SUMS.txt -Encoding ascii
           Get-ChildItem dist-release | Format-Table Name, Length -AutoSize
 
-      - name: Publish or Update GitHub Release Automatically
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}

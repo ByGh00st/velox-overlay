@@ -2,6 +2,18 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [0.5.1] - 2026-12-12
+
+### Fixed
+- Keep the selected translator fail-closed: unsupported Offline pairs or unavailable BYOK configuration no longer send text through Ultra-Lite.
+- Detect the spoken language when Whisper source language is set to Auto Detect, and drain WASAPI packets while audio captions are disabled.
+- Preserve overlay visibility and pause state when settings restart the engine; clear monitor-local capture regions when changing displays.
+- Default missing configuration fields, prevent duplicate hotkeys, and serialize settings writes.
+
+### Changed
+- Publish releases only from version tags, so ordinary `main` pushes cannot rewrite an existing GitHub release.
+- Clarify README setup, release workflow, and network behavior; remove the OPSEC release note.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added
