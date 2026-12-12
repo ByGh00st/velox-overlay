@@ -1,5 +1,6 @@
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 use crate::error::AppError;
 
@@ -45,21 +46,45 @@ impl HotkeyConfig {
     /// Normalizes every binding and reverts any invalid string safely to its conflict-free default.
     pub fn sanitize(&mut self) {
         let defs = Self::default();
-        sanitize_one(&mut self.toggle, &defs.toggle);
-        sanitize_one(&mut self.region, &defs.region);
-        sanitize_one(&mut self.subtitle, &defs.subtitle);
-        sanitize_one(&mut self.audio, &defs.audio);
-        sanitize_one(&mut self.pause, &defs.pause);
-        sanitize_one(&mut self.rescan, &defs.rescan);
-        sanitize_one(&mut self.quit, &defs.quit);
-        sanitize_one(&mut self.hard_shutdown, &defs.hard_shutdown);
-    }
-}
+        let defaults = [
+            defs.toggle.as_str(),
+            defs.region.as_str(),
+            defs.subtitle.as_str(),
+            defs.audio.as_str(),
+            defs.pause.as_str(),
+            defs.rescan.as_str(),
+            defs.quit.as_str(),
+            defs.hard_shutdown.as_str(),
+        ];
+        let mut used = HashSet::with_capacity(defaults.len());
+        let bindings = [
+            (&mut self.toggle, defaults[0]),
+            (&mut self.region, defaults[1]),
+            (&mut self.subtitle, defaults[2]),
+            (&mut self.audio, defaults[3]),
+            (&mut self.pause, defaults[4]),
+            (&mut self.rescan, defaults[5]),
+            (&mut self.quit, defaults[6]),
+            (&mut self.hard_shutdown, defaults[7]),
+        ];
 
-fn sanitize_one(slot: &mut String, fallback: &str) {
-    match normalize_hotkey_string(slot) {
-        Ok(canonical) => *slot = canonical,
-        Err(_) => *slot = fallback.to_string(),
+        for (binding, fallback) in bindings {
+            let normalized = normalize_hotkey_string(binding).ok();
+            let candidate = normalized
+                .filter(|key| !used.contains(key))
+                .or_else(|| (!used.contains(fallback)).then(|| fallback.to_string()))
+                .or_else(|| {
+                    defaults
+                        .iter()
+                        .find(|key| !used.contains(**key))
+                        .map(|key| (*key).to_string())
+                });
+
+            if let Some(key) = candidate {
+                used.insert(key.clone());
+                *binding = key;
+            }
+        }
     }
 }
 
@@ -148,9 +173,8 @@ fn parse_parts(input: &str) -> Result<(Modifiers, Code, &'static str), AppError>
             "hotkey '{input}' must include at least one modifier (Ctrl, Alt, Shift, or Win)"
         )));
     }
-    let (code, label) = key_code.ok_or_else(|| {
-        AppError::Config(format!("hotkey '{input}' is missing a primary key"))
-    })?;
+    let (code, label) = key_code
+        .ok_or_else(|| AppError::Config(format!("hotkey '{input}' is missing a primary key")))?;
     Ok((mods, code, label))
 }
 
@@ -218,9 +242,15 @@ mod tests {
 
     #[test]
     fn parses_and_normalizes_custom_hotkeys_and_rejects_bare_keys() {
-        assert_eq!(normalize_hotkey_string("ctrl + shift + f9").unwrap(), "Ctrl+Shift+F9");
+        assert_eq!(
+            normalize_hotkey_string("ctrl + shift + f9").unwrap(),
+            "Ctrl+Shift+F9"
+        );
         assert_eq!(normalize_hotkey_string("alt+ctrl+a").unwrap(), "Ctrl+Alt+A");
-        assert_eq!(normalize_hotkey_string("ctrl+alt+end").unwrap(), "Ctrl+Alt+End");
+        assert_eq!(
+            normalize_hotkey_string("ctrl+alt+end").unwrap(),
+            "Ctrl+Alt+End"
+        );
         assert!(parse_hotkey_string("Ctrl+Alt+G").is_ok());
         assert!(parse_hotkey_string("Ctrl+Alt+X").is_ok());
         assert_eq!(HotkeyConfig::default().hard_shutdown, "Ctrl+Alt+X");

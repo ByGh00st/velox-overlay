@@ -68,6 +68,7 @@ impl CaptureRegion {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     /// Active translation engine profile (`ultra_lite`, `offline`, or `byok`).
     #[serde(default)]

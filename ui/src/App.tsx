@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   BookOpen,
@@ -142,6 +142,8 @@ export default function App() {
   });
 
   const [config, setConfig] = useState<AppConfig | null>(null);
+  const configSaveQueue = useRef<Promise<void>>(Promise.resolve());
+  const configSaveRevision = useRef(0);
   const [status, setStatus] = useState<EngineStatus>(INITIAL_STATUS);
   const [catalog, setCatalog] = useState<LanguageCatalog | null>(null);
   const [monitors, setMonitors] = useState<MonitorDescriptor[]>([]);
@@ -219,16 +221,21 @@ export default function App() {
   }, []);
 
   const persistConfig = useCallback(async (next: AppConfig) => {
+    const revision = ++configSaveRevision.current;
     setErrorMsg(null);
     setConfig(next);
-    try {
+    const save = configSaveQueue.current.then(async () => {
       const saved = await veloxApi.saveConfig(next);
-      setConfig(saved);
+      if (revision === configSaveRevision.current) setConfig(saved);
       const st = await veloxApi.getStatus();
-      setStatus(st);
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    }
+      if (revision === configSaveRevision.current) setStatus(st);
+    });
+    configSaveQueue.current = save.catch((err: unknown) => {
+      if (revision === configSaveRevision.current) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    });
+    await configSaveQueue.current;
   }, []);
 
   const uiLang: UiLang = config ? (config.ui_lang === "en" ? "en" : "tr") : localUiLang;

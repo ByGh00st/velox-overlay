@@ -12,16 +12,14 @@
   ![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)
 
   <p>
-    <strong>Velox Overlay</strong> translates on-screen text and live desktop audio directly in place—matching the original background and text contrast—while staying locked to 60/120/144 Hz scrolling pages, fullscreen games, movies, and manga bubbles with near-zero RAM and zero idle FPS impact.
+    <strong>Velox Overlay</strong> is a Windows desktop translator. It reads text from a selected monitor, translates it, and draws the result in place. Optional local speech captions use WASAPI and Whisper. A native Rust overlay handles capture and rendering; a Tauri settings window manages languages, engines, regions, and hotkeys.
   </p>
 
   <p>
-    <a href="#desktop-control-center">Control Center</a> •
-    <a href="#honest-comparison-with-market-alternatives-paid--open-source">Honest Comparison</a> •
-    <a href="#how-it-works">Architecture</a> •
-    <a href="#measured-performance">Benchmarks</a> •
-    <a href="#quick-start">Quick Start</a> •
-    <a href="#current-limitations-honest-trade-offs">Limitations</a>
+    <a href="#quick-start">Install or build</a> •
+    <a href="#how-it-works">How it works</a> •
+    <a href="#privacy--network-use">Privacy and network use</a> •
+    <a href="#current-limitations">Limitations</a>
   </p>
 </div>
 
@@ -110,17 +108,16 @@ Benchmarked on a **mid-range 6-core x86-64 desktop CPU with a 4 GB Direct3D 11 G
 
 ---
 
-## Privacy & Security Architecture
+## Privacy & Network Use
 
 - **Zero Telemetry & Zero Analytics:** No crash reporters, no usage beacons, no account sign-in, and no background updater.
-- **100% Local Audio & Screen Capture:** Screen frames stay in local GPU VRAM/RAM and WASAPI loopback audio stays strictly inside local RAM for local Whisper ONNX transcription — **never uploaded anywhere**.
+- **Local capture and transcription:** Screen frames stay on the device. Raw WASAPI audio is processed locally by Whisper and is not uploaded. The resulting transcript is translated using the selected translation mode, so transcript text can leave the device in online modes.
 - **Transparent Network Behavior by Mode:**
-  - **`Ultra-Lite` (Default):** Sends **only** detected text strings (never screenshots or audio) over HTTPS to Google Translate's public endpoint (`translate.googleapis.com`) via batched keep-alive requests; repeated lines resolve locally from the `xxh3_64` cache with zero network traffic.
-  - **`Offline` (`--mode offline`) & `BYOK Ollama`:** **100% local, zero outbound network traffic** once model weights are downloaded.
-  - **`BYOK` (DeepL / Gemini / OpenAI):** Sends detected text + rolling context directly to your chosen provider using your own key stored locally in `%LOCALAPPDATA%\velox-overlay\secrets.json` (write-only; never echoed back over IPC).
-- **Hardened Tauri v2 Shell & WebView2 Memory Hygiene:** Strict Content Security Policy (`default-src 'self'; object-src 'none'`), `withGlobalTauri: false`, typed input-validated IPC commands, and least-privilege capabilities (`core:default` only). Closing Settings to tray **destroys WebView2** completely while keeping the native Rust overlay running; clicking the tray icon recreates the UI on demand.
-- **SHA-256 Verified Atomic Asset Downloads:** Every downloaded ONNX model writes to a temporary `.part` file and verifies **streaming SHA-256** (pinned digests for Offline NMT and Whisper-Tiny ONNX, plus Hugging Face LFS `X-Linked-Etag` SHA-256 for PP-OCRv5 & MangaOCR) before atomic rename into `%LOCALAPPDATA%\velox-overlay\`.
-- **Clean OPSEC-Stripped Release Binaries:** Release `.exe` builds strip CodeView/RSDS `.pdb` debug directories (`/DEBUG:NONE`) and remap compiler source/registry paths (`--remap-path-prefix`) with automated post-build verification in CI and `scripts/build_release_clean.ps1` so zero local host paths or usernames leak into binaries.
+  - **`Ultra-Lite` (Default):** Sends detected text and speech transcripts over HTTPS to Google Translate at `translate.googleapis.com`; screenshots and raw audio are not sent. Cached translations avoid repeat requests.
+  - **`Offline`:** The bundled ONNX translator supports **English → Turkish only**. Unsupported pairs and missing models stop with an error; the app does not silently switch to an online translator. Model downloads require a network connection.
+  - **`BYOK`:** Sends text and rolling context to the configured provider. API keys are stored in `%LOCALAPPDATA%\velox-overlay\secrets.json` as a local JSON file; the app does not encrypt this file, and the UI never reads the plaintext key back over IPC. The default Ollama endpoint is local, but a custom endpoint may be remote.
+- **Desktop shell:** The Tauri window uses a Content Security Policy, `withGlobalTauri: false`, and the `core:default` capability set. Closing Settings while the overlay runs closes the WebView window; the tray can recreate it.
+- **Model downloads:** Files are downloaded to temporary `.part` files and checked against pinned SHA-256 digests or a Hugging Face SHA-256 LFS header when available, plus a minimum size, before use.
 
 ---
 
@@ -162,19 +159,16 @@ Settings changed in the Desktop Control Center are automatically saved to `%LOCA
 
 ### 1. Download Prebuilt Windows Installer or Portable Binary (No Rust Required)
 
-Download the latest SHA-256 checksum-verified Windows release (**NSIS Setup `.exe` / `.msi` installer**, portable `velox-desktop-windows-x64.exe` GUI, standalone `velox-overlay-cli-windows-x64.exe`, and `SHA256SUMS.txt`) directly from **[GitHub Releases](../../releases)** and run immediately—no Rust or Node.js required.
+Download the Windows installer (`.exe` or `.msi`), portable desktop app, or CLI from [GitHub Releases](https://github.com/ByGh00st/velox-overlay/releases/latest). The release includes `SHA256SUMS.txt`; Rust and Node.js are not required to run a prebuilt binary.
 
 ### 2. Or Build from Source (Windows 10 2004+ / Windows 11, Rust 2024, Node 20+)
 
 ```powershell
-# 1. Build the Tauri v2 React + TypeScript frontend
-npm --prefix ui install
-npm --prefix ui run build
-
-# 2. Build both the Desktop UI and ultra-lightweight CLI binary (OPSEC-stripped & verified)
+# Build the frontend, desktop app, and CLI for release
 .\scripts\build_release_clean.ps1
-# (Or standard: cargo build --release --workspace)
 ```
+
+The script builds the frontend itself, so no separate `npm install` or frontend build step is needed. GitHub Actions uses a Windows runner to build the CLI, desktop app, installers, and checksums. A push to `main` also publishes or updates the release tag derived from the version in `Cargo.toml`; pull requests run the build and test workflow without publishing a release.
 
 ### 3. (Recommended) Install Windows OCR Language Packs
 
@@ -230,7 +224,7 @@ All defaults use conflict-free **`Ctrl + Alt + Key`** combinations (avoiding NVI
 
 ---
 
-## Current Limitations (Honest Trade-Offs)
+## Current Limitations
 
 - **Exclusive Fullscreen Games & Hardware-DRM Video:** True exclusive fullscreen (non-borderless) games and hardware-DRM streams (Widevine L1 / PlayReady) block standard Windows desktop capture by OS design. Switch games to **Borderless Windowed** mode for seamless `HWND_TOPMOST` overlay translation — or use **Live System Audio Captions (`Ctrl + Alt + A`)** which captures audio via WASAPI independently of video DRM.
 - **Stylized Fonts & OCR Speed Trade-Off:** Default **WinRT OCR** is the fastest (~11–15 ms, 0 MB extra RAM) for UI, web, PDFs, and crisp subtitles. For stylized game fonts, vertical Japanese manga, or dense furigana, switch to the built-in **PaddleOCR PP-OCRv5 ONNX** or **MangaOCR ViT+BERT ONNX** backends inside *Languages & OCR (Diller & OCR)* (higher CPU latency and one-time model download).

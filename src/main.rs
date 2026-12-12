@@ -3,6 +3,7 @@ use std::time::Instant;
 use tracing_subscriber::EnvFilter;
 use velox_overlay::app::run_overlay_app;
 use velox_overlay::config::{AppConfig, TranslatorMode};
+use velox_overlay::lang::is_offline_pair_supported;
 use velox_overlay::ocr::OcrBackend;
 use velox_overlay::ocr::winrt::WinRtOcrBackend;
 use velox_overlay::translate::Translator;
@@ -147,6 +148,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 TranslatorMode::Offline => {
+                    if !is_offline_pair_supported(&cfg.source_lang, &cfg.target_lang) {
+                        return Err(format!(
+                            "Offline translation supports English -> Turkish only; selected pair is {} -> {}.",
+                            cfg.source_lang, cfg.target_lang
+                        )
+                        .into());
+                    }
                     let t_load = Instant::now();
                     let translator = MarianOnnxTranslator::load(
                         &cfg.model_dir,

@@ -123,9 +123,17 @@ impl OverlayController {
     }
 
     pub fn update_config(&self, mut next: AppConfig) -> Result<AppConfig, AppError> {
+        let previous_monitor = self.config.read().monitor_index;
+        let was_running = self.running.load(Ordering::Acquire);
+        let was_visible = self.visible.load(Ordering::Acquire);
+        let was_paused = self.paused.load(Ordering::Acquire);
+        if next.monitor_index != previous_monitor {
+            // A selected region uses monitor-local coordinates; it cannot be reused safely
+            // after switching to a different display.
+            next.capture_region = None;
+        }
         next.sanitize();
         next.save()?;
-        let was_running = self.running.load(Ordering::Acquire);
         *self.active_region.write() = next.capture_region.map(CaptureRegion::to_rect_f);
         self.subtitle_mode
             .store(next.subtitle_mode, Ordering::Release);
@@ -135,12 +143,16 @@ impl OverlayController {
 
         if was_running {
             self.stop();
-            self.start()?;
+            self.start_with_state(was_visible, was_paused)?;
         }
         Ok(next)
     }
 
     pub fn start(&self) -> Result<(), AppError> {
+        self.start_with_state(true, false)
+    }
+
+    fn start_with_state(&self, visible: bool, paused: bool) -> Result<(), AppError> {
         let mut slot = self.engine_thread.lock();
         if self.running.load(Ordering::Acquire) && slot.is_some() {
             return Ok(());
@@ -152,8 +164,8 @@ impl OverlayController {
 
         let cfg = self.config.read().clone();
         self.running.store(true, Ordering::Release);
-        self.visible.store(true, Ordering::Release);
-        self.paused.store(false, Ordering::Release);
+        self.visible.store(visible, Ordering::Release);
+        self.paused.store(paused, Ordering::Release);
         self.subtitle_mode
             .store(cfg.subtitle_mode, Ordering::Release);
         self.audio_caption_mode
@@ -186,7 +198,10 @@ impl OverlayController {
                 }
                 running_flag.store(false, Ordering::Release);
             })
-            .map_err(|e| AppError::Config(format!("failed to spawn engine host: {e}")))?;
+            .map_err(|e| {
+                self.running.store(false, Ordering::Release);
+                AppError::Config(format!("failed to spawn engine host: {e}"))
+            })?;
 
         *slot = Some(handle);
         Ok(())
@@ -269,39 +284,47 @@ impl OverlayController {
         let src = source_override.unwrap_or(&cfg.source_lang);
         let dst = target_override.unwrap_or(&cfg.target_lang);
 
-        let use_offline = cfg.translator_mode == TranslatorMode::Offline
-            && is_offline_pair_supported(src, dst);
-
         let t0 = Instant::now();
-        let (translated, engine) = if use_offline {
-            let local = MarianOnnxTranslator::load(
-                &cfg.model_dir,
-                cfg.auto_download_model,
-                cfg.nmt_intra_threads,
-                cfg.max_decode_tokens,
-            )?;
-            let out = local.translate_one(text)?;
-            let label = local.model_name().to_string();
-            local.unload_now();
-            (out, label)
-        } else if cfg.translator_mode == TranslatorMode::Byok {
-            let key = ByokSecretStore::get_key(cfg.byok_provider);
-            let byok = ContextAwareByokTranslator::new(
-                cfg.byok_provider,
-                key,
-                cfg.byok_endpoint.clone(),
-                cfg.byok_model.clone(),
-                src.to_string(),
-                dst.to_string(),
-                cfg.manga_mode,
-                cfg.byok_context_window,
-            )?;
-            let out = byok.translate_one(text)?;
-            (out, byok.model_name().to_string())
-        } else {
-            let lite = UltraLiteTranslator::new(src, dst);
-            let out = lite.translate_one(text)?;
-            (out, lite.model_name().to_string())
+        let (translated, engine) = match cfg.translator_mode {
+            TranslatorMode::Offline => {
+                if !is_offline_pair_supported(src, dst) {
+                    return Err(AppError::Translate(crate::error::TranslateError::ModelMissing(
+                        format!(
+                            "Offline translation supports English → Turkish; selected pair is {src} → {dst}. No text was sent to an online service."
+                        ),
+                    )));
+                }
+                let local = MarianOnnxTranslator::load(
+                    &cfg.model_dir,
+                    cfg.auto_download_model,
+                    cfg.nmt_intra_threads,
+                    cfg.max_decode_tokens,
+                )?;
+                let out = local.translate_one(text)?;
+                let label = local.model_name().to_string();
+                local.unload_now();
+                (out, label)
+            }
+            TranslatorMode::Byok => {
+                let key = ByokSecretStore::get_key(cfg.byok_provider);
+                let byok = ContextAwareByokTranslator::new(
+                    cfg.byok_provider,
+                    key,
+                    cfg.byok_endpoint.clone(),
+                    cfg.byok_model.clone(),
+                    src.to_string(),
+                    dst.to_string(),
+                    cfg.manga_mode,
+                    cfg.byok_context_window,
+                )?;
+                let out = byok.translate_one(text)?;
+                (out, byok.model_name().to_string())
+            }
+            TranslatorMode::UltraLite => {
+                let lite = UltraLiteTranslator::new(src, dst);
+                let out = lite.translate_one(text)?;
+                (out, lite.model_name().to_string())
+            }
         };
 
         Ok(PreviewTranslationDto {
@@ -355,27 +378,31 @@ impl OverlayController {
         let selected = select_screen_region(mon_idx)?;
         let region = selected.map(CaptureRegion::from_rect_f);
         if region.is_some() {
-            *self.active_region.write() = selected;
             let mut cfg = self.config.read().clone();
             cfg.capture_region = region;
-            let _ = cfg.save();
+            cfg.save()?;
             *self.config.write() = cfg;
+            *self.active_region.write() = selected;
             self.force_rescan.store(true, Ordering::Release);
         }
         Ok(region)
     }
 
     pub fn clear_region(&self) -> Result<AppConfig, AppError> {
-        *self.active_region.write() = None;
         let mut cfg = self.config.read().clone();
         cfg.capture_region = None;
         cfg.save()?;
         *self.config.write() = cfg.clone();
+        *self.active_region.write() = None;
         self.force_rescan.store(true, Ordering::Release);
         Ok(cfg)
     }
 
-    pub fn save_byok_key(&self, provider: ByokProvider, api_key: &str) -> Result<ByokKeyStatus, AppError> {
+    pub fn save_byok_key(
+        &self,
+        provider: ByokProvider,
+        api_key: &str,
+    ) -> Result<ByokKeyStatus, AppError> {
         ByokSecretStore::save_key(provider, api_key)?;
         Ok(ByokSecretStore::status(provider))
     }

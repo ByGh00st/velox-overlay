@@ -26,7 +26,7 @@ use crate::capture::monitors::monitor_rect_for_index;
 use crate::capture::tracker::{ScanDecision, ScrollTracker};
 use crate::capture::win_event::WinEventMotionMonitor;
 use crate::config::{AppConfig, OcrEngineMode, TranslatorMode};
-use crate::error::AppError;
+use crate::error::{AppError, TranslateError};
 use crate::hotkeys::parse_hotkey_string;
 use crate::lang::{
     dwrite_locale_for_target, is_offline_pair_supported, is_rtl_language, recommended_ocr_tag,
@@ -59,6 +59,21 @@ struct ScanJob {
 struct ScanResult {
     roi: Option<RectF>,
     blocks: Vec<TrackedBlock>,
+}
+
+struct DisabledTranslator {
+    label: &'static str,
+    reason: String,
+}
+
+impl Translator for DisabledTranslator {
+    fn model_name(&self) -> &str {
+        self.label
+    }
+
+    fn translate_one(&self, _text: &str) -> Result<String, TranslateError> {
+        Err(TranslateError::ModelMissing(self.reason.clone()))
+    }
 }
 
 pub struct OverlayControlSignals {
@@ -856,48 +871,68 @@ fn ocr_nmt_worker_loop(
     };
     *active_ocr_lang.write() = ocr.language_tag().to_string();
 
-    let use_offline = cfg.translator_mode == TranslatorMode::Offline
-        && is_offline_pair_supported(&cfg.source_lang, &cfg.target_lang);
-
-    let offline_translator: Option<Arc<MarianOnnxTranslator>> = if use_offline {
-        match MarianOnnxTranslator::load(
-            &cfg.model_dir,
-            cfg.auto_download_model,
-            cfg.nmt_intra_threads,
-            cfg.max_decode_tokens,
-        ) {
-            Ok(t) => Some(Arc::new(t)),
-            Err(err) => {
-                tracing::error!(error = %err, "ONNX offline translator init failed; falling back to Ultra-Lite mode");
-                None
+    let mut offline_translator: Option<Arc<MarianOnnxTranslator>> = None;
+    let active_backend: Arc<dyn Translator> = match cfg.translator_mode {
+        TranslatorMode::Offline => {
+            if !is_offline_pair_supported(&cfg.source_lang, &cfg.target_lang) {
+                let reason = format!(
+                    "Offline translation supports English → Turkish; selected pair is {} → {}. No text was sent to an online service.",
+                    cfg.source_lang, cfg.target_lang
+                );
+                tracing::warn!(%reason, "offline translation pair is unsupported");
+                Arc::new(DisabledTranslator {
+                    label: "offline pair unsupported",
+                    reason,
+                })
+            } else {
+                match MarianOnnxTranslator::load(
+                    &cfg.model_dir,
+                    cfg.auto_download_model,
+                    cfg.nmt_intra_threads,
+                    cfg.max_decode_tokens,
+                ) {
+                    Ok(local) => {
+                        let local = Arc::new(local);
+                        offline_translator = Some(Arc::clone(&local));
+                        local
+                    }
+                    Err(err) => {
+                        let reason = format!("Offline translation is unavailable: {err}");
+                        tracing::error!(%err, "offline translator initialization failed");
+                        Arc::new(DisabledTranslator {
+                            label: "offline model unavailable",
+                            reason,
+                        })
+                    }
+                }
             }
         }
-    } else {
-        None
-    };
-
-    let active_backend: Arc<dyn Translator> = if let Some(ref local) = offline_translator {
-        Arc::clone(local) as Arc<dyn Translator>
-    } else if cfg.translator_mode == TranslatorMode::Byok {
-        let key = ByokSecretStore::get_key(cfg.byok_provider);
-        match ContextAwareByokTranslator::new(
-            cfg.byok_provider,
-            key,
-            cfg.byok_endpoint.clone(),
-            cfg.byok_model.clone(),
-            cfg.source_lang.clone(),
-            cfg.target_lang.clone(),
-            cfg.manga_mode,
-            cfg.byok_context_window,
-        ) {
-            Ok(byok) => Arc::new(byok),
-            Err(err) => {
-                tracing::warn!(error = %err, "BYOK translator unavailable; falling back to Ultra-Lite");
-                Arc::new(UltraLiteTranslator::new(&cfg.source_lang, &cfg.target_lang))
+        TranslatorMode::Byok => {
+            let key = ByokSecretStore::get_key(cfg.byok_provider);
+            match ContextAwareByokTranslator::new(
+                cfg.byok_provider,
+                key,
+                cfg.byok_endpoint.clone(),
+                cfg.byok_model.clone(),
+                cfg.source_lang.clone(),
+                cfg.target_lang.clone(),
+                cfg.manga_mode,
+                cfg.byok_context_window,
+            ) {
+                Ok(byok) => Arc::new(byok),
+                Err(err) => {
+                    let reason = format!("Selected BYOK translator is unavailable: {err}");
+                    tracing::warn!(%err, "BYOK translator initialization failed");
+                    Arc::new(DisabledTranslator {
+                        label: "BYOK translator unavailable",
+                        reason,
+                    })
+                }
             }
         }
-    } else {
-        Arc::new(UltraLiteTranslator::new(&cfg.source_lang, &cfg.target_lang))
+        TranslatorMode::UltraLite => {
+            Arc::new(UltraLiteTranslator::new(&cfg.source_lang, &cfg.target_lang))
+        }
     };
     *active_engine.write() = active_backend.model_name().to_string();
 

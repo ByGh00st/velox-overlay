@@ -169,6 +169,57 @@ impl WhisperOnnxRecognizer {
         false
     }
 
+    /// Runs Whisper's initial decoder step without a language hint. Its next token is the
+    /// model-selected language token, which is then used in the transcription prompt.
+    fn detect_language_token(
+        sessions: &mut ActiveWhisperSessions,
+        enc_hidden: &ArrayD<f32>,
+    ) -> Result<i64, AppError> {
+        let prompt_ids = Array2::from_shape_vec((1, 1), vec![START_OF_TRANSCRIPT])
+            .map_err(|e| AppError::Config(e.to_string()))?;
+        let empty_kv = Array4::<f32>::zeros((1, NUM_HEADS, 0, HEAD_DIM));
+        let use_cache_false = Array1::from_vec(vec![false]);
+        let mut feed: Vec<(Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
+            Vec::with_capacity(3 + DECODER_LAYERS * 4);
+        feed.push((
+            Cow::Borrowed("input_ids"),
+            TensorRef::from_array_view(prompt_ids.view())
+                .map_err(|e| AppError::Config(e.to_string()))?
+                .into(),
+        ));
+        feed.push((
+            Cow::Borrowed("encoder_hidden_states"),
+            TensorRef::from_array_view(enc_hidden.view())
+                .map_err(|e| AppError::Config(e.to_string()))?
+                .into(),
+        ));
+        feed.push((
+            Cow::Borrowed("use_cache_branch"),
+            TensorRef::from_array_view(use_cache_false.view())
+                .map_err(|e| AppError::Config(e.to_string()))?
+                .into(),
+        ));
+        for layer in 0..DECODER_LAYERS {
+            for kind in ["decoder.key", "decoder.value", "encoder.key", "encoder.value"] {
+                feed.push((
+                    Cow::Owned(format!("past_key_values.{layer}.{kind}")),
+                    TensorRef::from_array_view(empty_kv.view())
+                        .map_err(|e| AppError::Config(e.to_string()))?
+                        .into(),
+                ));
+            }
+        }
+
+        let out = sessions
+            .decoder_merged
+            .run(feed)
+            .map_err(|e| AppError::Config(format!("Whisper language detection failed: {e}")))?;
+        let logits = out["logits"]
+            .try_extract_array::<f32>()
+            .map_err(|e| AppError::Config(e.to_string()))?;
+        argmax_last_token(&logits)
+    }
+
     /// Transcribes a 16 kHz mono f32 speech utterance into clean text in `source_lang`.
     pub fn transcribe_16k(&self, pcm_16k: &[f32], source_lang: &str) -> Result<String, AppError> {
         if pcm_16k.len() < 4_000 {
@@ -203,7 +254,11 @@ impl WhisperOnnxRecognizer {
         };
 
         // 2. Decoder prompt: `[<|startoftranscript|>, <|lang|>, <|transcribe|>, <|notimestamps|>]`.
-        let lang_tok = whisper_lang_token_id(source_lang);
+        let lang_tok = if source_lang.eq_ignore_ascii_case("auto") {
+            Self::detect_language_token(sessions, &enc_hidden)?
+        } else {
+            whisper_lang_token_id(source_lang)
+        };
         let prompt_ids = Array2::from_shape_vec(
             (1, 4),
             vec![

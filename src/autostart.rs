@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::w;
 
@@ -21,7 +21,15 @@ pub fn is_autostart_enabled() -> bool {
     let mut hkey = HKEY::default();
     // SAFETY: Standard read-only registry open on `HKCU\...\Run`; handle closed before return.
     unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_QUERY_VALUE, &mut hkey).is_err() {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
             return false;
         }
         let exists = RegQueryValueExW(hkey, VALUE_NAME, None, None, None, None).is_ok();
@@ -32,19 +40,30 @@ pub fn is_autostart_enabled() -> bool {
 
 /// Enables or disables automatic launch on Windows sign-in (`HKCU\...\Run`, no Admin required).
 pub fn set_autostart_enabled(enabled: bool) -> Result<bool, AppError> {
+    let command = if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| AppError::Config(format!("failed to resolve current exe path: {e}")))?;
+        format_autostart_command(&exe)
+    } else {
+        String::new()
+    };
+
     let mut hkey = HKEY::default();
     // SAFETY: Opens current user's Run key with `KEY_SET_VALUE`; closed deterministically below.
     unsafe {
-        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_SET_VALUE, &mut hkey)
-            .ok()
-            .map_err(|e| AppError::Config(format!("failed to open Startup registry key: {e}")))?;
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .ok()
+        .map_err(|e| AppError::Config(format!("failed to open Startup registry key: {e}")))?;
     }
 
     let result = if enabled {
-        let exe = std::env::current_exe()
-            .map_err(|e| AppError::Config(format!("failed to resolve current exe path: {e}")))?;
-        let cmd = format_autostart_command(&exe);
-        let mut wide: Vec<u16> = cmd.encode_utf16().collect();
+        let mut wide: Vec<u16> = command.encode_utf16().collect();
         wide.push(0);
         let byte_len = wide.len() * std::mem::size_of::<u16>();
         // SAFETY: `wide` is NUL-terminated UTF-16 and `bytes` borrows it for `RegSetValueExW`.

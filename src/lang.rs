@@ -291,7 +291,7 @@ pub fn recommended_ocr_tag(source_lang: &str, preferred_fallback: &str) -> Strin
 /// this language pair. Non-EN->TR pairs automatically use the Ultra-Lite multi-language engine.
 pub fn is_offline_pair_supported(source_lang: &str, target_lang: &str) -> bool {
     target_lang.eq_ignore_ascii_case("tr")
-        && (source_lang.eq_ignore_ascii_case("en") || source_lang.eq_ignore_ascii_case("auto"))
+        && source_lang.eq_ignore_ascii_case("en")
 }
 
 /// Classifies the dominant script of a character for multi-language text filtering.

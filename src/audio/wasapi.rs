@@ -22,6 +22,8 @@ const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
+/// Standard `KSDATAFORMAT_SUBTYPE_PCM` GUID `{00000001-0000-0010-8000-00AA00389B71}`.
+const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 /// Standard `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` GUID `{00000003-0000-0010-8000-00AA00389B71}`.
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
@@ -29,6 +31,7 @@ const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa0
 enum SampleFormat {
     Float32,
     Int16,
+    Int32,
 }
 
 /// Lightweight RMS-energy Voice Activity Detector (VAD) that segments continuous 16 kHz mono
@@ -83,6 +86,12 @@ impl VadChunker {
             }
         }
         None
+    }
+
+    fn reset(&mut self) {
+        self.buffer.clear();
+        self.in_speech = false;
+        self.trailing_silence_samples = 0;
     }
 
     fn take_if_valid(&mut self) -> Option<Vec<f32>> {
@@ -167,6 +176,14 @@ fn capture_loop_inner(
         );
         CoTaskMemFree(Some(mix_ptr.cast()));
         init_res.map_err(|e| AppError::Config(format!("WASAPI loopback init failed: {e}")))?;
+        let format_tag = wf.wFormatTag;
+        let bits_per_sample = wf.wBitsPerSample;
+        let sample_fmt = sample_fmt.ok_or_else(|| {
+            AppError::Config(format!(
+                "unsupported WASAPI format: tag={}, bits_per_sample={}",
+                format_tag, bits_per_sample
+            ))
+        })?;
 
         let capture_client: IAudioCaptureClient = audio_client
             .GetService()
@@ -189,9 +206,11 @@ fn capture_loop_inner(
     let mut f32_scratch: Vec<f32> = Vec::with_capacity(4096);
 
     while running.load(Ordering::Acquire) {
-        if !active.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(80));
-            continue;
+        let is_active = active.load(Ordering::Acquire);
+        if !is_active {
+            // Keep the loopback buffer drained while captions are disabled so re-enabling
+            // captions cannot replay stale audio or leave WASAPI packets outstanding.
+            vad.reset();
         }
 
         // SAFETY: Drains available WASAPI loopback packets cleanly with matched `ReleaseBuffer`.
@@ -215,6 +234,11 @@ fn capture_loop_inner(
                     break;
                 }
 
+                if !is_active {
+                    let _ = capture_client.ReleaseBuffer(num_frames);
+                    continue;
+                }
+
                 let total_samples = (num_frames as usize) * channels;
                 f32_scratch.clear();
                 if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
@@ -230,6 +254,13 @@ fn capture_loop_inner(
                             let src =
                                 std::slice::from_raw_parts(data_ptr as *const i16, total_samples);
                             f32_scratch.extend(src.iter().map(|&s| f32::from(s) / 32768.0));
+                        }
+                        SampleFormat::Int32 => {
+                            let src =
+                                std::slice::from_raw_parts(data_ptr as *const i32, total_samples);
+                            f32_scratch.extend(
+                                src.iter().map(|&s| (s as f64 / 2_147_483_648.0) as f32),
+                            );
                         }
                     }
                 }
@@ -253,26 +284,37 @@ fn capture_loop_inner(
     Ok(())
 }
 
-/// Inspects `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` to determine float32 vs int16 PCM layout.
-unsafe fn detect_sample_format(mix_ptr: *const WAVEFORMATEX, wf: &WAVEFORMATEX) -> SampleFormat {
-    if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
-        return SampleFormat::Float32;
+/// Inspects `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` and rejects layouts this reader cannot decode.
+unsafe fn detect_sample_format(
+    mix_ptr: *const WAVEFORMATEX,
+    wf: &WAVEFORMATEX,
+) -> Option<SampleFormat> {
+    if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT && wf.wBitsPerSample == 32 {
+        return Some(SampleFormat::Float32);
     }
-    if wf.wFormatTag == WAVE_FORMAT_PCM && wf.wBitsPerSample == 16 {
-        return SampleFormat::Int16;
+    if wf.wFormatTag == WAVE_FORMAT_PCM {
+        return match wf.wBitsPerSample {
+            16 => Some(SampleFormat::Int16),
+            32 => Some(SampleFormat::Int32),
+            _ => None,
+        };
     }
     if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf.cbSize >= 22 {
         // SAFETY: `cbSize >= 22` guarantees `mix_ptr` points to a full `WAVEFORMATEXTENSIBLE`.
         let ext = unsafe { &*(mix_ptr as *const WAVEFORMATEXTENSIBLE) };
         let sub_format = ext.SubFormat;
-        if sub_format == SUBTYPE_IEEE_FLOAT {
-            return SampleFormat::Float32;
+        if sub_format == SUBTYPE_IEEE_FLOAT && wf.wBitsPerSample == 32 {
+            return Some(SampleFormat::Float32);
         }
-        if wf.wBitsPerSample == 16 {
-            return SampleFormat::Int16;
+        if sub_format == SUBTYPE_PCM {
+            return match wf.wBitsPerSample {
+                16 => Some(SampleFormat::Int16),
+                32 => Some(SampleFormat::Int32),
+                _ => None,
+            };
         }
     }
-    SampleFormat::Float32
+    None
 }
 
 #[cfg(test)]
