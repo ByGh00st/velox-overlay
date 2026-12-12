@@ -357,6 +357,122 @@ body,
   gap: 12px;
 }
 
+.language-mode-note {
+  margin: -4px 0 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.language-mode-warning {
+  margin: 0 0 14px;
+}
+
+.language-mode-warning > span {
+  flex: 1;
+}
+
+.language-picker {
+  position: relative;
+  width: 100%;
+}
+
+.language-picker-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 40px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.language-picker-trigger > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.language-picker-menu {
+  position: absolute;
+  z-index: 100;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32);
+}
+
+.language-picker-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+}
+
+.language-picker-search:focus-within {
+  border-color: var(--accent);
+}
+
+.language-picker-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+}
+
+.language-picker-options {
+  max-height: min(320px, 38vh);
+  margin-top: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.language-picker-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.language-picker-option:hover,
+.language-picker-option:focus-visible {
+  outline: none;
+  background: var(--accent-soft);
+}
+
+.language-picker-option.selected {
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.language-picker-empty {
+  padding: 12px 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 .field-label {
   display: block;
   margin-bottom: 6px;

@@ -2,6 +2,12 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [0.5.4] - 2026-12-13
+
+### Added
+- Add a searchable, scrollable target-language picker for all supported target languages.
+- Explain online vs. offline language support and offer an explicit switch to Ultra-Lite when the selected pair is unsupported offline.
+
 ## [0.5.3] - 2026-12-13
 
 ### Fixed

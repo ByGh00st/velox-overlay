@@ -30,6 +30,7 @@ import {
   Sun,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { LanguagePicker } from "./components/LanguagePicker";
 import { getUiStrings, QUICK_TARGET_CODES, type UiLang } from "./i18n";
 import { veloxApi } from "./lib/ipc";
 import type {
@@ -722,7 +723,7 @@ export default function App() {
             <span>{theme === "light" ? t.themeDark : t.themeLight}</span>
           </button>
 
-          <div className="sidebar-version">v0.5.3 • Rust + DComp</div>
+          <div className="sidebar-version">v0.5.4 • Rust + DComp</div>
         </div>
       </aside>
 
@@ -967,10 +968,21 @@ export default function App() {
             <section className="card">
               <h2 className="card-title">
                 <span>{t.langPairTitle}</span>
-                {config.translator_mode === "offline" && !status.offline_pair_supported && (
-                  <span className="badge badge-warning">{t.offlinePairWarn}</span>
-                )}
               </h2>
+              <p className="language-mode-note">{t.translationModesNote}</p>
+              {config.translator_mode === "offline" && !status.offline_pair_supported && (
+                <div className="alert alert-info language-mode-warning" role="status">
+                  <Info size={15} />
+                  <span>{t.offlinePairWarn}</span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setTranslatorMode("ultra_lite")}
+                  >
+                    {t.switchToOnline}
+                  </button>
+                </div>
+              )}
 
               <div className="lang-pair-grid">
                 <div>
@@ -1008,20 +1020,17 @@ export default function App() {
                   <label className="field-label" htmlFor="target-lang">
                     {t.targetLangLabel}
                   </label>
-                  <select
+                  <LanguagePicker
                     id="target-lang"
-                    className="select-input"
                     value={config.target_lang}
-                    onChange={(e) =>
-                      void persistConfig({ ...config, target_lang: e.target.value })
+                    languages={targetLanguages}
+                    uiLang={uiLang}
+                    searchPlaceholder={t.searchLangPlaceholder}
+                    noResultsLabel={t.noLanguageResults}
+                    onSelect={(code) =>
+                      void persistConfig({ ...config, target_lang: code })
                     }
-                  >
-                    {targetLanguages.map((lang) => (
-                      <option key={lang.code} value={lang.code}>
-                        {uiLang === "en" ? lang.name_en : lang.name_tr} ({lang.native_name})
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
               </div>
 

@@ -29,6 +29,9 @@ export interface UiStrings {
   btnStop: string;
   langPairTitle: string;
   offlinePairWarn: string;
+  translationModesNote: string;
+  switchToOnline: string;
+  noLanguageResults: string;
   sourceLangLabel: string;
   targetLangLabel: string;
   swapLangTitle: string;
@@ -194,7 +197,10 @@ const TR: UiStrings = {
   btnStart: "Canlı Çeviriyi Başlat",
   btnStop: "Durdur",
   langPairTitle: "Dil Çifti (20 Dil — İstediğiniz Hedef Dili Seçin)",
-  offlinePairWarn: "Yerel ONNX yalnızca EN → TR içindir; desteklenmeyen çiftlerde çeviri yapılmaz ve metin çevrimiçi gönderilmez.",
+  offlinePairWarn: "Çevrimdışı motor yalnızca İngilizce → Türkçe destekler. Seçtiğiniz dil için internetli çeviriye geçebilirsiniz.",
+  translationModesNote: "Ultra-Lite internet bağlantısıyla 20 dili çevirir. Çevrimdışı ONNX yalnızca İngilizce → Türkçe çalışır. Hedef dili aşağıdan arayıp seçin.",
+  switchToOnline: "İnternetli çeviriye geç",
+  noLanguageResults: "Eşleşen dil bulunamadı.",
   sourceLangLabel: "Kaynak Dil (Ekrandaki Dil)",
   targetLangLabel: "Hedef Dil (Çevrilecek Dil)",
   swapLangTitle: "Kaynak ve hedef dili yer değiştir",
@@ -378,7 +384,10 @@ const EN: UiStrings = {
   btnStart: "Start Live Overlay",
   btnStop: "Stop",
   langPairTitle: "Language Pair (20 Languages — Pick Any Target Language)",
-  offlinePairWarn: "Local ONNX supports EN → TR only. Unsupported pairs are not translated or sent online.",
+  offlinePairWarn: "Offline mode only supports English → Turkish. You can switch to online translation for this language pair.",
+  translationModesNote: "Ultra-Lite translates 20 languages with an internet connection. Offline ONNX supports English → Turkish only. Search or scroll below to choose a target language.",
+  switchToOnline: "Switch to online translation",
+  noLanguageResults: "No matching language found.",
   sourceLangLabel: "Source Language (On Screen)",
   targetLangLabel: "Target Language (Translate Into)",
   swapLangTitle: "Swap source and target languages",
