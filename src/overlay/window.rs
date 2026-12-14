@@ -1,15 +1,15 @@
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HTTRANSPARENT,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-    WM_DESTROY, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
+    RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
@@ -60,13 +60,12 @@ impl OverlayWindow {
         }
 
         // Extended styles:
-        // - `WS_EX_NOREDIRECTIONBITMAP`: skips GDI redirection surface (zero-copy DirectComposition)
         // - `WS_EX_LAYERED | WS_EX_TRANSPARENT`: REQUIRED pair on Windows 10/11 for true kernel-level
-        //   mouse click-through (without `WS_EX_LAYERED`, `WS_EX_TRANSPARENT` swallows all clicks!)
+        //   mouse click-through. `SetLayeredWindowAttributes(..., 255, LWA_ALPHA)` MUST be called
+        //   immediately after creation; otherwise Windows leaves layered windows at alpha=0 (invisible)!
         // - `WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`: never steals focus, stays above
         //   borderless fullscreen windows, and stays hidden from Alt+Tab.
-        let ex_style = WS_EX_NOREDIRECTIONBITMAP
-            | WS_EX_LAYERED
+        let ex_style = WS_EX_LAYERED
             | WS_EX_TRANSPARENT
             | WS_EX_TOPMOST
             | WS_EX_NOACTIVATE
@@ -91,10 +90,13 @@ impl OverlayWindow {
             )?
         };
 
-        // CRITICAL INVARIANT: Exclude this overlay HWND from DXGI/WGC capture to prevent
+        // CRITICAL INVARIANT 1: Make the layered window opaque to DWM composition (`alpha = 255`)
+        // so DirectComposition premultiplied-alpha pixels render visibly while staying click-through.
+        // CRITICAL INVARIANT 2: Exclude this overlay HWND from DXGI/WGC capture to prevent
         // self-OCR feedback loops and flicker.
         // SAFETY: `hwnd` is a valid top-level window owned by the current process.
         unsafe {
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
                 .map_err(RenderError::ExcludeFromCaptureFailed)?;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

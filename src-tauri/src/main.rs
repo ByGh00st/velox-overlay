@@ -12,6 +12,7 @@ use tracing_subscriber::EnvFilter;
 use velox_overlay::capture::monitors::MonitorDescriptor;
 use velox_overlay::config::{AppConfig, ByokProvider, CaptureRegion};
 use velox_overlay::controller::{EngineStatusDto, OverlayController, PreviewTranslationDto};
+use velox_overlay::hardware::HardwareProfile;
 use velox_overlay::lang::{
     LanguageInfo, SUPPORTED_LANGUAGES, is_valid_source_lang, is_valid_target_lang,
 };
@@ -216,6 +217,23 @@ async fn download_paddle_ocr(state: State<'_, ManagedController>) -> Result<Stri
 }
 
 #[tauri::command]
+async fn install_language_pack(
+    state: State<'_, ManagedController>,
+    lang_code: String,
+) -> Result<String, String> {
+    if !is_valid_source_lang(&lang_code) {
+        return Err(format!("Geçersiz dil kodu: {lang_code}"));
+    }
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.install_language_pack(&lang_code)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("language pack install join error: {e}"))?
+}
+
+#[tauri::command]
 async fn download_manga_ocr(state: State<'_, ManagedController>) -> Result<String, String> {
     let ctrl = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
@@ -243,6 +261,31 @@ fn set_autostart(state: State<'_, ManagedController>, enabled: bool) -> Result<b
 #[tauri::command]
 fn get_monitors(state: State<'_, ManagedController>) -> Vec<MonitorDescriptor> {
     state.0.list_monitors()
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AutoTuneResultDto {
+    config: AppConfig,
+    profile: HardwareProfile,
+}
+
+#[tauri::command]
+fn get_hardware_profile(state: State<'_, ManagedController>) -> HardwareProfile {
+    state.0.hardware_profile()
+}
+
+#[tauri::command]
+async fn auto_tune_hardware(
+    state: State<'_, ManagedController>,
+) -> Result<AutoTuneResultDto, String> {
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.auto_tune_hardware()
+            .map(|(config, profile)| AutoTuneResultDto { config, profile })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("auto_tune_hardware join error: {e}"))?
 }
 
 #[tauri::command]
@@ -323,6 +366,19 @@ fn show_or_recreate_main_window(app: &AppHandle) {
 }
 
 fn main() {
+    // Install panic hook writing diagnostics to `%LOCALAPPDATA%\velox-overlay\crash.log`
+    // so unexpected worker panics are recorded cleanly instead of disappearing silently.
+    std::panic::set_hook(Box::new(|info| {
+        let log_dir = velox_overlay::config::default_app_data_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        let msg = format!("[velox-panic] {info}\n");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("crash.log"))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+    }));
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -446,10 +502,13 @@ fn main() {
             download_offline_model,
             setup_local_english_to_turkish,
             download_paddle_ocr,
+            install_language_pack,
             download_manga_ocr,
             download_whisper_model,
             set_autostart,
             get_monitors,
+            get_hardware_profile,
+            auto_tune_hardware,
             select_capture_region,
             clear_capture_region,
             get_byok_status,

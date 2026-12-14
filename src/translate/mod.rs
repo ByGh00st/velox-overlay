@@ -40,21 +40,30 @@ impl CachedTranslator {
         }
     }
 
-    pub fn translate_batch_cached(&self, texts: &[String]) -> Result<Vec<String>, TranslateError> {
+    /// Resolves L1 cache hits immediately so caller can paint cached blocks without waiting
+    /// for network/NMT round-trips on the remaining cache misses.
+    pub fn split_cached(&self, texts: &[String]) -> (Vec<Option<String>>, Vec<(usize, String)>) {
         let mut results: Vec<Option<String>> = vec![None; texts.len()];
-        let mut misses_idx: Vec<usize> = Vec::new();
-        let mut misses_src: Vec<String> = Vec::new();
-
+        let mut misses: Vec<(usize, String)> = Vec::new();
         for (i, text) in texts.iter().enumerate() {
             if let Some(hit) = self.cache.get(text) {
                 results[i] = Some(hit);
             } else {
-                misses_idx.push(i);
-                misses_src.push(text.clone());
+                misses.push((i, text.clone()));
             }
         }
+        (results, misses)
+    }
 
-        if !misses_src.is_empty() {
+    /// Translates only the missed items returned by `split_cached`, updates L1 cache and
+    /// telemetry, and returns the complete aligned translation vector.
+    pub fn finish_misses(
+        &self,
+        mut results: Vec<Option<String>>,
+        misses: Vec<(usize, String)>,
+    ) -> Result<Vec<String>, TranslateError> {
+        if !misses.is_empty() {
+            let misses_src: Vec<String> = misses.iter().map(|(_, s)| s.clone()).collect();
             let t0 = Instant::now();
             let translated = self.inner.translate_batch(&misses_src)?;
             let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -62,26 +71,28 @@ impl CachedTranslator {
                 .last_nmt_ms
                 .store(elapsed_ms, std::sync::atomic::Ordering::Relaxed);
 
-            for (idx, (src, tr)) in misses_idx
-                .into_iter()
-                .zip(misses_src.into_iter().zip(translated))
-            {
+            for ((idx, src), tr) in misses.into_iter().zip(translated) {
                 self.cache.insert(&src, tr.clone());
                 results[idx] = Some(tr);
             }
         }
 
-        let (hits, misses) = self.cache.stats();
+        let (hits, miss_count) = self.cache.stats();
         self.telemetry
             .cache_hits
             .store(hits, std::sync::atomic::Ordering::Relaxed);
         self.telemetry
             .cache_misses
-            .store(misses, std::sync::atomic::Ordering::Relaxed);
+            .store(miss_count, std::sync::atomic::Ordering::Relaxed);
 
         Ok(results
             .into_iter()
             .map(|opt| opt.unwrap_or_default())
             .collect())
+    }
+
+    pub fn translate_batch_cached(&self, texts: &[String]) -> Result<Vec<String>, TranslateError> {
+        let (results, misses) = self.split_cached(texts);
+        self.finish_misses(results, misses)
     }
 }

@@ -258,6 +258,13 @@ pub struct TrackedBlock {
     pub bg_color: RgbaColor,
     pub fg_color: RgbaColor,
     pub avg_line_height: f32,
+    /// Precomputed scroll-invariant maximum expansion width relative to `rect.x` against ALL
+    /// detected OCR blocks on screen (`0.0` = compute dynamically from `scene.blocks`).
+    /// Prevents Wave-1 blocks from resizing/re-wrapping when Wave-2 neighbors arrive.
+    pub max_expand_w: f32,
+    /// Precomputed scroll-invariant maximum expansion height relative to `rect.y` against ALL
+    /// detected OCR blocks on screen (`0.0` = compute dynamically from `scene.blocks`).
+    pub max_expand_h: f32,
     pub created_at_ms: u64,
     pub last_seen_ms: u64,
     pub hwnd: isize,
@@ -273,6 +280,10 @@ pub struct OverlayScene {
     pub screen_width: u32,
     pub screen_height: u32,
     pub now_ms: u64,
+    /// Cumulative scroll position baked into `blocks` at publish time so the render thread
+    /// can compute the exact delta `(live_scroll - baked_scroll)` without race-induced drops.
+    pub baked_scroll_x: f32,
+    pub baked_scroll_y: f32,
     pub blocks: Vec<TrackedBlock>,
 }
 
@@ -285,6 +296,8 @@ impl Default for OverlayScene {
             screen_width: 1920,
             screen_height: 1080,
             now_ms: 0,
+            baked_scroll_x: 0.0,
+            baked_scroll_y: 0.0,
             blocks: Vec::new(),
         }
     }

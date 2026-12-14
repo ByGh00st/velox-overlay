@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,35 +9,42 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use parking_lot::{Condvar, Mutex, RwLock};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadInformation, SetThreadPriority,
     THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
     THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, ThreadPowerThrottling,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowRect,
+    IsIconic, IsWindowVisible, WindowFromPoint,
+};
 
 use crate::audio::wasapi::run_wasapi_loopback_capture;
 use crate::audio::whisper_onnx::{WhisperModelPaths, WhisperOnnxRecognizer};
 use crate::cache::TranslationCache;
 use crate::capture::dxgi::DxgiDuplicator;
 use crate::capture::gpu_flow::GpuFlowEngine;
-use crate::capture::monitors::monitor_rect_for_index;
+use crate::capture::monitors::{
+    monitor_descriptor_for_index, monitor_rect_for_index, monitor_work_area_local,
+};
 use crate::capture::tracker::{ScanDecision, ScrollTracker};
 use crate::capture::win_event::WinEventMotionMonitor;
 use crate::config::{AppConfig, OcrEngineMode, TranslatorMode};
 use crate::error::{AppError, TranslateError};
 use crate::hotkeys::parse_hotkey_string;
 use crate::lang::{
-    dwrite_locale_for_target, is_offline_pair_supported, is_rtl_language, recommended_ocr_tag,
+    dwrite_locale_for_target, is_offline_pair_supported, is_rtl_language,
 };
 use crate::ocr::OcrBackend;
 use crate::ocr::manga_ocr::MangaOcrBackend;
 use crate::ocr::merger::merge_lines_to_blocks_with_options;
 use crate::ocr::onnx_ocr::PaddleOnnxOcrBackend;
-use crate::ocr::winrt::WinRtOcrBackend;
+use crate::ocr::winrt::{WinRtOcrBackend, compute_adaptive_ocr_scale};
 use crate::overlay::region_selector::select_screen_region;
-use crate::overlay::renderer::DirectCompositionRenderer;
+use crate::overlay::renderer::{DirectCompositionRenderer, compute_rect_neighbor_limits};
 use crate::overlay::window::OverlayWindow;
 use crate::translate::byok::{ByokSecretStore, ContextAwareByokTranslator};
 use crate::translate::marian_onnx::MarianOnnxTranslator;
@@ -47,17 +54,38 @@ use crate::types::{
     MotionSource, MotionVector, OverlayScene, RectF, RgbaColor, TelemetryCounters, TrackedBlock,
 };
 
+struct SendDirect3DSurface(IDirect3DSurface);
+
+// SAFETY: WinRT `IDirect3DSurface` created via `CreateDirect3D11SurfaceFromDXGISurface`
+// implements `IAgileObject` (free-threaded) and its backing `ID3D11Device` has
+// `ID3D11Multithread::SetMultithreadProtected(true)` enabled on creation.
+unsafe impl Send for SendDirect3DSurface {}
+
+enum ScanPayload {
+    GpuSurface(SendDirect3DSurface),
+    CpuBgra(Vec<u8>),
+}
+
 struct ScanJob {
     roi: Option<RectF>,
+    scroll_x: f32,
+    scroll_y: f32,
+    abort_epoch: u64,
     offset_x: f32,
     offset_y: f32,
     width: u32,
     height: u32,
-    bgra: Vec<u8>,
+    dpi_scale: f32,
+    is_targeted_roi: bool,
+    payload: ScanPayload,
 }
 
 struct ScanResult {
     roi: Option<RectF>,
+    scroll_x: f32,
+    scroll_y: f32,
+    abort_epoch: u64,
+    is_final_wave: bool,
     blocks: Vec<TrackedBlock>,
 }
 
@@ -223,6 +251,14 @@ pub fn run_overlay_with_signals(
     let (res_tx, res_rx): (Sender<ScanResult>, Receiver<ScanResult>) = bounded(2);
     let (audio_tx, audio_rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = bounded(2);
     let ocr_busy = Arc::new(AtomicBool::new(false));
+    let abort_epoch = Arc::new(AtomicU64::new(0));
+    let gpu_ocr_interop_ok = Arc::new(AtomicBool::new(true));
+    // Live cumulative scroll position `(total_scroll_x, total_scroll_y, seq)` for race-free
+    // zero-redraw DirectComposition hardware scrolling.
+    let scroll_visual_offset = Arc::new(Mutex::new((0.0f32, 0.0f32, 0u64)));
+    // Stationary content-viewport clip rect (below browser tab/address bar, above taskbar)
+    // applied via `IDCompositionRectangleClip` on the parent visual so scrolling boxes never bleed.
+    let viewport_clip_slot: Arc<Mutex<Option<RectF>>> = Arc::new(Mutex::new(None));
 
     // Optional Thread 5: 100% Local WASAPI System Audio Loopback Capture (zero CPU when inactive).
     let wasapi_handle = {
@@ -252,6 +288,9 @@ pub fn run_overlay_with_signals(
         let active_ocr_w = Arc::clone(&active_ocr_lang);
         let active_eng_w = Arc::clone(&active_engine);
         let last_error_w = Arc::clone(&last_error);
+        let abort_epoch_w = Arc::clone(&abort_epoch);
+        let gpu_ocr_ok_w = Arc::clone(&gpu_ocr_interop_ok);
+        let force_rescan_w = Arc::clone(&force_rescan);
         thread::Builder::new()
             .name("velox-ocr-nmt".to_string())
             .spawn(move || {
@@ -263,6 +302,9 @@ pub fn run_overlay_with_signals(
                     audio_slot_w,
                     wake_w,
                     ocr_busy_w,
+                    abort_epoch_w,
+                    gpu_ocr_ok_w,
+                    force_rescan_w,
                     telemetry_w,
                     active_ocr_w,
                     active_eng_w,
@@ -288,9 +330,15 @@ pub fn run_overlay_with_signals(
         let enabled_c = Arc::clone(&enabled);
         let paused_c = Arc::clone(&paused);
         let subtitle_c = Arc::clone(&subtitle_mode);
+        let audio_mode_c = Arc::clone(&audio_caption_mode);
         let force_rescan_c = Arc::clone(&force_rescan);
         let active_region_c = Arc::clone(&active_region);
         let ocr_busy_c = Arc::clone(&ocr_busy);
+        let abort_epoch_c = Arc::clone(&abort_epoch);
+        let gpu_ocr_ok_c = Arc::clone(&gpu_ocr_interop_ok);
+        let excluded_hwnd_c = Arc::clone(&excluded_host_hwnd);
+        let scroll_offset_c = Arc::clone(&scroll_visual_offset);
+        let viewport_clip_c = Arc::clone(&viewport_clip_slot);
         let scene_slot_c = Arc::clone(&scene_slot);
         let render_wake_c = Arc::clone(&render_wake);
         let telemetry_c = Arc::clone(&telemetry);
@@ -303,9 +351,15 @@ pub fn run_overlay_with_signals(
                     enabled_c,
                     paused_c,
                     subtitle_c,
+                    audio_mode_c,
                     force_rescan_c,
                     active_region_c,
                     ocr_busy_c,
+                    abort_epoch_c,
+                    gpu_ocr_ok_c,
+                    excluded_hwnd_c,
+                    scroll_offset_c,
+                    viewport_clip_c,
                     scene_slot_c,
                     render_wake_c,
                     telemetry_c,
@@ -323,16 +377,14 @@ pub fn run_overlay_with_signals(
     );
 
     // -----------------------------------------------------------------------
-    // 5. Event-Driven Dirty Render & Event Loop (Up to 144 FPS active, 0% GPU idle!)
+    // 5. Event-Driven Zero-Redraw Scroll & Dirty Render Loop (60-240+ Hz, 0% idle GPU!)
     // -----------------------------------------------------------------------
     let hotkey_rx = GlobalHotKeyEvent::receiver();
     let menu_rx = MenuEvent::receiver();
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u64;
     let mut last_rendered_gen = u64::MAX;
-    let min_frame_interval =
-        Duration::from_micros(1_000_000 / u64::from(cfg.target_fps.clamp(30, 240)));
-    let mut last_present = Instant::now() - min_frame_interval;
+    let mut last_scroll_seq = 0u64;
     let mut last_topmost_assert = Instant::now();
 
     while running.load(Ordering::Acquire) {
@@ -457,7 +509,11 @@ pub fn run_overlay_with_signals(
             .generation
             .wrapping_mul(31)
             .wrapping_add(audio_gen_tag);
-        let any_fading = base_scene.enabled
+        let (live_sx, live_sy, scroll_seq) = *scroll_visual_offset.lock();
+        // Never fall back to full 4ms D2D fade-in redraws while active hardware scroll offsets
+        // are streaming — keep scrolling strictly on the 4us zero-redraw `SetOffsetY` fast path.
+        let any_fading = scroll_seq == last_scroll_seq
+            && base_scene.enabled
             && (base_scene
                 .blocks
                 .iter()
@@ -465,33 +521,63 @@ pub fn run_overlay_with_signals(
                 || live_audio_block
                     .as_ref()
                     .is_some_and(|b| now.saturating_sub(b.created_at_ms) < cfg.fade_in_ms));
+        let subtitle_or_audio =
+            subtitle_mode.load(Ordering::Acquire) || live_audio_block.is_some();
+        let clip_rect = if subtitle_or_audio || !base_scene.enabled {
+            None
+        } else {
+            *viewport_clip_slot.lock()
+        };
+        renderer.set_viewport_clip(clip_rect, win_w as f32, win_h as f32);
+
+        let (eff_ox, eff_oy) = if subtitle_or_audio || !base_scene.enabled {
+            (0.0, 0.0)
+        } else {
+            (
+                live_sx - base_scene.baked_scroll_x,
+                live_sy - base_scene.baked_scroll_y,
+            )
+        };
 
         if composite_gen != last_rendered_gen || any_fading {
-            let since_last = last_present.elapsed();
-            if since_last < min_frame_interval {
-                let wait_rem = min_frame_interval - since_last;
-                let (lock, cvar) = &*render_wake;
-                let mut g = lock.lock();
-                let _ = cvar.wait_for(&mut g, wait_rem);
-            }
+            // Re-bake blocks into the swap chain and atomically apply `(eff_ox, eff_oy)`
+            // in the same DirectComposition Commit() -> zero double-shift flicker and zero dropped scroll.
+            let was_same_gen = composite_gen == last_rendered_gen;
             let render_res = if let Some(audio_blk) = live_audio_block {
                 let mut combined = (*base_scene).clone();
                 combined.blocks.push(audio_blk);
-                renderer.render(&combined, now_ms())
+                renderer.render_with_offset(&combined, now_ms(), 0.0, 0.0)
             } else {
-                renderer.render(&base_scene, now_ms())
+                renderer.render_with_offset(&base_scene, now_ms(), eff_ox, eff_oy)
             };
             if let Err(err) = render_res {
                 tracing::error!(error = %err, "DirectComposition render error");
             }
-            last_present = Instant::now();
             last_rendered_gen = composite_gen;
+            last_scroll_seq = scroll_seq;
+            fps_frames += 1;
+            if was_same_gen && any_fading {
+                // Smooth ~120 Hz pacing during fade-in without busy-spinning a core;
+                // still wakes immediately (< 0.05 ms) if a scroll or new scene arrives.
+                let (lock, cvar) = &*render_wake;
+                let mut g = lock.lock();
+                if *g == base_scene.generation && scroll_visual_offset.lock().2 == last_scroll_seq {
+                    let _ = cvar.wait_for(&mut g, Duration::from_millis(8));
+                }
+            }
+        } else if scroll_seq != last_scroll_seq && !subtitle_or_audio && base_scene.enabled {
+            // Zero-redraw hardware scroll: pure IDCompositionVisual::SetOffsetX/Y + Commit (< 0.05 ms).
+            if let Err(err) = renderer.set_scroll_offset(eff_ox, eff_oy) {
+                tracing::error!(error = %err, "DirectComposition scroll offset error");
+            }
+            last_scroll_seq = scroll_seq;
             fps_frames += 1;
         } else {
-            // Zero-CPU idle wait that wakes in < 0.05 ms on the very next 60/120/144 Hz scroll frame!
+            // Zero-CPU idle wait; wakes immediately (< 0.05 ms) on next DXGI scroll or OCR event.
             let (lock, cvar) = &*render_wake;
             let mut g = lock.lock();
-            if *g == base_scene.generation {
+            let cur_seq = scroll_visual_offset.lock().2;
+            if *g == base_scene.generation && cur_seq == last_scroll_seq {
                 let _ = cvar.wait_for(&mut g, Duration::from_millis(16));
             }
         }
@@ -523,9 +609,15 @@ fn capture_and_track_loop(
     enabled: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     subtitle_mode: Arc<AtomicBool>,
+    audio_caption_mode: Arc<AtomicBool>,
     force_rescan: Arc<AtomicBool>,
     active_region: Arc<RwLock<Option<RectF>>>,
     ocr_busy: Arc<AtomicBool>,
+    abort_epoch: Arc<AtomicU64>,
+    gpu_ocr_interop_ok: Arc<AtomicBool>,
+    excluded_host_hwnd: Arc<AtomicIsize>,
+    scroll_visual_offset: Arc<Mutex<(f32, f32, u64)>>,
+    viewport_clip_slot: Arc<Mutex<Option<RectF>>>,
     scene_slot: Arc<RwLock<Arc<OverlayScene>>>,
     render_wake: Arc<(Mutex<u64>, Condvar)>,
     telemetry: Arc<TelemetryCounters>,
@@ -576,43 +668,86 @@ fn capture_and_track_loop(
     );
     tracker.set_subtitle_mode(subtitle_mode.load(Ordering::Acquire));
 
-    // Supports 60 Hz (16ms), 120 Hz (8ms), and 144+ Hz (6ms) DXGI frame acquisition cadence.
+    // Supports 60 Hz (16ms), 120 Hz (8ms), 144 Hz (6ms), and 240 Hz (4ms) DXGI acquisition cadence.
     let frame_timeout_ms = (1000 / cfg.target_fps.max(15)).clamp(4, 33);
+    let monitor_dpi_scale = monitor_descriptor_for_index(cfg.monitor_index)
+        .map_or(1.0, |m| m.dpi_scale);
     let mut generation = 0u64;
-    let mut last_roi_read_ms = 0u64;
+    let mut total_scroll_x = 0.0f32;
+    let mut total_scroll_y = 0.0f32;
     let mut prev_enabled = true;
     let mut prev_paused = false;
+    let mut last_fg_check: Option<Instant> = None;
+    let mut cached_content_rect: Option<RectF> = None;
 
     while running.load(Ordering::Acquire) {
         let now_ms = start_instant.elapsed().as_millis() as u64;
         let is_enabled = enabled.load(Ordering::Acquire);
         let is_paused = paused.load(Ordering::Acquire);
         let is_subtitle_mode = subtitle_mode.load(Ordering::Acquire);
+        let is_audio_mode = audio_caption_mode.load(Ordering::Acquire);
         tracker.set_subtitle_mode(is_subtitle_mode);
 
         let user_region = *active_region.read();
 
         if force_rescan.swap(false, Ordering::AcqRel) {
+            abort_epoch.fetch_add(1, Ordering::Release);
             tracker.clear_blocks();
             tracker.force_full_rescan();
         }
 
-        // Ingest completed OCR + NMT scan results and sample GPU perimeter colors.
+        // Ingest completed OCR + NMT scan results with coordinate compensation for minor
+        // scroll tails (so completed translations land accurately instead of being discarded).
         let mut received_new_scan = false;
-        while let Ok(scan_res) = res_rx.try_recv() {
+        let cur_abort_epoch = abort_epoch.load(Ordering::Acquire);
+        while let Ok(mut scan_res) = res_rx.try_recv() {
+            if scan_res.abort_epoch != cur_abort_epoch {
+                // Aborted due to a large jump / PageDown / manual rescan.
+                continue;
+            }
+            let comp_dx = total_scroll_x - scan_res.scroll_x;
+            let comp_dy = total_scroll_y - scan_res.scroll_y;
+            if comp_dx.abs() >= 0.5 || comp_dy.abs() >= 0.5 {
+                let w_f = width as f32;
+                let h_f = height as f32;
+                scan_res.blocks.retain_mut(|b| {
+                    let shifted = b.rect.translated(comp_dx, comp_dy);
+                    let visible = shifted.right() > 4.0
+                        && shifted.x < w_f - 4.0
+                        && shifted.bottom() > 4.0
+                        && shifted.y < h_f - 4.0;
+                    if visible {
+                        b.rect = shifted;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                scan_res.roi = scan_res
+                    .roi
+                    .and_then(|r| r.translated(comp_dx, comp_dy).clamp_to_bounds(w_f, h_f));
+            }
             received_new_scan = true;
-            tracker.reconcile_scan_results(now_ms, scan_res.roi, scan_res.blocks);
+            if scan_res.is_final_wave {
+                tracker.reconcile_scan_results(now_ms, scan_res.roi, scan_res.blocks);
+            } else {
+                // Intermediate wave: upsert newly translated blocks without flashing/wiping
+                // already-visible blocks on screen.
+                tracker.upsert_wave_blocks(now_ms, scan_res.blocks);
+            }
             if is_subtitle_mode {
-                // Stable high-contrast cinema backdrop prevents flickering over moving video/game scenes.
                 let cinema_bg = RgbaColor::new(0.04, 0.05, 0.08, cfg.mask_opacity);
                 for b in tracker.blocks_mut() {
                     b.bg_color = cinema_bg;
                     b.fg_color = RgbaColor::LIGHT_TEXT;
                 }
-            } else if let Some(ref flow) = gpu_flow {
+            } else if let Some(ref mut flow) = gpu_flow {
                 let rects: Vec<RectF> = tracker.blocks().iter().map(|b| b.rect).collect();
                 if let Ok(colors) = flow.sample_box_colors(&rects) {
                     tracker.apply_sampled_colors(&colors, cfg.mask_opacity);
+                }
+                if scan_res.is_final_wave && !tracker.is_scrolling() {
+                    flow.reanchor_keyframe_to_current();
                 }
             }
             telemetry
@@ -620,13 +755,8 @@ fn capture_and_track_loop(
                 .store(tracker.blocks().len() as u64, Ordering::Relaxed);
         }
 
-        // Free CPU staging texture after 3s idle to keep memory footprint minimal.
-        if last_roi_read_ms > 0 && now_ms.saturating_sub(last_roi_read_ms) > 3_000 {
-            duplicator.release_staging_buffer();
-            last_roi_read_ms = 0;
-        }
-
         if !is_enabled || is_paused {
+            duplicator.release_held_frame();
             if is_enabled != prev_enabled || is_paused != prev_paused {
                 prev_enabled = is_enabled;
                 prev_paused = is_paused;
@@ -639,6 +769,8 @@ fn capture_and_track_loop(
                     width,
                     height,
                     now_ms,
+                    total_scroll_x,
+                    total_scroll_y,
                     tracker.blocks(),
                 );
             }
@@ -649,7 +781,35 @@ fn capture_and_track_loop(
         prev_enabled = is_enabled;
         prev_paused = is_paused;
 
+        // Refresh active foreground scrollable content viewport (~4 Hz) so browser chrome and
+        // taskbar are excluded from OCR, 1px strip flow correlation, and DirectComposition clip.
+        if last_fg_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+            last_fg_check = Some(Instant::now());
+            let host_hwnd = excluded_host_hwnd.load(Ordering::Acquire);
+            cached_content_rect = foreground_content_viewport_rect(
+                cfg.monitor_index,
+                host_hwnd,
+                width,
+                height,
+                monitor_dpi_scale,
+            );
+            let active_clip = user_region
+                .and_then(|r| r.clamp_to_bounds(width as f32, height as f32))
+                .or(cached_content_rect);
+            *viewport_clip_slot.lock() = active_clip;
+            if let Some(ref mut flow) = gpu_flow
+                && let Some(cr) = active_clip
+            {
+                let top_m = cr.y.round().max(0.0) as u32;
+                let bot_m = (height as f32 - cr.bottom()).round().max(0.0) as u32;
+                flow.set_vertical_margins(top_m, bot_m);
+            }
+        }
+
         let hook_motion = win_event_monitor.take_delta();
+        // `AcquireNextFrame` wakes immediately from the kernel the instant DWM finishes
+        // compositing a new desktop frame (with `ReleaseFrame` right before it for zero missed
+        // frames and zero extra VSync stall).
         let acquired = match duplicator.acquire_frame(frame_timeout_ms) {
             Ok(frame) => frame,
             Err(crate::error::CaptureError::AccessLost) => {
@@ -694,6 +854,12 @@ fn capture_and_track_loop(
                         .store(flow_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                     mv
                 } else {
+                    if !is_subtitle_mode
+                        && meta.desktop_updated
+                        && let Some(ref mut flow) = gpu_flow
+                    {
+                        let _ = flow.sync_reference_frame();
+                    }
                     MotionVector::ZERO
                 };
 
@@ -709,6 +875,18 @@ fn capture_and_track_loop(
             None => (hook_motion.unwrap_or(MotionVector::ZERO), Vec::new()),
         };
 
+        let had_blocks = !tracker.blocks().is_empty();
+        if motion.source != MotionSource::None && motion.magnitude_l1() >= 0.35 {
+            total_scroll_x += motion.dx;
+            total_scroll_y += motion.dy;
+            // Abort stale in-flight NMT immediately ONLY on large page jumps (>35% viewport).
+            if motion.dy.abs() > (height as f32) * 0.35
+                || motion.dx.abs() > (width as f32) * 0.35
+            {
+                abort_epoch.fetch_add(1, Ordering::Release);
+            }
+        }
+
         let decision = tracker.on_frame(
             now_ms,
             motion,
@@ -716,56 +894,111 @@ fn capture_and_track_loop(
             ocr_busy.load(Ordering::Acquire),
         );
 
+        let cur_epoch = abort_epoch.load(Ordering::Acquire);
+        let prefer_gpu_surface = cfg.ocr_engine == OcrEngineMode::WinRt
+            && duplicator.is_hardware_gpu()
+            && gpu_ocr_interop_ok.load(Ordering::Acquire);
+        let mut capture_payload = |target_roi: RectF,
+                                   is_targeted: bool|
+         -> Option<(u32, u32, ScanPayload)> {
+            let roi_w = target_roi.width.ceil().max(1.0) as u32;
+            let roi_h = target_roi.height.ceil().max(1.0) as u32;
+            // On standard-DPI (<=1080p) or targeted ROIs, use adaptive small-text upscaling +
+            // 16px border padding on CPU BGRA (~0.7ms staging copy + faster LockBuffer path).
+            // On native 4K high-DPI full scans where scale == 1.0, use GPU IDirect3DSurface zero-copy.
+            let needs_adaptive_upscale = cfg.ocr_engine == OcrEngineMode::WinRt
+                && compute_adaptive_ocr_scale(roi_w, roi_h, monitor_dpi_scale, is_targeted, 4096)
+                    > 1.01;
+            if prefer_gpu_surface && !needs_adaptive_upscale {
+                match duplicator.copy_roi_to_d3d_surface(target_roi) {
+                    Ok((w, h, surf)) => {
+                        return Some((w, h, ScanPayload::GpuSurface(SendDirect3DSurface(surf))));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "WinRT Direct3D11 surface interop unavailable; falling back to CPU staging readback"
+                        );
+                        gpu_ocr_interop_ok.store(false, Ordering::Release);
+                    }
+                }
+            }
+            duplicator
+                .read_roi_bgra(target_roi)
+                .ok()
+                .map(|(w, h, bgra)| (w, h, ScanPayload::CpuBgra(bgra)))
+        };
+
         match decision {
             ScanDecision::Skip => {}
             ScanDecision::ScanFull => {
+                // Crop full scans tightly to user region or active foreground content area
+                // (excluding Windows taskbar and browser top chrome) to cut wasted pixels & latency.
+                let is_targeted = user_region.is_some();
                 let target_roi = user_region
                     .and_then(|r| r.clamp_to_bounds(width as f32, height as f32))
+                    .or(cached_content_rect)
                     .unwrap_or_else(|| RectF::new(0.0, 0.0, width as f32, height as f32));
-                if let Ok((w, h, bgra)) = duplicator.read_roi_bgra(target_roi) {
-                    last_roi_read_ms = now_ms;
+                if let Some((w, h, payload)) = capture_payload(target_roi, is_targeted) {
                     let _ = job_tx.try_send(ScanJob {
                         roi: user_region,
+                        scroll_x: total_scroll_x,
+                        scroll_y: total_scroll_y,
+                        abort_epoch: cur_epoch,
                         offset_x: target_roi.x.floor().max(0.0),
                         offset_y: target_roi.y.floor().max(0.0),
                         width: w,
                         height: h,
-                        bgra,
+                        dpi_scale: monitor_dpi_scale,
+                        is_targeted_roi: is_targeted,
+                        payload,
                     });
                 }
             }
             ScanDecision::ScanRoi(roi) => {
-                // In Subtitle Mode, a user-locked Ctrl+Alt+S region overrides the default lower
-                // subtitle band (e.g. for RPG top dialogue boxes or Windows Live Captions).
                 let effective_roi = match user_region {
                     Some(bounds) if is_subtitle_mode => {
                         bounds.clamp_to_bounds(width as f32, height as f32)
                     }
                     Some(bounds) => roi.intersection(bounds),
-                    None => Some(roi),
+                    None => match cached_content_rect {
+                        Some(cr) if !is_subtitle_mode => roi.intersection(cr),
+                        _ => Some(roi),
+                    },
                 };
                 if let Some(target_roi) = effective_roi
-                    && let Ok((w, h, bgra)) = duplicator.read_roi_bgra(target_roi)
+                    && let Some((w, h, payload)) = capture_payload(target_roi, true)
                 {
-                    last_roi_read_ms = now_ms;
                     let _ = job_tx.try_send(ScanJob {
                         roi: Some(target_roi),
+                        scroll_x: total_scroll_x,
+                        scroll_y: total_scroll_y,
+                        abort_epoch: cur_epoch,
                         offset_x: target_roi.x.floor().max(0.0),
                         offset_y: target_roi.y.floor().max(0.0),
                         width: w,
                         height: h,
-                        bgra,
+                        dpi_scale: monitor_dpi_scale,
+                        is_targeted_roi: true,
+                        payload,
                     });
                 }
             }
         }
 
-        // Only publish a new scene generation when blocks actually moved, arrived, or toggled!
-        if received_new_scan
-            || state_changed
-            || (motion.source != MotionSource::None && !tracker.blocks().is_empty())
-            || generation == 0
-        {
+        let has_blocks_now = !tracker.blocks().is_empty();
+        // Ghost-block fix: if the last visible block scrolled off-screen, always publish empty scene!
+        let last_block_cleared = had_blocks && !has_blocks_now;
+        let active_scroll_motion =
+            motion.source != MotionSource::None && motion.magnitude_l1() >= 0.35;
+
+        if received_new_scan || state_changed || last_block_cleared || generation == 0 {
+            {
+                let mut off = scroll_visual_offset.lock();
+                off.0 = total_scroll_x;
+                off.1 = total_scroll_y;
+                off.2 = off.2.wrapping_add(1);
+            }
             publish_scene(
                 &scene_slot,
                 &render_wake,
@@ -775,8 +1008,22 @@ fn capture_and_track_loop(
                 width,
                 height,
                 now_ms,
+                total_scroll_x,
+                total_scroll_y,
                 tracker.blocks(),
             );
+        } else if active_scroll_motion && has_blocks_now && !is_subtitle_mode && !is_audio_mode {
+            // Zero-redraw hardware scroll: update live cumulative scroll position and wake DComp
+            // render thread without re-rasterizing Direct2D/DirectWrite or calling Present().
+            {
+                let mut off = scroll_visual_offset.lock();
+                off.0 = total_scroll_x;
+                off.1 = total_scroll_y;
+                off.2 = off.2.wrapping_add(1);
+            }
+            let (lock, cvar) = &*render_wake;
+            let _g = lock.lock();
+            cvar.notify_one();
         }
     }
 }
@@ -791,6 +1038,8 @@ fn publish_scene(
     width: u32,
     height: u32,
     now_ms: u64,
+    baked_scroll_x: f32,
+    baked_scroll_y: f32,
     blocks: &[TrackedBlock],
 ) {
     *generation = generation.wrapping_add(1);
@@ -801,6 +1050,8 @@ fn publish_scene(
         screen_width: width,
         screen_height: height,
         now_ms,
+        baked_scroll_x,
+        baked_scroll_y,
         blocks: blocks.to_vec(),
     });
     *scene_slot.write() = snapshot;
@@ -818,6 +1069,9 @@ fn ocr_nmt_worker_loop(
     audio_caption_slot: Arc<RwLock<Option<TrackedBlock>>>,
     render_wake: Arc<(Mutex<u64>, Condvar)>,
     ocr_busy: Arc<AtomicBool>,
+    abort_epoch: Arc<AtomicU64>,
+    gpu_ocr_interop_ok: Arc<AtomicBool>,
+    force_rescan: Arc<AtomicBool>,
     telemetry: Arc<TelemetryCounters>,
     active_ocr_lang: Arc<RwLock<String>>,
     active_engine: Arc<RwLock<String>>,
@@ -844,8 +1098,11 @@ fn ocr_nmt_worker_loop(
                 Ok(p) => Box::new(p),
                 Err(err) => {
                     tracing::warn!(error = %err, "PaddleOCR ONNX pack not ready; falling back to WinRT OCR");
-                    let ocr_tag = recommended_ocr_tag(&cfg.source_lang, &cfg.preferred_ocr_lang);
-                    match WinRtOcrBackend::new(&ocr_tag) {
+                    match WinRtOcrBackend::new_for_pair(
+                        &cfg.source_lang,
+                        &cfg.target_lang,
+                        &cfg.preferred_ocr_lang,
+                    ) {
                         Ok(o) => {
                             *last_error.write() = Some(format!(
                                 "PaddleOCR model is unavailable ({err}); using Windows OCR ({}) instead. Open Languages & OCR to download PaddleOCR or use the one-click local setup.",
@@ -854,7 +1111,11 @@ fn ocr_nmt_worker_loop(
                             Box::new(o)
                         }
                         Err(e) => {
-                            tracing::error!(error = %e, "WinRT OCR initialization failed");
+                            let message = format!(
+                                "PaddleOCR model is unavailable ({err}) and the Windows OCR fallback could not start ({e})."
+                            );
+                            *last_error.write() = Some(message);
+                            tracing::error!(error = %e, paddle_error = %err, "OCR initialization failed");
                             return;
                         }
                     }
@@ -866,8 +1127,11 @@ fn ocr_nmt_worker_loop(
                 Ok(m) => Box::new(m),
                 Err(err) => {
                     tracing::warn!(error = %err, "MangaOCR ONNX model not ready; falling back to WinRT OCR");
-                    let ocr_tag = recommended_ocr_tag(&cfg.source_lang, &cfg.preferred_ocr_lang);
-                    match WinRtOcrBackend::new(&ocr_tag) {
+                    match WinRtOcrBackend::new_for_pair(
+                        &cfg.source_lang,
+                        &cfg.target_lang,
+                        &cfg.preferred_ocr_lang,
+                    ) {
                         Ok(o) => {
                             *last_error.write() = Some(format!(
                                 "MangaOCR model is unavailable ({err}); using Windows OCR ({}) instead. Open Languages & OCR to download MangaOCR.",
@@ -876,7 +1140,11 @@ fn ocr_nmt_worker_loop(
                             Box::new(o)
                         }
                         Err(e) => {
-                            tracing::error!(error = %e, "WinRT OCR initialization failed");
+                            let message = format!(
+                                "MangaOCR model is unavailable ({err}) and the Windows OCR fallback could not start ({e})."
+                            );
+                            *last_error.write() = Some(message);
+                            tracing::error!(error = %e, manga_error = %err, "OCR initialization failed");
                             return;
                         }
                     }
@@ -884,18 +1152,27 @@ fn ocr_nmt_worker_loop(
             }
         }
         OcrEngineMode::WinRt => {
-            let ocr_tag = recommended_ocr_tag(&cfg.source_lang, &cfg.preferred_ocr_lang);
-            match WinRtOcrBackend::new(&ocr_tag) {
+            match WinRtOcrBackend::new_for_pair(
+                &cfg.source_lang,
+                &cfg.target_lang,
+                &cfg.preferred_ocr_lang,
+            ) {
                 Ok(o) => {
                     if !o.is_preferred_installed() {
-                        *last_error.write() = Some(format!(
-                            "Requested Windows OCR language {ocr_tag} is not installed; using {}. Install the language pack or choose PaddleOCR for one-click local setup.",
-                            o.language_tag()
-                        ));
+                        tracing::info!(
+                            source = %cfg.source_lang,
+                            target = %cfg.target_lang,
+                            active = %o.language_tag(),
+                            "using installed Windows OCR language pack as automatic fallback"
+                        );
                     }
                     Box::new(o)
                 }
                 Err(err) => {
+                    *last_error.write() = Some(format!(
+                        "Windows OCR could not start for {} -> {}: {err}. Install a Windows OCR pack or select PaddleOCR.",
+                        cfg.source_lang, cfg.target_lang
+                    ));
                     tracing::error!(error = %err, "WinRT OCR initialization failed");
                     return;
                 }
@@ -908,15 +1185,12 @@ fn ocr_nmt_worker_loop(
     let active_backend: Arc<dyn Translator> = match cfg.translator_mode {
         TranslatorMode::Offline => {
             if !is_offline_pair_supported(&cfg.source_lang, &cfg.target_lang) {
-                let reason = format!(
-                    "Offline translation supports English → Turkish; selected pair is {} → {}. No text was sent to an online service.",
-                    cfg.source_lang, cfg.target_lang
+                tracing::info!(
+                    src = %cfg.source_lang,
+                    dst = %cfg.target_lang,
+                    "pair outside local EN/AUTO->TR model; falling back to UltraLite"
                 );
-                tracing::warn!(%reason, "offline translation pair is unsupported");
-                Arc::new(DisabledTranslator {
-                    label: "offline pair unsupported",
-                    reason,
-                })
+                Arc::new(UltraLiteTranslator::new(&cfg.source_lang, &cfg.target_lang))
             } else {
                 match MarianOnnxTranslator::load(
                     &cfg.model_dir,
@@ -926,6 +1200,10 @@ fn ocr_nmt_worker_loop(
                 ) {
                     Ok(local) => {
                         let local = Arc::new(local);
+                        let warmup_ref = Arc::clone(&local);
+                        let _ = thread::Builder::new()
+                            .name("velox-onnx-warmup".to_string())
+                            .spawn(move || warmup_ref.warmup());
                         offline_translator = Some(Arc::clone(&local));
                         local
                     }
@@ -1027,6 +1305,8 @@ fn ocr_nmt_worker_loop(
                                 bg_color: RgbaColor::new(0.04, 0.05, 0.08, cfg.mask_opacity),
                                 fg_color: RgbaColor::LIGHT_TEXT,
                                 avg_line_height: 24.0,
+                                max_expand_w: 0.0,
+                                max_expand_h: 0.0,
                                 created_at_ms: now_ms,
                                 last_seen_ms: now_ms,
                                 hwnd: 0,
@@ -1061,16 +1341,39 @@ fn ocr_nmt_worker_loop(
         ocr_busy.store(true, Ordering::Release);
 
         let ocr_t0 = Instant::now();
-        let ocr_res = ocr.recognize_bgra(job.width, job.height, &job.bgra);
+        let ocr_res = match &job.payload {
+            ScanPayload::GpuSurface(surf) => match ocr.recognize_d3d_surface(&surf.0) {
+                Some(Ok(lines)) => Ok(lines),
+                Some(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "WinRT GPU surface OCR failed on this driver; switching permanently to CPU staging fallback"
+                    );
+                    gpu_ocr_interop_ok.store(false, Ordering::Release);
+                    force_rescan.store(true, Ordering::Release);
+                    Err(err)
+                }
+                None => {
+                    gpu_ocr_interop_ok.store(false, Ordering::Release);
+                    force_rescan.store(true, Ordering::Release);
+                    Ok(Vec::new())
+                }
+            },
+            ScanPayload::CpuBgra(bgra) => ocr.recognize_bgra_adaptive(
+                job.width,
+                job.height,
+                bgra,
+                job.dpi_scale,
+                job.is_targeted_roi,
+            ),
+        };
         let ocr_ms = ocr_t0.elapsed().as_millis() as u64;
         telemetry.last_ocr_ms.store(ocr_ms, Ordering::Relaxed);
 
         match ocr_res {
             Ok(lines) => {
-                let excluded_rect = host_window_local_rect(
-                    excluded_host_hwnd.load(Ordering::Acquire),
-                    cfg.monitor_index,
-                );
+                let host_hwnd = excluded_host_hwnd.load(Ordering::Acquire);
+                let host_rect = host_window_local_rect(host_hwnd, cfg.monitor_index);
                 let merged: Vec<_> = merge_lines_to_blocks_with_options(
                     &lines,
                     job.offset_x,
@@ -1081,45 +1384,150 @@ fn ocr_nmt_worker_loop(
                 )
                 .into_iter()
                 .filter(|blk| {
-                    // Never self-OCR or paint over our own visible Velox Control Center window.
-                    !excluded_rect.is_some_and(|ex| rect_center_inside(blk.rect, ex))
+                    // Only suppress OCR blocks actually visible on our host Control Center window
+                    // (respecting Win32 Z-order so a foreground browser/game over a maximized
+                    // Control Center is NEVER suppressed!).
+                    !is_block_on_visible_host_window(host_hwnd, host_rect, cfg.monitor_index, blk.rect)
                 })
                 .collect();
                 let sources: Vec<String> = merged.iter().map(|b| b.source_text.clone()).collect();
+                // Precompute scroll-invariant neighbor expansion limits against ALL detected OCR
+                // blocks before streaming Wave 1 so early waves never grow and then shrink when
+                // neighboring waves arrive 50 ms later.
+                let merged_rects: Vec<RectF> = merged.iter().map(|b| b.rect).collect();
+                let precomputed_limits = compute_rect_neighbor_limits(
+                    &merged_rects,
+                    win_w.max(1) as f32,
+                    win_h.max(1) as f32,
+                );
 
                 if !sources.is_empty() {
-                    match translator.translate_batch_cached(&sources) {
-                        Ok(translated) => {
-                            *last_error.write() = None;
-                            let now_ms = start_instant.elapsed().as_millis() as u64;
-                            let blocks: Vec<TrackedBlock> = merged
-                                .into_iter()
-                                .zip(translated)
-                                .filter(|(blk, tr)| {
-                                    let trimmed = tr.trim();
-                                    !trimmed.is_empty()
-                                        && !is_effectively_same_text(&blk.source_text, trimmed)
-                                })
-                                .map(|(blk, tr)| TrackedBlock {
+                    let (mut resolved, misses) = translator.split_cached(&sources);
+                    let publish_current = |resolved_slice: &[Option<String>], is_final_wave: bool| {
+                        let now_ms = start_instant.elapsed().as_millis() as u64;
+                        let blocks: Vec<TrackedBlock> = merged
+                            .iter()
+                            .enumerate()
+                            .zip(resolved_slice.iter())
+                            .filter_map(|((idx, blk), opt_tr)| {
+                                let tr = opt_tr.as_deref()?.trim();
+                                if tr.is_empty() || is_effectively_same_text(&blk.source_text, tr) {
+                                    return None;
+                                }
+                                let (max_expand_w, max_expand_h) = precomputed_limits
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or((0.0, 0.0));
+                                Some(TrackedBlock {
                                     id: 0,
                                     rect: blk.rect,
                                     source_hash: blk.source_hash,
-                                    source_text: blk.source_text,
-                                    translated_text: tr,
+                                    source_text: blk.source_text.clone(),
+                                    translated_text: tr.to_string(),
                                     bg_color: RgbaColor::DARK_BG,
                                     fg_color: RgbaColor::LIGHT_TEXT,
                                     avg_line_height: blk.avg_line_height,
+                                    max_expand_w,
+                                    max_expand_h,
                                     created_at_ms: now_ms,
                                     last_seen_ms: now_ms,
                                     hwnd: 0,
                                 })
-                                .collect();
-                            let _ = res_tx.try_send(ScanResult {
-                                roi: job.roi,
-                                blocks,
-                            });
+                            })
+                            .collect();
+                        if let Some(first) = blocks.first() {
+                            tracing::info!(
+                                ocr_ms,
+                                nmt_ms = telemetry.last_nmt_ms.load(Ordering::Relaxed),
+                                blocks = blocks.len(),
+                                is_final_wave,
+                                x = first.rect.x,
+                                y = first.rect.y,
+                                src = %first.source_text,
+                                tr = %first.translated_text,
+                                "overlay blocks painted"
+                            );
                         }
-                        Err(err) => {
+                        let _ = res_tx.try_send(ScanResult {
+                            roi: job.roi,
+                            scroll_x: job.scroll_x,
+                            scroll_y: job.scroll_y,
+                            abort_epoch: job.abort_epoch,
+                            is_final_wave,
+                            blocks,
+                        });
+                    };
+
+                    if misses.is_empty() {
+                        // All blocks resolved from L1 cache (< 1 ms) -> single final snap wave!
+                        publish_current(&resolved, true);
+                    } else if resolved.iter().any(Option::is_some) {
+                        // Publish L1 cache hits immediately without erasing remaining visible blocks.
+                        publish_current(&resolved, false);
+                    }
+
+                    if !misses.is_empty() {
+                        // Priority-order cache misses: central viewport reading band top-to-bottom
+                        // first, then outer chrome/margins, streaming in B=4 micro-batch waves
+                        // (~50-65 ms/wave with Firefox INT8) so translations appear instantly.
+                        let mut ordered_misses = misses;
+                        let vh = win_h.max(1) as f32;
+                        ordered_misses.sort_by(|a, b| {
+                            let ra = merged[a.0].rect;
+                            let rb = merged[b.0].rect;
+                            let ya = ra.y + ra.height * 0.5;
+                            let yb = rb.y + rb.height * 0.5;
+                            let in_center_a = ya >= vh * 0.12 && ya <= vh * 0.88;
+                            let in_center_b = yb >= vh * 0.12 && yb <= vh * 0.88;
+                            in_center_b
+                                .cmp(&in_center_a)
+                                .then_with(|| ra.y.total_cmp(&rb.y))
+                                .then_with(|| ra.x.total_cmp(&rb.x))
+                        });
+
+                        let mut offset = 0usize;
+                        let mut failed_err: Option<TranslateError> = None;
+                        while offset < ordered_misses.len() {
+                            if !running.load(Ordering::Acquire)
+                                || abort_epoch.load(Ordering::Acquire) != job.abort_epoch
+                            {
+                                break;
+                            }
+                            let batch_cap = if cfg.translator_mode == TranslatorMode::Offline {
+                                4
+                            } else {
+                                ordered_misses.len()
+                            };
+                            let end = (offset + batch_cap).min(ordered_misses.len());
+                            let miss_chunk = &ordered_misses[offset..end];
+                            offset = end;
+
+                            let chunk_vec = miss_chunk.to_vec();
+                            let chunk_len = chunk_vec.len();
+                            let chunk_inputs: Vec<String> =
+                                chunk_vec.iter().map(|(_, s)| s.clone()).collect();
+                            let empty_slots = vec![None; chunk_len];
+                            let rel_misses: Vec<(usize, String)> =
+                                chunk_inputs.into_iter().enumerate().collect();
+                            match translator.finish_misses(empty_slots, rel_misses) {
+                                Ok(chunk_out) => {
+                                    *last_error.write() = None;
+                                    for ((orig_idx, _), tr) in chunk_vec.into_iter().zip(chunk_out)
+                                    {
+                                        resolved[orig_idx] = Some(tr);
+                                    }
+                                    if abort_epoch.load(Ordering::Acquire) == job.abort_epoch {
+                                        let is_final = offset >= ordered_misses.len();
+                                        publish_current(&resolved, is_final);
+                                    }
+                                }
+                                Err(err) => {
+                                    failed_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = failed_err {
                             *last_error.write() = Some(err.to_string());
                             tracing::warn!(error = %err, "NMT batch translation failed");
                         }
@@ -1127,6 +1535,10 @@ fn ocr_nmt_worker_loop(
                 } else {
                     let _ = res_tx.try_send(ScanResult {
                         roi: job.roi,
+                        scroll_x: job.scroll_x,
+                        scroll_y: job.scroll_y,
+                        abort_epoch: job.abort_epoch,
+                        is_final_wave: true,
                         blocks: Vec::new(),
                     });
                 }
@@ -1290,16 +1702,86 @@ fn synthesize_tray_icon() -> Result<Icon, AppError> {
         .map_err(|e| AppError::Config(format!("failed to synthesize tray icon: {e}")))
 }
 
-/// Returns the monitor-local physical rectangle of the visible host Control Center HWND
-/// (if open), preventing Velox from self-OCR'ing and painting over its own Settings window.
+/// Computes the monitor-local physical scrollable content viewport for the active foreground
+/// window, excluding the Windows taskbar (`rcWork`) and top browser chrome (tabs/URL bar) so
+/// OCR, GPU scroll strip correlation, and `IDCompositionRectangleClip` stay tightly focused.
+fn foreground_content_viewport_rect(
+    monitor_index: u32,
+    excluded_host_hwnd: isize,
+    screen_w: u32,
+    screen_h: u32,
+    dpi_scale: f32,
+) -> Option<RectF> {
+    let sw = screen_w as f32;
+    let sh = screen_h as f32;
+    let work_area =
+        monitor_work_area_local(monitor_index).unwrap_or_else(|| RectF::new(0.0, 0.0, sw, sh));
+    let mon = monitor_rect_for_index(monitor_index);
+
+    // SAFETY: Read-only Win32 foreground window & client geometry inspection.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() || (excluded_host_hwnd != 0 && fg.0 as isize == excluded_host_hwnd) {
+        return Some(work_area);
+    }
+
+    let mut client = RECT::default();
+    let mut origin = POINT { x: 0, y: 0 };
+    let mut class_buf = [0u16; 64];
+    // SAFETY: Read-only Win32 window visibility/client/class queries on valid `fg` HWND.
+    let (ok, class_len) = unsafe {
+        let valid = IsWindowVisible(fg).as_bool()
+            && !IsIconic(fg).as_bool()
+            && GetClientRect(fg, &mut client).is_ok()
+            && ClientToScreen(fg, &mut origin).as_bool();
+        let len = if valid {
+            GetClassNameW(fg, &mut class_buf) as usize
+        } else {
+            0
+        };
+        (valid, len)
+    };
+    if !ok {
+        return Some(work_area);
+    }
+
+    let cw = (client.right - client.left) as f32;
+    let ch = (client.bottom - client.top) as f32;
+    if cw < 160.0 || ch < 120.0 {
+        return Some(work_area);
+    }
+
+    let mut local = RectF::new((origin.x - mon.left) as f32, (origin.y - mon.top) as f32, cw, ch);
+    let class_name = String::from_utf16_lossy(&class_buf[..class_len.min(class_buf.len())]);
+    let is_browser = class_name == "Chrome_WidgetWin_1"
+        || class_name == "MozillaWindowClass"
+        || class_name == "ApplicationFrameWindow";
+
+    // Exclude static browser top chrome (tabs + address bar ~96px @ 100% DPI) when window is large.
+    if is_browser && local.height > 260.0 * dpi_scale {
+        let chrome_top = (96.0 * dpi_scale).round().min(local.height * 0.25);
+        local.y += chrome_top;
+        local.height -= chrome_top;
+    }
+
+    local
+        .intersection(work_area)
+        .filter(|r| r.width >= 160.0 && r.height >= 120.0)
+        .or(Some(work_area))
+}
+
+/// Returns the monitor-local physical rectangle of the non-minimized host Control Center HWND.
 fn host_window_local_rect(raw_hwnd: isize, monitor_index: u32) -> Option<RectF> {
     if raw_hwnd == 0 {
         return None;
     }
     let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
     let mut rc = RECT::default();
-    // SAFETY: Read-only Win32 visibility and bounds query on a host window handle.
-    let valid = unsafe { IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut rc).is_ok() };
+    // SAFETY: Read-only Win32 visibility, iconic state, and bounds query on a host window handle.
+    let valid = unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut rc).is_ok()
+    };
     if !valid {
         return None;
     }
@@ -1308,6 +1790,38 @@ fn host_window_local_rect(raw_hwnd: isize, monitor_index: u32) -> Option<RectF> 
     let h = (rc.bottom - rc.top) as f32;
     let local = RectF::new((rc.left - mon.left) as f32, (rc.top - mon.top) as f32, w, h);
     local.is_valid().then_some(local)
+}
+
+/// Z-order aware check: returns `true` ONLY when the center pixel of `inner` actually hits
+/// our host Control Center window on top (not an app/browser placed in front of it).
+fn is_block_on_visible_host_window(
+    raw_hwnd: isize,
+    host_local_rect: Option<RectF>,
+    monitor_index: u32,
+    inner: RectF,
+) -> bool {
+    let Some(container) = host_local_rect else {
+        return false;
+    };
+    if !rect_center_inside(inner, container) {
+        return false;
+    }
+    let host_hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    let mon = monitor_rect_for_index(monitor_index);
+    let screen_pt = POINT {
+        x: mon.left + (inner.x + inner.width * 0.5).round() as i32,
+        y: mon.top + (inner.y + inner.height * 0.5).round() as i32,
+    };
+    // SAFETY: Read-only Win32 hit-test respecting desktop Z-order (our transparent click-through
+    // overlay HWND is skipped automatically by WindowFromPoint).
+    let top_root = unsafe {
+        let hit = WindowFromPoint(screen_pt);
+        if hit.0.is_null() {
+            return false;
+        }
+        GetAncestor(hit, GA_ROOT)
+    };
+    top_root == host_hwnd
 }
 
 #[inline]

@@ -1,14 +1,21 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
+  AutoTuneResult,
   ByokKeyStatus,
   ByokProvider,
   CaptureRegion,
   EngineStatus,
+  HardwareProfile,
   LanguageCatalog,
   MonitorDescriptor,
   PreviewTranslation,
 } from "../types/ipc";
+import { browserFallbackApi } from "./browserFallback";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
 
 function formatError(err: unknown): Error {
   if (err instanceof Error) return err;
@@ -25,43 +32,84 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 }
 
 export const veloxApi = {
-  getStatus: (): Promise<EngineStatus> => call<EngineStatus>("get_status"),
-  getConfig: (): Promise<AppConfig> => call<AppConfig>("get_config"),
+  getStatus: (): Promise<EngineStatus> =>
+    isTauriRuntime() ? call<EngineStatus>("get_status") : browserFallbackApi.getStatus(),
+  getConfig: (): Promise<AppConfig> =>
+    isTauriRuntime() ? call<AppConfig>("get_config") : browserFallbackApi.getConfig(),
   saveConfig: (config: AppConfig): Promise<AppConfig> =>
-    call<AppConfig>("save_config", { config }),
-  startOverlay: (): Promise<EngineStatus> => call<EngineStatus>("start_overlay"),
-  stopOverlay: (): Promise<EngineStatus> => call<EngineStatus>("stop_overlay"),
-  toggleVisible: (): Promise<EngineStatus> => call<EngineStatus>("toggle_visible"),
-  togglePaused: (): Promise<EngineStatus> => call<EngineStatus>("toggle_paused"),
-  forceRescan: (): Promise<EngineStatus> => call<EngineStatus>("force_rescan"),
-  getLanguages: (): Promise<LanguageCatalog> => call<LanguageCatalog>("get_languages"),
+    isTauriRuntime() ? call<AppConfig>("save_config", { config }) : browserFallbackApi.saveConfig(config),
+  startOverlay: (): Promise<EngineStatus> =>
+    isTauriRuntime() ? call<EngineStatus>("start_overlay") : browserFallbackApi.startOverlay(),
+  stopOverlay: (): Promise<EngineStatus> =>
+    isTauriRuntime() ? call<EngineStatus>("stop_overlay") : browserFallbackApi.stopOverlay(),
+  toggleVisible: (): Promise<EngineStatus> =>
+    isTauriRuntime() ? call<EngineStatus>("toggle_visible") : browserFallbackApi.toggleVisible(),
+  togglePaused: (): Promise<EngineStatus> =>
+    isTauriRuntime() ? call<EngineStatus>("toggle_paused") : browserFallbackApi.togglePaused(),
+  forceRescan: (): Promise<EngineStatus> =>
+    isTauriRuntime() ? call<EngineStatus>("force_rescan") : browserFallbackApi.forceRescan(),
+  getLanguages: (): Promise<LanguageCatalog> =>
+    isTauriRuntime() ? call<LanguageCatalog>("get_languages") : browserFallbackApi.getLanguages(),
   translatePreview: (
     text: string,
     sourceLang?: string,
     targetLang?: string,
   ): Promise<PreviewTranslation> =>
-    call<PreviewTranslation>("translate_preview", {
-      text,
-      sourceLang: sourceLang ?? null,
-      targetLang: targetLang ?? null,
-    }),
+    isTauriRuntime()
+      ? call<PreviewTranslation>("translate_preview", {
+          text,
+          sourceLang: sourceLang ?? null,
+          targetLang: targetLang ?? null,
+        })
+      : browserFallbackApi.translatePreview(text, sourceLang, targetLang),
   downloadOfflineModel: (): Promise<string> =>
-    call<string>("download_offline_model"),
+    isTauriRuntime()
+      ? call<string>("download_offline_model")
+      : browserFallbackApi.downloadOfflineModel(),
   setupLocalEnglishToTurkish: (): Promise<EngineStatus> =>
-    call<EngineStatus>("setup_local_english_to_turkish"),
-  downloadPaddleOcr: (): Promise<string> => call<string>("download_paddle_ocr"),
-  downloadMangaOcr: (): Promise<string> => call<string>("download_manga_ocr"),
-  downloadWhisperModel: (): Promise<string> => call<string>("download_whisper_model"),
+    isTauriRuntime()
+      ? call<EngineStatus>("setup_local_english_to_turkish")
+      : browserFallbackApi.setupLocalEnglishToTurkish(),
+  downloadPaddleOcr: (): Promise<string> =>
+    isTauriRuntime() ? call<string>("download_paddle_ocr") : browserFallbackApi.downloadPaddleOcr(),
+  installLanguagePack: (langCode: string): Promise<string> =>
+    isTauriRuntime()
+      ? call<string>("install_language_pack", { langCode })
+      : browserFallbackApi.installLanguagePack(langCode),
+  downloadMangaOcr: (): Promise<string> =>
+    isTauriRuntime() ? call<string>("download_manga_ocr") : browserFallbackApi.downloadMangaOcr(),
+  downloadWhisperModel: (): Promise<string> =>
+    isTauriRuntime()
+      ? call<string>("download_whisper_model")
+      : browserFallbackApi.downloadWhisperModel(),
   setAutostart: (enabled: boolean): Promise<boolean> =>
-    call<boolean>("set_autostart", { enabled }),
+    isTauriRuntime()
+      ? call<boolean>("set_autostart", { enabled })
+      : browserFallbackApi.setAutostart(enabled),
   getMonitors: (): Promise<MonitorDescriptor[]> =>
-    call<MonitorDescriptor[]>("get_monitors"),
+    isTauriRuntime() ? call<MonitorDescriptor[]>("get_monitors") : browserFallbackApi.getMonitors(),
+  getHardwareProfile: (): Promise<HardwareProfile> =>
+    isTauriRuntime()
+      ? call<HardwareProfile>("get_hardware_profile")
+      : browserFallbackApi.getHardwareProfile(),
+  autoTuneHardware: (): Promise<AutoTuneResult> =>
+    isTauriRuntime()
+      ? call<AutoTuneResult>("auto_tune_hardware")
+      : browserFallbackApi.autoTuneHardware(),
   selectCaptureRegion: (): Promise<CaptureRegion | null> =>
-    call<CaptureRegion | null>("select_capture_region"),
+    isTauriRuntime()
+      ? call<CaptureRegion | null>("select_capture_region")
+      : browserFallbackApi.selectCaptureRegion(),
   clearCaptureRegion: (): Promise<AppConfig> =>
-    call<AppConfig>("clear_capture_region"),
+    isTauriRuntime()
+      ? call<AppConfig>("clear_capture_region")
+      : browserFallbackApi.clearCaptureRegion(),
   getByokStatus: (provider: ByokProvider): Promise<ByokKeyStatus> =>
-    call<ByokKeyStatus>("get_byok_status", { provider }),
+    isTauriRuntime()
+      ? call<ByokKeyStatus>("get_byok_status", { provider })
+      : browserFallbackApi.getByokStatus(provider),
   saveByokKey: (provider: ByokProvider, apiKey: string): Promise<ByokKeyStatus> =>
-    call<ByokKeyStatus>("save_byok_key", { provider, apiKey }),
+    isTauriRuntime()
+      ? call<ByokKeyStatus>("save_byok_key", { provider, apiKey })
+      : browserFallbackApi.saveByokKey(provider, apiKey),
 };

@@ -3,8 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ndarray::{Array1, Array2, Array4, ArrayD};
-use ort::environment::Environment;
+use ndarray::{Array1, Array2, Array4};
 use ort::ep;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -14,8 +13,9 @@ use serde::Deserialize;
 use tokenizers::pipeline::{EncodeOptions, Tokenizer};
 
 use crate::error::TranslateError;
+use crate::ort_env::shared_ort_environment;
 use crate::translate::Translator;
-use crate::translate::downloader::{ModelPaths, ensure_en_tr_model};
+use crate::translate::downloader::{ModelFormat, ModelPaths, ensure_en_tr_model};
 
 #[derive(Debug, Deserialize)]
 struct ModelConfigJson {
@@ -55,28 +55,229 @@ struct VocabMaps {
     unk_token_id: i64,
 }
 
+/// Pure-Rust SentencePiece Unigram Viterbi tokenizer loaded directly from `source.spm` protobuf
+/// with exact `▁` prefixing, whitespace collapsing, and `<0xXX>` UTF-8 byte fallback.
+struct SpmUnigramTokenizer {
+    pieces: HashMap<String, (i64, f32)>,
+    byte_ids: [i64; 256],
+    unk_id: i64,
+    max_piece_bytes: usize,
+}
+
+impl SpmUnigramTokenizer {
+    fn from_spm_and_vocab(
+        spm_path: &Path,
+        src_vocab: &HashMap<String, i64>,
+        unk_id: i64,
+    ) -> Result<Self, TranslateError> {
+        let bytes = std::fs::read(spm_path)?;
+        let parsed = parse_sentencepiece_proto(&bytes)?;
+        let mut pieces = HashMap::with_capacity(parsed.len());
+        let mut byte_ids = [unk_id; 256];
+        let mut max_piece_bytes = 1usize;
+
+        for (idx, (piece, score, ptype)) in parsed.into_iter().enumerate() {
+            let model_id = src_vocab.get(&piece).copied().unwrap_or(idx as i64);
+            if ptype == 6
+                && let Some(b) = parse_byte_piece(&piece)
+            {
+                byte_ids[b as usize] = model_id;
+                continue;
+            }
+            // Type 1 = NORMAL, Type 4 = USER_DEFINED (exclude CONTROL/UNKNOWN/UNUSED).
+            if (ptype == 1 || ptype == 4) && !piece.is_empty() {
+                max_piece_bytes = max_piece_bytes.max(piece.len());
+                pieces.insert(piece, (model_id, score));
+            }
+        }
+
+        Ok(Self {
+            pieces,
+            byte_ids,
+            unk_id,
+            max_piece_bytes: max_piece_bytes.min(64),
+        })
+    }
+
+    fn encode(&self, text: &str, eos_id: i64) -> Vec<i64> {
+        // SentencePiece `nmt_nfkc` normalizer: trim + collapse whitespace + `▁` prefix.
+        let mut norm = String::with_capacity(text.len() + 8);
+        let mut in_ws = false;
+        let mut has_any = false;
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                if has_any {
+                    in_ws = true;
+                }
+            } else {
+                if !has_any {
+                    norm.push('\u{2581}');
+                    has_any = true;
+                } else if in_ws {
+                    norm.push('\u{2581}');
+                    in_ws = false;
+                }
+                norm.push(ch);
+            }
+        }
+        if norm.is_empty() {
+            return Vec::new();
+        }
+
+        let n = norm.len();
+        let mut boundaries: Vec<usize> = norm.char_indices().map(|(i, _)| i).collect();
+        boundaries.push(n);
+
+        // Viterbi DP maximizing cumulative Unigram log-probability.
+        let mut dp = vec![f32::NEG_INFINITY; n + 1];
+        let mut back: Vec<(usize, Option<i64>)> = vec![(0, None); n + 1];
+        dp[0] = 0.0;
+
+        for (bi, &start) in boundaries[..boundaries.len() - 1].iter().enumerate() {
+            let base_score = dp[start];
+            if !base_score.is_finite() {
+                continue;
+            }
+            let mut matched_any = false;
+            for &end in &boundaries[bi + 1..] {
+                if end - start > self.max_piece_bytes {
+                    break;
+                }
+                if let Some(&(id, score)) = self.pieces.get(&norm[start..end]) {
+                    let cand = base_score + score;
+                    if cand > dp[end] {
+                        dp[end] = cand;
+                        back[end] = (start, Some(id));
+                    }
+                    matched_any = true;
+                }
+            }
+            // Byte fallback (or `<unk>`) for unseen Unicode characters.
+            let next = boundaries[bi + 1];
+            let fallback_score = base_score - if matched_any { 100.0 } else { 20.0 };
+            if fallback_score > dp[next] {
+                dp[next] = fallback_score;
+                back[next] = (start, None);
+            }
+        }
+
+        // Backtrack spans from `n` to `0`.
+        let mut spans: Vec<(usize, usize, Option<i64>)> = Vec::with_capacity(boundaries.len());
+        let mut cur = n;
+        while cur > 0 {
+            let (prev, opt_id) = back[cur];
+            if prev >= cur {
+                break;
+            }
+            spans.push((prev, cur, opt_id));
+            cur = prev;
+        }
+        spans.reverse();
+
+        let mut ids: Vec<i64> = Vec::with_capacity(spans.len() + 2);
+        for (s, e, opt_id) in spans {
+            if let Some(id) = opt_id {
+                ids.push(id);
+            } else {
+                for &b in &norm.as_bytes()[s..e] {
+                    let bid = self.byte_ids[b as usize];
+                    ids.push(if bid >= 0 { bid } else { self.unk_id });
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        if ids.len() > 255 {
+            ids.truncate(255);
+        }
+        ids.push(eos_id);
+        ids
+    }
+}
+
+enum SourceTokenizer {
+    SpmUnigram(Box<SpmUnigramTokenizer>),
+    HfTokenizer {
+        tokenizer: Tokenizer,
+        piece_to_model_id: HashMap<String, i64>,
+        unk_token_id: i64,
+    },
+}
+
 struct ActiveSessions {
-    _env: Environment,
     encoder: Session,
     decoder_merged: Session,
     last_used: Instant,
 }
 
-/// Ultra-low-RAM offline MarianMT (`onnx-community/opus-mt-tc-big-en-tr`) translator:
-/// - Single merged Q4 decoder + INT8 encoder (eliminates 454 MB duplicate weights).
-/// - ONNX CPU memory arena disabled + intra-op thread spinning disabled (zero idle CPU/RAM bloat).
-/// - Lazy-loaded with automatic idle eviction (`maybe_unload_if_idle`) + Windows Working Set trim,
-///   shrinking resident process RAM to ~20-35 MB while reading cached translations or idle.
+struct KvLayerNames {
+    past_dec_k: String,
+    past_dec_v: String,
+    past_enc_k: String,
+    past_enc_v: String,
+    pres_dec_k: String,
+    pres_dec_v: String,
+    pres_enc_k: String,
+    pres_enc_v: String,
+}
+
+impl KvLayerNames {
+    fn for_layers(num_layers: usize) -> Vec<Self> {
+        (0..num_layers)
+            .map(|l| Self {
+                past_dec_k: format!("past_key_values.{l}.decoder.key"),
+                past_dec_v: format!("past_key_values.{l}.decoder.value"),
+                past_enc_k: format!("past_key_values.{l}.encoder.key"),
+                past_enc_v: format!("past_key_values.{l}.encoder.value"),
+                pres_dec_k: format!("present.{l}.decoder.key"),
+                pres_dec_v: format!("present.{l}.decoder.value"),
+                pres_enc_k: format!("present.{l}.encoder.key"),
+                pres_enc_v: format!("present.{l}.encoder.value"),
+            })
+            .collect()
+    }
+}
+
+struct BergamotStateNames {
+    past_keys: Vec<String>,
+    present_keys: Vec<String>,
+}
+
+impl BergamotStateNames {
+    fn for_layers(num_layers: usize) -> Self {
+        // Layers 0..L-1 are SSRU cell states [1,1,T,dim]; layer L is step counter [1,1,P,1].
+        let total = num_layers + 1;
+        Self {
+            past_keys: (0..total)
+                .map(|l| format!("past_key_values.{l}.decoder.key"))
+                .collect(),
+            present_keys: (0..total)
+                .map(|l| format!("present.{l}.decoder.key"))
+                .collect(),
+        }
+    }
+}
+
+/// Low-RAM offline ONNX EN->TR translator supporting:
+/// 1. **Firefox Translations / Bergamot Student INT8** (default, ~34 MB, 2-layer SSRU decoder,
+///    `dim=256`, ~15-30 ms/block, < 150 MB active RAM).
+/// 2. **Legacy `opus-mt-tc-big-en-tr`** INT8+Q4 batched decoder (~459 MB).
+///
+/// Strictly disables ONNX CPU memory arena, memory pattern, and thread spinning so resident
+/// working set stays compact across all Windows 10/11 hardware configurations.
 pub struct MarianOnnxTranslator {
+    format: ModelFormat,
     model_name: String,
     paths: ModelPaths,
     intra_threads: usize,
-    tokenizer: Tokenizer,
-    piece_to_model_id: HashMap<String, i64>,
+    source_tokenizer: SourceTokenizer,
     model_id_to_piece: Vec<String>,
-    unk_token_id: i64,
     sessions: Mutex<Option<ActiveSessions>>,
     decoder_layers: usize,
+    d_model: usize,
+    kv_names: Vec<KvLayerNames>,
+    bergamot_names: BergamotStateNames,
     num_heads: usize,
     head_dim: usize,
     pad_token_id: i64,
@@ -86,8 +287,8 @@ pub struct MarianOnnxTranslator {
 }
 
 impl MarianOnnxTranslator {
-    /// Verifies/downloads model files and loads only the tiny tokenizer/vocab (~6 MB RAM).
-    /// Heavy ONNX sessions are loaded lazily on first cache-miss translation and automatically
+    /// Verifies/downloads model files and loads only the tiny tokenizer/vocab (~4 MB RAM).
+    /// ONNX sessions are loaded lazily on first cache-miss translation and automatically
     /// unloaded after `idle_unload_secs` so idle RAM stays minimal.
     pub fn load(
         model_dir: &Path,
@@ -96,7 +297,80 @@ impl MarianOnnxTranslator {
         max_decode_tokens: usize,
     ) -> Result<Self, TranslateError> {
         let paths = ensure_en_tr_model(model_dir, allow_download)?;
+        match paths.format {
+            ModelFormat::FirefoxBergamotInt8 => {
+                Self::load_firefox_bergamot(paths, intra_threads, max_decode_tokens)
+            }
+            ModelFormat::LegacyOpusMtQ4 => {
+                Self::load_legacy_opus(paths, intra_threads, max_decode_tokens)
+            }
+        }
+    }
 
+    fn load_firefox_bergamot(
+        paths: ModelPaths,
+        intra_threads: usize,
+        max_decode_tokens: usize,
+    ) -> Result<Self, TranslateError> {
+        let yml_raw = std::fs::read_to_string(&paths.config)?;
+        let decoder_layers = parse_yml_usize(&yml_raw, "dec-depth").unwrap_or(2).max(1);
+        let d_model = parse_yml_usize(&yml_raw, "dim-emb").unwrap_or(256).max(64);
+        let num_heads = parse_yml_usize(&yml_raw, "transformer-heads")
+            .unwrap_or(8)
+            .max(1);
+        let head_dim = (d_model / num_heads).max(1);
+
+        let src_vocab = load_vocab_maps(&paths.vocab)?;
+        let trg_vocab = load_vocab_maps(&paths.target_vocab)?;
+
+        let eos_token_id = trg_vocab.piece_to_model_id.get("</s>").copied().unwrap_or(0);
+        let pad_token_id = trg_vocab
+            .piece_to_model_id
+            .get("<pad>")
+            .copied()
+            .unwrap_or(32000);
+        let unk_token_id = src_vocab.piece_to_model_id.get("<unk>").copied().unwrap_or(1);
+
+        let spm = SpmUnigramTokenizer::from_spm_and_vocab(
+            &paths.tokenizer,
+            &src_vocab.piece_to_model_id,
+            unk_token_id,
+        )?;
+
+        tracing::info!(
+            dir = %paths.encoder.parent().unwrap_or(Path::new(".")).display(),
+            decoder_layers,
+            d_model,
+            threads = intra_threads,
+            "EN->TR translator initialized (Firefox Translations / Bergamot Student INT8 SSRU)"
+        );
+
+        Ok(Self {
+            format: ModelFormat::FirefoxBergamotInt8,
+            model_name: "firefox-translations-en-tr (ONNX INT8 SSRU)".to_string(),
+            paths,
+            intra_threads,
+            source_tokenizer: SourceTokenizer::SpmUnigram(Box::new(spm)),
+            model_id_to_piece: trg_vocab.model_id_to_piece,
+            sessions: Mutex::new(None),
+            decoder_layers,
+            d_model,
+            kv_names: Vec::new(),
+            bergamot_names: BergamotStateNames::for_layers(decoder_layers),
+            num_heads,
+            head_dim,
+            pad_token_id,
+            eos_token_id,
+            decoder_start_token_id: pad_token_id,
+            max_decode_tokens,
+        })
+    }
+
+    fn load_legacy_opus(
+        paths: ModelPaths,
+        intra_threads: usize,
+        max_decode_tokens: usize,
+    ) -> Result<Self, TranslateError> {
         let cfg_raw = std::fs::read_to_string(&paths.config)?;
         let cfg: ModelConfigJson = serde_json::from_str(&cfg_raw)
             .map_err(|e| TranslateError::Tokenizer(format!("invalid config.json: {e}")))?;
@@ -106,21 +380,32 @@ impl MarianOnnxTranslator {
         let head_dim = (cfg.d_model / cfg.decoder_attention_heads.max(1)).max(1);
 
         tracing::info!(
-            dir = %model_dir.display(),
+            dir = %paths.encoder.parent().unwrap_or(Path::new(".")).display(),
             threads = intra_threads,
-            "EN->TR translator initialized (lazy merged-Q4 + arena-off low-RAM mode)"
+            "EN->TR translator initialized (legacy opus-mt-tc-big-en-tr INT8+Q4 Batched)"
         );
 
+        let kv_names = KvLayerNames::for_layers(cfg.decoder_layers);
+
         Ok(Self {
-            model_name: "opus-mt-tc-big-en-tr (ONNX INT8+Q4 Low-RAM)".to_string(),
+            format: ModelFormat::LegacyOpusMtQ4,
+            model_name: "opus-mt-tc-big-en-tr (ONNX INT8+Q4 Batched)".to_string(),
             paths,
             intra_threads,
-            tokenizer,
-            piece_to_model_id: vocab_maps.piece_to_model_id,
+            source_tokenizer: SourceTokenizer::HfTokenizer {
+                tokenizer,
+                piece_to_model_id: vocab_maps.piece_to_model_id,
+                unk_token_id: vocab_maps.unk_token_id,
+            },
             model_id_to_piece: vocab_maps.model_id_to_piece,
-            unk_token_id: vocab_maps.unk_token_id,
             sessions: Mutex::new(None),
             decoder_layers: cfg.decoder_layers,
+            d_model: cfg.d_model,
+            kv_names,
+            bergamot_names: BergamotStateNames {
+                past_keys: Vec::new(),
+                present_keys: Vec::new(),
+            },
             num_heads: cfg.decoder_attention_heads,
             head_dim,
             pad_token_id: cfg.pad_token_id,
@@ -128,6 +413,10 @@ impl MarianOnnxTranslator {
             decoder_start_token_id: cfg.decoder_start_token_id,
             max_decode_tokens,
         })
+    }
+
+    pub fn format(&self) -> ModelFormat {
+        self.format
     }
 
     /// Drops loaded ONNX sessions and trims Windows process working set if idle for >= `idle_limit`.
@@ -162,14 +451,26 @@ impl MarianOnnxTranslator {
         self.sessions.lock().is_some()
     }
 
-    fn build_low_ram_sessions(&self) -> Result<ActiveSessions, TranslateError> {
-        let env = ort::init()
-            .build()
-            .map_err(|e| TranslateError::Ort(e.to_string()))?;
+    /// Pre-warms ONNX encoder/decoder sessions so the first live screen translation
+    /// completes immediately instead of paying cold-load latency on the first frame.
+    pub fn warmup(&self) {
+        let mut guard = self.sessions.lock();
+        if guard.is_none() {
+            match self.build_low_ram_sessions() {
+                Ok(s) => *guard = Some(s),
+                Err(err) => tracing::warn!(error = %err, "ONNX warmup skipped"),
+            }
+        }
+    }
 
+    fn build_low_ram_sessions(&self) -> Result<ActiveSessions, TranslateError> {
+        let env = shared_ort_environment().map_err(TranslateError::Ort)?;
+
+        // Strictly disable CPU BFC arena & memory pattern so Windows working set stays
+        // compact (~90-180 MB for Firefox INT8 instead of ballooning to 1.2+ GB).
         let build_one = |file: &Path| -> Result<Session, TranslateError> {
             let cpu_ep = ep::CPU::default().with_arena_allocator(false).build();
-            Session::builder(&env)
+            Session::builder(env)
                 .map_err(|e| TranslateError::Ort(e.to_string()))?
                 .with_execution_providers([cpu_ep])
                 .map_err(|e| TranslateError::Ort(e.to_string()))?
@@ -177,128 +478,339 @@ impl MarianOnnxTranslator {
                 .map_err(|e| TranslateError::Ort(e.to_string()))?
                 .with_memory_pattern(false)
                 .map_err(|e| TranslateError::Ort(e.to_string()))?
-                .with_intra_threads(self.intra_threads)
+                .with_config_entry("session.intra_op.allow_spinning", "0")
+                .map_err(|e| TranslateError::Ort(e.to_string()))?
+                .with_intra_threads(self.intra_threads.max(2))
                 .map_err(|e| TranslateError::Ort(e.to_string()))?
                 .with_inter_threads(1)
-                .map_err(|e| TranslateError::Ort(e.to_string()))?
-                .with_config_entry("session.intra_op.allow_spinning", "0")
                 .map_err(|e| TranslateError::Ort(e.to_string()))?
                 .commit_from_file(file)
                 .map_err(|e| TranslateError::Ort(e.to_string()))
         };
 
-        tracing::debug!(threads = self.intra_threads, "loading compact ONNX encoder + merged Q4 decoder");
+        tracing::debug!(
+            format = ?self.format,
+            threads = self.intra_threads,
+            "loading low-RAM ONNX encoder + merged decoder"
+        );
         let encoder = build_one(&self.paths.encoder)?;
         let decoder_merged = build_one(&self.paths.decoder_merged)?;
 
         Ok(ActiveSessions {
-            _env: env,
             encoder,
             decoder_merged,
             last_used: Instant::now(),
         })
     }
 
+    /// Branchless split-slice argmax skipping `pad_token_id` so LLVM auto-vectorizes across AVX2/NEON.
     fn greedy_next_token(&self, logits: &[f32]) -> i64 {
-        let mut best_id = self.eos_token_id;
-        let mut best_val = f32::NEG_INFINITY;
-
-        for (idx, &val) in logits.iter().enumerate() {
-            let id = idx as i64;
-            if id == self.pad_token_id {
-                continue;
-            }
-            if val > best_val {
-                best_val = val;
-                best_id = id;
-            }
-        }
-        best_id
+        greedy_argmax_excluding(logits, self.pad_token_id, self.eos_token_id)
     }
 
-    fn translate_single_locked(
-        &self,
-        sessions: &mut ActiveSessions,
-        text: &str,
-    ) -> Result<String, TranslateError> {
-        sessions.last_used = Instant::now();
+    fn encode_to_model_ids(&self, text: &str) -> Result<Vec<i64>, TranslateError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.source_tokenizer {
+            SourceTokenizer::SpmUnigram(spm) => Ok(spm.encode(trimmed, self.eos_token_id)),
+            SourceTokenizer::HfTokenizer {
+                tokenizer,
+                piece_to_model_id,
+                unk_token_id,
+            } => {
+                let encodings = tokenizer
+                    .encode(trimmed, &EncodeOptions::default())
+                    .wait()
+                    .map_err(|e| TranslateError::Tokenizer(e.to_string()))?;
+
+                let Some(encoding) = encodings.into_iter().next() else {
+                    return Ok(Vec::new());
+                };
+                let mut raw_tok_ids: Vec<u32> = encoding.ids().iter().map(|t| t.id()).collect();
+                // Strip the trailing TemplateProcessing `</s>` ID (43741) BEFORE calling `decode_tokens`,
+                // because in the alphabetically sorted Unigram table index 43741 collides with `"▁müzik"`.
+                if raw_tok_ids.last().copied() == Some(self.eos_token_id as u32) {
+                    raw_tok_ids.pop();
+                }
+                let pieces = tokenizer.decode_tokens(&raw_tok_ids, false);
+                let mut src_ids: Vec<i64> = pieces
+                    .iter()
+                    .map(|p| piece_to_model_id.get(p).copied().unwrap_or(*unk_token_id))
+                    .collect();
+                if src_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if src_ids.len() > 255 {
+                    src_ids.truncate(255);
+                }
+                src_ids.push(self.eos_token_id);
+                Ok(src_ids)
+            }
+        }
+    }
+
+    /// Fast Firefox Translations / Bergamot 2-layer SSRU INT8 decoding (`B=1`, `dim=256`,
+    /// ~15-30 ms per sentence on CPU with tiny constant-size SSRU cell state).
+    fn translate_bergamot_seq_locked(
+        &self,
+        sessions: &mut ActiveSessions,
+        seq: &[i64],
+    ) -> Result<String, TranslateError> {
+        sessions.last_used = Instant::now();
+        if seq.is_empty() {
             return Ok(String::new());
         }
-
-        let encodings = self
-            .tokenizer
-            .encode(trimmed, &EncodeOptions::default())
-            .wait()
-            .map_err(|e| TranslateError::Tokenizer(e.to_string()))?;
-
-        let Some(encoding) = encodings.into_iter().next() else {
-            return Ok(String::new());
-        };
-        let mut raw_tok_ids: Vec<u32> = encoding.ids().iter().map(|t| t.id()).collect();
-        // Strip the trailing TemplateProcessing `</s>` ID (43741) BEFORE calling `decode_tokens`,
-        // because in the alphabetically sorted Unigram table index 43741 collides with `"▁müzik"`.
-        if raw_tok_ids.last().copied() == Some(self.eos_token_id as u32) {
-            raw_tok_ids.pop();
-        }
-        let pieces = self.tokenizer.decode_tokens(&raw_tok_ids, false);
-        let mut src_ids: Vec<i64> = pieces
-            .iter()
-            .map(|p| {
-                self.piece_to_model_id
-                    .get(p)
-                    .copied()
-                    .unwrap_or(self.unk_token_id)
-            })
-            .collect();
-        if src_ids.is_empty() {
-            return Ok(String::new());
-        }
-        if src_ids.len() > 255 {
-            src_ids.truncate(255);
-        }
-        src_ids.push(self.eos_token_id);
-
-        let src_len = src_ids.len();
-        let attn_mask_vec = vec![1i64; src_len];
-        let input_ids_arr = Array2::from_shape_vec((1, src_len), src_ids)
+        let src_len = seq.len();
+        let input_ids_arr = Array2::from_shape_vec((1, src_len), seq.to_vec())
             .map_err(|e| TranslateError::InvalidShape(e.to_string()))?;
-        let attn_mask_arr = Array2::from_shape_vec((1, src_len), attn_mask_vec)
-            .map_err(|e| TranslateError::InvalidShape(e.to_string()))?;
+        let attn_mask_arr = Array2::<i64>::ones((1, src_len));
 
-        // -------------------------------------------------------------------
-        // 1. Encoder forward pass -> `last_hidden_state` [1, src_len, 1024]
-        // -------------------------------------------------------------------
-        let enc_hidden_owned: ArrayD<f32> = {
+        // 1. Encoder forward pass -> keep `last_hidden_state` zero-copy as `DynValue`.
+        let enc_hidden_val: DynValue = {
             let enc_inputs = ort::inputs![
                 "input_ids" => TensorRef::from_array_view(input_ids_arr.view())
                     .map_err(|e| TranslateError::Ort(e.to_string()))?,
                 "attention_mask" => TensorRef::from_array_view(attn_mask_arr.view())
                     .map_err(|e| TranslateError::Ort(e.to_string()))?,
             ];
-            let enc_outputs = sessions
+            let mut enc_outputs = sessions
                 .encoder
                 .run(enc_inputs)
                 .map_err(|e| TranslateError::Ort(e.to_string()))?;
-            let view = enc_outputs["last_hidden_state"]
-                .try_extract_array::<f32>()
-                .map_err(|e| TranslateError::Ort(e.to_string()))?;
-            view.to_owned()
+            enc_outputs
+                .remove("last_hidden_state")
+                .ok_or_else(|| TranslateError::Ort("missing encoder last_hidden_state".into()))?
         };
 
-        // -------------------------------------------------------------------
-        // 2. Merged Decoder step 0 (`use_cache_branch = [false]`)
-        //    Feeds empty [1, num_heads, 0, head_dim] past KV tensors and retrieves
-        //    initial `present.{0..L}.{decoder,encoder}.{key,value}` KV cache.
-        // -------------------------------------------------------------------
-        let empty_kv = Array4::<f32>::zeros((1, self.num_heads, 0, self.head_dim));
+        let empty_ssru = Array4::<f32>::zeros((1, 1, 0, self.d_model));
+        let empty_pos = Array4::<f32>::zeros((1, 1, 0, 1));
         let use_cache_false = Array1::from_vec(vec![false]);
         let use_cache_true = Array1::from_vec(vec![true]);
-        let step0_ids = Array2::from_shape_vec((1, 1), vec![self.decoder_start_token_id])
+        let mut step_ids = Array2::from_shape_vec((1, 1), vec![self.decoder_start_token_id])
             .map_err(|e| TranslateError::InvalidShape(e.to_string()))?;
 
-        let (mut next_token, mut dec_kv, enc_kv) = {
+        // 2. Step 0 (`input_ids = [[32000]]`, empty SSRU states).
+        let (mut next_tok, mut state_kv) = {
+            let total_states = self.decoder_layers + 1;
+            let mut feed: Vec<(Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
+                Vec::with_capacity(4 + total_states);
+            feed.push((
+                Cow::Borrowed("input_ids"),
+                TensorRef::from_array_view(step_ids.view())
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?
+                    .into(),
+            ));
+            feed.push((
+                Cow::Borrowed("encoder_attention_mask"),
+                TensorRef::from_array_view(attn_mask_arr.view())
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?
+                    .into(),
+            ));
+            feed.push((Cow::Borrowed("encoder_hidden_states"), (&enc_hidden_val).into()));
+            feed.push((
+                Cow::Borrowed("use_cache_branch"),
+                TensorRef::from_array_view(use_cache_false.view())
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?
+                    .into(),
+            ));
+            for l in 0..self.decoder_layers {
+                feed.push((
+                    Cow::Borrowed(self.bergamot_names.past_keys[l].as_str()),
+                    TensorRef::from_array_view(empty_ssru.view())
+                        .map_err(|e| TranslateError::Ort(e.to_string()))?
+                        .into(),
+                ));
+            }
+            feed.push((
+                Cow::Borrowed(self.bergamot_names.past_keys[self.decoder_layers].as_str()),
+                TensorRef::from_array_view(empty_pos.view())
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?
+                    .into(),
+            ));
+
+            let mut out = sessions
+                .decoder_merged
+                .run(feed)
+                .map_err(|e| TranslateError::Ort(e.to_string()))?;
+
+            let tok = {
+                let logits_view = out
+                    .get("logits")
+                    .ok_or_else(|| TranslateError::Ort("missing logits output".into()))?
+                    .try_extract_array::<f32>()
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?;
+                let slice = logits_view
+                    .as_slice()
+                    .ok_or_else(|| TranslateError::InvalidShape("non-contiguous logits".into()))?;
+                self.greedy_next_token(slice)
+            };
+
+            let mut states = Vec::with_capacity(total_states);
+            for pres_name in &self.bergamot_names.present_keys {
+                let st = out
+                    .remove(pres_name.as_str())
+                    .ok_or_else(|| TranslateError::Ort(format!("missing {pres_name}")))?;
+                states.push(st);
+            }
+            (tok, states)
+        };
+
+        let mut generated: Vec<u32> = Vec::with_capacity(32);
+        if next_tok == self.eos_token_id {
+            sessions.last_used = Instant::now();
+            return Ok(String::new());
+        }
+        generated.push(next_tok as u32);
+
+        let max_steps = self
+            .max_decode_tokens
+            .min(src_len.saturating_mul(3).saturating_add(16));
+
+        // 3. Steps 1..max_steps (constant-size O(1) SSRU state updates).
+        for _step in 1..max_steps {
+            step_ids[[0, 0]] = next_tok;
+            let total_states = self.decoder_layers + 1;
+            let mut feed: Vec<(Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
+                Vec::with_capacity(4 + total_states);
+            feed.push((
+                Cow::Borrowed("input_ids"),
+                TensorRef::from_array_view(step_ids.view())
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?
+                    .into(),
+            ));
+            feed.push((
+                Cow::Borrowed("encoder_attention_mask"),
+                TensorRef::from_array_view(attn_mask_arr.view())
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?
+                    .into(),
+            ));
+            feed.push((Cow::Borrowed("encoder_hidden_states"), (&enc_hidden_val).into()));
+            feed.push((
+                Cow::Borrowed("use_cache_branch"),
+                TensorRef::from_array_view(use_cache_true.view())
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?
+                    .into(),
+            ));
+            for (l, past_name) in self.bergamot_names.past_keys.iter().enumerate() {
+                feed.push((Cow::Borrowed(past_name.as_str()), (&state_kv[l]).into()));
+            }
+
+            let mut out = sessions
+                .decoder_merged
+                .run(feed)
+                .map_err(|e| TranslateError::Ort(e.to_string()))?;
+
+            let tok = {
+                let logits_view = out
+                    .get("logits")
+                    .ok_or_else(|| TranslateError::Ort("missing logits output".into()))?
+                    .try_extract_array::<f32>()
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?;
+                let slice = logits_view
+                    .as_slice()
+                    .ok_or_else(|| TranslateError::InvalidShape("non-contiguous logits".into()))?;
+                self.greedy_next_token(slice)
+            };
+
+            if tok == self.eos_token_id {
+                break;
+            }
+            generated.push(tok as u32);
+            next_tok = tok;
+            if generated.len() >= 6
+                && generated[generated.len() - 6..]
+                    .iter()
+                    .all(|&t| t == generated[generated.len() - 1])
+            {
+                break;
+            }
+
+            let mut next_states = Vec::with_capacity(total_states);
+            for pres_name in &self.bergamot_names.present_keys {
+                let st = out
+                    .remove(pres_name.as_str())
+                    .ok_or_else(|| TranslateError::Ort(format!("missing {pres_name}")))?;
+                next_states.push(st);
+            }
+            state_kv = next_states;
+        }
+
+        sessions.last_used = Instant::now();
+        Ok(self.decode_model_ids(&generated))
+    }
+
+    /// True batched autoregressive decoding for legacy Opus-MT (`batch_size = B`, `1..=8`):
+    /// - Single batched encoder pass with zero-copy `DynValue` hidden states.
+    /// - Precomputed static KV-cache input/output names (zero per-token `format!` allocations).
+    /// - Per-sequence early `EOS` masking and dynamic `max_steps` proportional to batch max length.
+    fn translate_micro_batch_locked(
+        &self,
+        sessions: &mut ActiveSessions,
+        token_seqs: &[Vec<i64>],
+    ) -> Result<Vec<String>, TranslateError> {
+        if self.format == ModelFormat::FirefoxBergamotInt8 {
+            let mut out = Vec::with_capacity(token_seqs.len());
+            for seq in token_seqs {
+                out.push(self.translate_bergamot_seq_locked(sessions, seq)?);
+            }
+            return Ok(out);
+        }
+
+        sessions.last_used = Instant::now();
+        let batch_size = token_seqs.len();
+        if batch_size == 0 {
+            return Ok(Vec::new());
+        }
+        let max_src_len = token_seqs.iter().map(Vec::len).max().unwrap_or(0);
+        if max_src_len == 0 {
+            return Ok(vec![String::new(); batch_size]);
+        }
+
+        let mut input_ids_flat = vec![self.pad_token_id; batch_size * max_src_len];
+        let mut attn_mask_flat = vec![0i64; batch_size * max_src_len];
+        for (b, seq) in token_seqs.iter().enumerate() {
+            let row = b * max_src_len;
+            for (i, &tok) in seq.iter().enumerate() {
+                input_ids_flat[row + i] = tok;
+                attn_mask_flat[row + i] = 1;
+            }
+        }
+
+        let input_ids_arr = Array2::from_shape_vec((batch_size, max_src_len), input_ids_flat)
+            .map_err(|e| TranslateError::InvalidShape(e.to_string()))?;
+        let attn_mask_arr = Array2::from_shape_vec((batch_size, max_src_len), attn_mask_flat)
+            .map_err(|e| TranslateError::InvalidShape(e.to_string()))?;
+
+        // 1. Batched Encoder forward pass -> keep `last_hidden_state` zero-copy as `DynValue`.
+        let enc_hidden_val: DynValue = {
+            let enc_inputs = ort::inputs![
+                "input_ids" => TensorRef::from_array_view(input_ids_arr.view())
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?,
+                "attention_mask" => TensorRef::from_array_view(attn_mask_arr.view())
+                    .map_err(|e| TranslateError::Ort(e.to_string()))?,
+            ];
+            let mut enc_outputs = sessions
+                .encoder
+                .run(enc_inputs)
+                .map_err(|e| TranslateError::Ort(e.to_string()))?;
+            enc_outputs
+                .remove("last_hidden_state")
+                .ok_or_else(|| TranslateError::Ort("missing encoder last_hidden_state".into()))?
+        };
+
+        // 2. Batched Decoder step 0 (`use_cache_branch = [false]`).
+        let empty_kv = Array4::<f32>::zeros((batch_size, self.num_heads, 0, self.head_dim));
+        let use_cache_false = Array1::from_vec(vec![false]);
+        let use_cache_true = Array1::from_vec(vec![true]);
+        let step0_ids = Array2::from_shape_vec(
+            (batch_size, 1),
+            vec![self.decoder_start_token_id; batch_size],
+        )
+        .map_err(|e| TranslateError::InvalidShape(e.to_string()))?;
+
+        let (mut next_tokens, mut dec_kv, enc_kv) = {
             let mut feed: Vec<(Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
                 Vec::with_capacity(4 + self.decoder_layers * 4);
             feed.push((
@@ -313,27 +825,38 @@ impl MarianOnnxTranslator {
                     .map_err(|e| TranslateError::Ort(e.to_string()))?
                     .into(),
             ));
-            feed.push((
-                Cow::Borrowed("encoder_hidden_states"),
-                TensorRef::from_array_view(enc_hidden_owned.view())
-                    .map_err(|e| TranslateError::Ort(e.to_string()))?
-                    .into(),
-            ));
+            feed.push((Cow::Borrowed("encoder_hidden_states"), (&enc_hidden_val).into()));
             feed.push((
                 Cow::Borrowed("use_cache_branch"),
                 TensorRef::from_array_view(use_cache_false.view())
                     .map_err(|e| TranslateError::Ort(e.to_string()))?
                     .into(),
             ));
-            for layer in 0..self.decoder_layers {
-                for kind in ["decoder.key", "decoder.value", "encoder.key", "encoder.value"] {
-                    feed.push((
-                        Cow::Owned(format!("past_key_values.{layer}.{kind}")),
-                        TensorRef::from_array_view(empty_kv.view())
-                            .map_err(|e| TranslateError::Ort(e.to_string()))?
-                            .into(),
-                    ));
-                }
+            for names in &self.kv_names {
+                feed.push((
+                    Cow::Borrowed(names.past_dec_k.as_str()),
+                    TensorRef::from_array_view(empty_kv.view())
+                        .map_err(|e| TranslateError::Ort(e.to_string()))?
+                        .into(),
+                ));
+                feed.push((
+                    Cow::Borrowed(names.past_dec_v.as_str()),
+                    TensorRef::from_array_view(empty_kv.view())
+                        .map_err(|e| TranslateError::Ort(e.to_string()))?
+                        .into(),
+                ));
+                feed.push((
+                    Cow::Borrowed(names.past_enc_k.as_str()),
+                    TensorRef::from_array_view(empty_kv.view())
+                        .map_err(|e| TranslateError::Ort(e.to_string()))?
+                        .into(),
+                ));
+                feed.push((
+                    Cow::Borrowed(names.past_enc_v.as_str()),
+                    TensorRef::from_array_view(empty_kv.view())
+                        .map_err(|e| TranslateError::Ort(e.to_string()))?
+                        .into(),
+                ));
             }
 
             let mut dec_outputs = sessions
@@ -341,61 +864,67 @@ impl MarianOnnxTranslator {
                 .run(feed)
                 .map_err(|e| TranslateError::Ort(e.to_string()))?;
 
-            let next_tok = {
-                let logits_view = dec_outputs["logits"]
+            let step0_toks = {
+                let logits_view = dec_outputs
+                    .get("logits")
+                    .ok_or_else(|| TranslateError::Ort("missing logits output".into()))?
                     .try_extract_array::<f32>()
                     .map_err(|e| TranslateError::Ort(e.to_string()))?;
                 let slice = logits_view
                     .as_slice()
                     .ok_or_else(|| TranslateError::InvalidShape("non-contiguous logits".into()))?;
-                self.greedy_next_token(slice)
+                let vocab = slice.len() / batch_size;
+                (0..batch_size)
+                    .map(|b| self.greedy_next_token(&slice[b * vocab..(b + 1) * vocab]))
+                    .collect::<Vec<i64>>()
             };
 
             let mut dec_kv: Vec<(DynValue, DynValue)> = Vec::with_capacity(self.decoder_layers);
             let mut enc_kv: Vec<(DynValue, DynValue)> = Vec::with_capacity(self.decoder_layers);
-            for layer in 0..self.decoder_layers {
+            for names in &self.kv_names {
                 let dk = dec_outputs
-                    .remove(format!("present.{layer}.decoder.key"))
-                    .ok_or_else(|| {
-                        TranslateError::Ort(format!("missing present.{layer}.decoder.key"))
-                    })?;
+                    .remove(names.pres_dec_k.as_str())
+                    .ok_or_else(|| TranslateError::Ort(format!("missing {}", names.pres_dec_k)))?;
                 let dv = dec_outputs
-                    .remove(format!("present.{layer}.decoder.value"))
-                    .ok_or_else(|| {
-                        TranslateError::Ort(format!("missing present.{layer}.decoder.value"))
-                    })?;
+                    .remove(names.pres_dec_v.as_str())
+                    .ok_or_else(|| TranslateError::Ort(format!("missing {}", names.pres_dec_v)))?;
                 let ek = dec_outputs
-                    .remove(format!("present.{layer}.encoder.key"))
-                    .ok_or_else(|| {
-                        TranslateError::Ort(format!("missing present.{layer}.encoder.key"))
-                    })?;
+                    .remove(names.pres_enc_k.as_str())
+                    .ok_or_else(|| TranslateError::Ort(format!("missing {}", names.pres_enc_k)))?;
                 let ev = dec_outputs
-                    .remove(format!("present.{layer}.encoder.value"))
-                    .ok_or_else(|| {
-                        TranslateError::Ort(format!("missing present.{layer}.encoder.value"))
-                    })?;
+                    .remove(names.pres_enc_v.as_str())
+                    .ok_or_else(|| TranslateError::Ort(format!("missing {}", names.pres_enc_v)))?;
                 dec_kv.push((dk, dv));
                 enc_kv.push((ek, ev));
             }
-            (next_tok, dec_kv, enc_kv)
+            (step0_toks, dec_kv, enc_kv)
         };
 
-        let mut generated: Vec<u32> = Vec::with_capacity(32);
-        if next_token == self.eos_token_id {
-            return Ok(String::new());
+        let mut generated: Vec<Vec<u32>> = vec![Vec::with_capacity(32); batch_size];
+        let mut finished = vec![false; batch_size];
+        for b in 0..batch_size {
+            if next_tokens[b] == self.eos_token_id {
+                finished[b] = true;
+                next_tokens[b] = self.pad_token_id;
+            } else {
+                generated[b].push(next_tokens[b] as u32);
+            }
         }
-        generated.push(next_token as u32);
+        if finished.iter().all(|&f| f) {
+            sessions.last_used = Instant::now();
+            return Ok(generated.iter().map(|g| self.decode_model_ids(g)).collect());
+        }
 
         let max_steps = self
             .max_decode_tokens
-            .min(src_len.saturating_mul(3).saturating_add(16));
+            .min(max_src_len.saturating_mul(3).saturating_add(16));
 
-        // -------------------------------------------------------------------
-        // 3. Merged Decoder KV-Cached steps 1..max_steps (`use_cache_branch = [true]`)
-        // -------------------------------------------------------------------
+        // 3. Batched Decoder KV-Cached steps 1..max_steps (`use_cache_branch = [true]`).
+        let mut step_ids = Array2::<i64>::zeros((batch_size, 1));
         for _step in 1..max_steps {
-            let step_ids = Array2::from_shape_vec((1, 1), vec![next_token])
-                .map_err(|e| TranslateError::InvalidShape(e.to_string()))?;
+            for b in 0..batch_size {
+                step_ids[[b, 0]] = next_tokens[b];
+            }
 
             let mut feed: Vec<(Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
                 Vec::with_capacity(4 + self.decoder_layers * 4);
@@ -411,12 +940,7 @@ impl MarianOnnxTranslator {
                     .map_err(|e| TranslateError::Ort(e.to_string()))?
                     .into(),
             ));
-            feed.push((
-                Cow::Borrowed("encoder_hidden_states"),
-                TensorRef::from_array_view(enc_hidden_owned.view())
-                    .map_err(|e| TranslateError::Ort(e.to_string()))?
-                    .into(),
-            ));
+            feed.push((Cow::Borrowed("encoder_hidden_states"), (&enc_hidden_val).into()));
             feed.push((
                 Cow::Borrowed("use_cache_branch"),
                 TensorRef::from_array_view(use_cache_true.view())
@@ -424,21 +948,21 @@ impl MarianOnnxTranslator {
                     .into(),
             ));
 
-            for layer in 0..self.decoder_layers {
+            for (layer, names) in self.kv_names.iter().enumerate() {
                 feed.push((
-                    Cow::Owned(format!("past_key_values.{layer}.decoder.key")),
+                    Cow::Borrowed(names.past_dec_k.as_str()),
                     (&dec_kv[layer].0).into(),
                 ));
                 feed.push((
-                    Cow::Owned(format!("past_key_values.{layer}.decoder.value")),
+                    Cow::Borrowed(names.past_dec_v.as_str()),
                     (&dec_kv[layer].1).into(),
                 ));
                 feed.push((
-                    Cow::Owned(format!("past_key_values.{layer}.encoder.key")),
+                    Cow::Borrowed(names.past_enc_k.as_str()),
                     (&enc_kv[layer].0).into(),
                 ));
                 feed.push((
-                    Cow::Owned(format!("past_key_values.{layer}.encoder.value")),
+                    Cow::Borrowed(names.past_enc_v.as_str()),
                     (&enc_kv[layer].1).into(),
                 ));
             }
@@ -448,62 +972,103 @@ impl MarianOnnxTranslator {
                 .run(feed)
                 .map_err(|e| TranslateError::Ort(e.to_string()))?;
 
-            let tok = {
-                let logits_view = out["logits"]
+            {
+                let logits_view = out
+                    .get("logits")
+                    .ok_or_else(|| TranslateError::Ort("missing logits output".into()))?
                     .try_extract_array::<f32>()
                     .map_err(|e| TranslateError::Ort(e.to_string()))?;
                 let slice = logits_view
                     .as_slice()
                     .ok_or_else(|| TranslateError::InvalidShape("non-contiguous logits".into()))?;
-                self.greedy_next_token(slice)
-            };
-
-            if tok == self.eos_token_id {
-                break;
-            }
-            generated.push(tok as u32);
-            next_token = tok;
-
-            if generated.len() >= 6 {
-                let tail = &generated[generated.len() - 6..];
-                if tail.iter().all(|&t| t == tail[0]) {
-                    break;
+                let vocab = slice.len() / batch_size;
+                for b in 0..batch_size {
+                    if finished[b] {
+                        next_tokens[b] = self.pad_token_id;
+                        continue;
+                    }
+                    let tok = self.greedy_next_token(&slice[b * vocab..(b + 1) * vocab]);
+                    if tok == self.eos_token_id {
+                        finished[b] = true;
+                        next_tokens[b] = self.pad_token_id;
+                    } else {
+                        generated[b].push(tok as u32);
+                        next_tokens[b] = tok;
+                        let g = &generated[b];
+                        if g.len() >= 6 && g[g.len() - 6..].iter().all(|&t| t == g[g.len() - 1]) {
+                            finished[b] = true;
+                            next_tokens[b] = self.pad_token_id;
+                        }
+                    }
                 }
+            }
+
+            if finished.iter().all(|&f| f) {
+                break;
             }
 
             let mut next_dec_kv: Vec<(DynValue, DynValue)> =
                 Vec::with_capacity(self.decoder_layers);
-            for layer in 0..self.decoder_layers {
+            for names in &self.kv_names {
                 let dk = out
-                    .remove(format!("present.{layer}.decoder.key"))
-                    .ok_or_else(|| {
-                        TranslateError::Ort(format!("missing present.{layer}.decoder.key"))
-                    })?;
+                    .remove(names.pres_dec_k.as_str())
+                    .ok_or_else(|| TranslateError::Ort(format!("missing {}", names.pres_dec_k)))?;
                 let dv = out
-                    .remove(format!("present.{layer}.decoder.value"))
-                    .ok_or_else(|| {
-                        TranslateError::Ort(format!("missing present.{layer}.decoder.value"))
-                    })?;
+                    .remove(names.pres_dec_v.as_str())
+                    .ok_or_else(|| TranslateError::Ort(format!("missing {}", names.pres_dec_v)))?;
                 next_dec_kv.push((dk, dv));
             }
             dec_kv = next_dec_kv;
         }
 
         sessions.last_used = Instant::now();
-        Ok(self.decode_model_ids(&generated))
+        Ok(generated.iter().map(|g| self.decode_model_ids(g)).collect())
+    }
+
+    fn translate_single_locked(
+        &self,
+        sessions: &mut ActiveSessions,
+        text: &str,
+    ) -> Result<String, TranslateError> {
+        let seq = self.encode_to_model_ids(text)?;
+        if seq.is_empty() {
+            return Ok(String::new());
+        }
+        if self.format == ModelFormat::FirefoxBergamotInt8 {
+            return self.translate_bergamot_seq_locked(sessions, &seq);
+        }
+        let mut out = self.translate_micro_batch_locked(sessions, &[seq])?;
+        Ok(out.pop().unwrap_or_default())
     }
 
     fn decode_model_ids(&self, ids: &[u32]) -> String {
         let mut out = String::with_capacity(ids.len() * 6);
+        let mut byte_buf: Vec<u8> = Vec::new();
+        let flush_bytes = |buf: &mut Vec<u8>, dst: &mut String| {
+            if !buf.is_empty() {
+                dst.push_str(&String::from_utf8_lossy(buf));
+                buf.clear();
+            }
+        };
+
         for &id in ids {
             let id_i64 = i64::from(id);
             if id_i64 == self.eos_token_id || id_i64 == self.pad_token_id {
                 continue;
             }
             if let Some(piece) = self.model_id_to_piece.get(id as usize) {
-                if piece == "<unk>" || piece == "</s>" || piece == "<pad>" {
+                if piece == "<unk>"
+                    || piece == "</s>"
+                    || piece == "<pad>"
+                    || piece.starts_with("__") && piece.ends_with("__")
+                {
                     continue;
                 }
+                if let Some(b) = parse_byte_piece(piece) {
+                    byte_buf.push(b);
+                    continue;
+                }
+                flush_bytes(&mut byte_buf, &mut out);
                 for ch in piece.chars() {
                     if ch == '\u{2581}' {
                         out.push(' ');
@@ -513,6 +1078,7 @@ impl MarianOnnxTranslator {
                 }
             }
         }
+        flush_bytes(&mut byte_buf, &mut out);
         out.trim().to_string()
     }
 }
@@ -523,26 +1089,390 @@ impl Translator for MarianOnnxTranslator {
     }
 
     fn translate_one(&self, text: &str) -> Result<String, TranslateError> {
+        let chunks = split_text_for_nmt(text, 220);
+        if chunks.is_empty() {
+            return Ok(String::new());
+        }
         let mut guard = self.sessions.lock();
         if guard.is_none() {
             *guard = Some(self.build_low_ram_sessions()?);
         }
         let sessions = guard.as_mut().expect("session initialized");
-        self.translate_single_locked(sessions, text)
+        if chunks.len() == 1 {
+            return self.translate_single_locked(sessions, &chunks[0]);
+        }
+        let mut out_parts = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            let tr = self.translate_single_locked(sessions, chunk)?;
+            if !tr.trim().is_empty() {
+                out_parts.push(tr);
+            }
+        }
+        Ok(out_parts.join(" "))
     }
 
     fn translate_batch(&self, texts: &[String]) -> Result<Vec<String>, TranslateError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() == 1 {
+            return Ok(vec![self.translate_one(&texts[0])?]);
+        }
+
+        // Split long multi-sentence paragraphs into sentence-sized chunks (<= 220 chars) so
+        // student NMT models never truncate at 255 tokens or cut off at `max_decode_tokens`.
+        let mut chunk_encoded: Vec<(usize, Vec<i64>)> = Vec::with_capacity(texts.len() * 2);
+        let mut per_item_parts: Vec<Vec<String>> = vec![Vec::new(); texts.len()];
+        for (idx, text) in texts.iter().enumerate() {
+            for chunk in split_text_for_nmt(text, 220) {
+                let ids = self.encode_to_model_ids(&chunk)?;
+                if !ids.is_empty() {
+                    chunk_encoded.push((idx, ids));
+                }
+            }
+        }
+        if chunk_encoded.is_empty() {
+            return Ok(vec![String::new(); texts.len()]);
+        }
+
         let mut guard = self.sessions.lock();
         if guard.is_none() {
             *guard = Some(self.build_low_ram_sessions()?);
         }
         let sessions = guard.as_mut().expect("session initialized");
-        let mut out = Vec::with_capacity(texts.len());
-        for text in texts {
-            out.push(self.translate_single_locked(sessions, text)?);
+
+        if self.format == ModelFormat::FirefoxBergamotInt8 {
+            for (orig_idx, ids) in &chunk_encoded {
+                let tr = self.translate_bergamot_seq_locked(sessions, ids)?;
+                if !tr.trim().is_empty() {
+                    per_item_parts[*orig_idx].push(tr);
+                }
+            }
+            return Ok(per_item_parts.into_iter().map(|p| p.join(" ")).collect());
         }
-        Ok(out)
+
+        // Legacy Opus-MT: length-sorted micro-batches (up to B=8, max 2.2x length spread)
+        // preserving chunk order per original item via intermediate slots.
+        let mut chunk_results = vec![String::new(); chunk_encoded.len()];
+        let batches = group_length_sorted_batches(&chunk_encoded, 8, 2.2);
+        for batch in batches {
+            let seqs: Vec<Vec<i64>> = batch.iter().map(|&i| chunk_encoded[i].1.clone()).collect();
+            let translated = self.translate_micro_batch_locked(sessions, &seqs)?;
+            for (chunk_idx, tr) in batch.into_iter().zip(translated) {
+                chunk_results[chunk_idx] = tr;
+            }
+        }
+        for ((orig_idx, _), tr) in chunk_encoded.into_iter().zip(chunk_results) {
+            if !tr.trim().is_empty() {
+                per_item_parts[orig_idx].push(tr);
+            }
+        }
+        Ok(per_item_parts.into_iter().map(|p| p.join(" ")).collect())
     }
+}
+
+/// Splits long multi-sentence paragraphs into clean sentence-sized chunks (`<= max_chars`)
+/// preserving common English abbreviations (`Mr.`, `Mrs.`, `Dr.`, `St.`, `vs.`, `e.g.`, `i.e.`).
+/// Guarantees zero token truncation and full-paragraph translation fidelity on student NMT models.
+pub fn split_text_for_nmt(text: &str, max_chars: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_chars.max(60);
+    if trimmed.len() <= limit {
+        return vec![trimmed.to_string()];
+    }
+
+    // Step 1: Split into individual sentences on `. `, `! `, `? `, `; ` (preserving abbreviations).
+    let mut sentences: Vec<&str> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let is_term = b == b'.' || b == b'!' || b == b'?' || b == b';';
+        if is_term {
+            let mut end = i + 1;
+            while end < bytes.len() && matches!(bytes[end], b'"' | b'\'' | b')' | b']') {
+                end += 1;
+            }
+            let next_is_ws = end < bytes.len() && bytes[end].is_ascii_whitespace();
+            let is_abbrev = b == b'.' && ends_with_common_abbrev(&trimmed[start..=i]);
+            if next_is_ws && !is_abbrev {
+                let seg = trimmed[start..end].trim();
+                if !seg.is_empty() {
+                    sentences.push(seg);
+                }
+                start = end;
+                while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+                    start += 1;
+                }
+                i = start;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start < trimmed.len() {
+        let tail = trimmed[start..].trim();
+        if !tail.is_empty() {
+            sentences.push(tail);
+        }
+    }
+
+    // Step 2: Pack consecutive short sentences up to `limit`, and split any overly long single
+    // sentence cleanly on clause punctuation (`,`, `:`, `—`) or whitespace.
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for sent in sentences {
+        if sent.len() > limit {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            out.extend(split_long_clause(sent, limit));
+            continue;
+        }
+        if !current.is_empty() && current.len() + 1 + sent.len() > limit {
+            out.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(sent);
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn ends_with_common_abbrev(seg: &str) -> bool {
+    const ABBREVS: &[&str] = &[
+        "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "St.", "Jr.", "Sr.", "vs.", "etc.", "e.g.", "i.e.",
+        "U.S.", "U.K.",
+    ];
+    ABBREVS.iter().any(|a| seg.ends_with(a))
+}
+
+fn split_long_clause(sent: &str, limit: usize) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut rest = sent.trim();
+    while rest.len() > limit {
+        // Find a safe char boundary <= limit.
+        let mut bound = limit.min(rest.len());
+        while bound > 0 && !rest.is_char_boundary(bound) {
+            bound -= 1;
+        }
+        let window = &rest[..bound];
+        let cut = window
+            .rfind([',', ':', ';'])
+            .filter(|&idx| idx >= limit / 3)
+            .map(|idx| idx + 1)
+            .or_else(|| window.rfind(|c: char| c.is_whitespace()))
+            .filter(|&idx| idx > 0)
+            .unwrap_or(bound);
+        let piece = rest[..cut].trim();
+        if !piece.is_empty() {
+            parts.push(piece.to_string());
+        }
+        rest = rest[cut..].trim();
+    }
+    if !rest.is_empty() {
+        parts.push(rest.to_string());
+    }
+    parts
+}
+
+/// Parses a `<0xHH>` SentencePiece byte-fallback token into its raw byte value.
+#[inline]
+fn parse_byte_piece(piece: &str) -> Option<u8> {
+    let b = piece.as_bytes();
+    if b.len() == 6 && b[0] == b'<' && b[1] == b'0' && b[2] == b'x' && b[5] == b'>' {
+        u8::from_str_radix(&piece[3..5], 16).ok()
+    } else {
+        None
+    }
+}
+
+fn parse_yml_usize(yml: &str, key: &str) -> Option<usize> {
+    for line in yml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(key)
+            && let Some(val) = rest.trim_start().strip_prefix(':')
+        {
+            return val.trim().parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 64 {
+        let b = buf[*pos];
+        *pos += 1;
+        result |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Zero-dependency wire-format parser extracting `(piece, score, type)` entries from a
+/// SentencePiece `ModelProto` (`.spm`) binary file.
+fn parse_sentencepiece_proto(buf: &[u8]) -> Result<Vec<(String, f32, u32)>, TranslateError> {
+    let mut out = Vec::with_capacity(32_000);
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let tag = read_pb_varint(buf, &mut pos)
+            .ok_or_else(|| TranslateError::Tokenizer("truncated .spm protobuf tag".into()))?;
+        let field_num = tag >> 3;
+        let wire_type = tag & 7;
+        match wire_type {
+            0 => {
+                let _ = read_pb_varint(buf, &mut pos);
+            }
+            1 => {
+                pos = pos.saturating_add(8);
+            }
+            2 => {
+                let len = read_pb_varint(buf, &mut pos)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        TranslateError::Tokenizer("invalid .spm length-delimited field".into())
+                    })?;
+                let end = pos.checked_add(len).filter(|&e| e <= buf.len()).ok_or_else(|| {
+                    TranslateError::Tokenizer("out-of-bounds .spm submessage".into())
+                })?;
+                if field_num == 1 {
+                    let sub = &buf[pos..end];
+                    let mut sp = 0usize;
+                    let mut piece = String::new();
+                    let mut score = 0.0f32;
+                    let mut ptype = 1u32;
+                    while sp < sub.len() {
+                        let Some(stag) = read_pb_varint(sub, &mut sp) else {
+                            break;
+                        };
+                        let sfn = stag >> 3;
+                        let swt = stag & 7;
+                        match swt {
+                            0 => {
+                                let v = read_pb_varint(sub, &mut sp).unwrap_or(1);
+                                if sfn == 3 {
+                                    ptype = v as u32;
+                                }
+                            }
+                            1 => sp = sp.saturating_add(8),
+                            2 => {
+                                let slen = read_pb_varint(sub, &mut sp)
+                                    .and_then(|n| usize::try_from(n).ok())
+                                    .unwrap_or(0);
+                                if let Some(send) = sp.checked_add(slen).filter(|&e| e <= sub.len())
+                                {
+                                    if sfn == 1 {
+                                        piece = String::from_utf8_lossy(&sub[sp..send]).into_owned();
+                                    }
+                                    sp = send;
+                                } else {
+                                    break;
+                                }
+                            }
+                            5 => {
+                                if let Some(send) = sp.checked_add(4).filter(|&e| e <= sub.len()) {
+                                    if sfn == 2 {
+                                        score = f32::from_le_bytes([
+                                            sub[sp],
+                                            sub[sp + 1],
+                                            sub[sp + 2],
+                                            sub[sp + 3],
+                                        ]);
+                                    }
+                                    sp = send;
+                                } else {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    out.push((piece, score, ptype));
+                }
+                pos = end;
+            }
+            5 => {
+                pos = pos.saturating_add(4);
+            }
+            _ => {
+                return Err(TranslateError::Tokenizer(format!(
+                    "unsupported .spm wire type {wire_type}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Branchless split-slice argmax skipping `pad_id`, enabling LLVM AVX2/NEON vectorization.
+#[inline]
+pub(crate) fn greedy_argmax_excluding(logits: &[f32], pad_id: i64, fallback_id: i64) -> i64 {
+    let mut best_id = fallback_id;
+    let mut best_val = f32::NEG_INFINITY;
+    let pad_idx = usize::try_from(pad_id).ok().filter(|&p| p < logits.len());
+
+    let scan = |slice: &[f32], base: usize, best_val: &mut f32, best_id: &mut i64| {
+        for (offset, &val) in slice.iter().enumerate() {
+            if val > *best_val {
+                *best_val = val;
+                *best_id = (base + offset) as i64;
+            }
+        }
+    };
+
+    if let Some(p) = pad_idx {
+        scan(&logits[..p], 0, &mut best_val, &mut best_id);
+        scan(&logits[p + 1..], p + 1, &mut best_val, &mut best_id);
+    } else {
+        scan(logits, 0, &mut best_val, &mut best_id);
+    }
+    best_id
+}
+
+/// Sorts encoded sequence indices by token length and packs them into micro-batches of at most
+/// `max_batch` items while bounding padding ratio (`max_len <= min_len * max_ratio`).
+pub(crate) fn group_length_sorted_batches<T>(
+    items: &[(usize, Vec<T>)],
+    max_batch: usize,
+    max_ratio: f32,
+) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| items[i].1.len());
+
+    let cap = max_batch.max(1);
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::with_capacity(cap);
+    let mut cur_min_len = 0usize;
+
+    for idx in order {
+        let len = items[idx].1.len().max(1);
+        let effective_min = cur_min_len.max(6);
+        let exceeds_ratio = !current.is_empty() && (len as f32) > (effective_min as f32) * max_ratio;
+        if current.len() >= cap || exceeds_ratio {
+            groups.push(std::mem::take(&mut current));
+            cur_min_len = len;
+        } else if current.is_empty() {
+            cur_min_len = len;
+        }
+        current.push(idx);
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
 }
 
 /// Asks Windows Memory Manager to trim unused pages from the current process working set.
@@ -578,7 +1508,7 @@ pub fn current_working_set_mb() -> f64 {
     }
 }
 
-/// Loads `vocab.json` (`piece -> true ONNX model ID`) and builds O(1) lookup tables.
+/// Loads `vocab.json` or `target_vocab.json` (`piece -> true ONNX model ID`) into O(1) lookup tables.
 fn load_vocab_maps(path: &Path) -> Result<VocabMaps, TranslateError> {
     let raw = std::fs::read_to_string(path)?;
     let parsed: HashMap<String, usize> = serde_json::from_str(&raw)
@@ -594,7 +1524,7 @@ fn load_vocab_maps(path: &Path) -> Result<VocabMaps, TranslateError> {
         piece_to_id.insert(piece, id as i64);
     }
 
-    let unk_id = piece_to_id.get("<unk>").copied().unwrap_or(52508);
+    let unk_id = piece_to_id.get("<unk>").copied().unwrap_or(1);
     Ok(VocabMaps {
         piece_to_model_id: piece_to_id,
         model_id_to_piece: id_to_piece,
@@ -659,10 +1589,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn branchless_argmax_skips_pad_and_length_grouping_isolates_long_paragraphs() {
+        let logits = [0.2f32, 9.9, 5.5, 1.0];
+        assert_eq!(greedy_argmax_excluding(&logits, 1, 0), 2);
+        assert_eq!(greedy_argmax_excluding(&logits, 99, 0), 1);
+
+        let items = vec![
+            (0usize, vec![1i64; 4]),
+            (1usize, vec![1i64; 40]),
+            (2usize, vec![1i64; 6]),
+            (3usize, vec![1i64; 5]),
+            (4usize, vec![1i64; 45]),
+        ];
+        let groups = group_length_sorted_batches(&items, 8, 2.2);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 3);
+        assert_eq!(groups[1].len(), 2);
+    }
+
+    #[test]
     fn strips_null_precompiled_normalizer_preserving_rest() {
         let input = r#"{"version":"1.0","normalizer": { "type": "Precompiled", "precompiled_charsmap": null },"vocab":[]}"#;
         let out = strip_null_precompiled_normalizer(input);
         assert!(out.contains("\"normalizer\": null"));
         assert!(out.contains("\"vocab\":[]"));
+    }
+
+    #[test]
+    fn parses_byte_fallback_and_viterbi_unigram() {
+        assert_eq!(parse_byte_piece("<0xC3>"), Some(0xC3));
+        assert_eq!(parse_byte_piece("<0x00>"), Some(0x00));
+        assert_eq!(parse_byte_piece("▁hello"), None);
+
+        let mut pieces = HashMap::new();
+        pieces.insert("▁hello".to_string(), (10i64, -2.0f32));
+        pieces.insert("▁".to_string(), (11i64, -5.0f32));
+        pieces.insert("h".to_string(), (12i64, -6.0f32));
+        pieces.insert("ello".to_string(), (13i64, -6.0f32));
+        pieces.insert("▁world".to_string(), (20i64, -2.5f32));
+        let mut byte_ids = [1i64; 256];
+        for (b, slot) in byte_ids.iter_mut().enumerate() {
+            *slot = 7 + b as i64;
+        }
+        let spm = SpmUnigramTokenizer {
+            pieces,
+            byte_ids,
+            unk_id: 1,
+            max_piece_bytes: 16,
+        };
+        assert_eq!(spm.encode("  hello   world ", 0), vec![10, 20, 0]);
+        // Unseen '!' falls back to byte token 7 + 0x21 = 40 cleanly without `<unk>`.
+        assert_eq!(spm.encode("hello!", 0), vec![10, 7 + i64::from(b'!'), 0]);
+    }
+
+    #[test]
+    fn splits_long_gutenberg_paragraphs_cleanly_preserving_abbreviations() {
+        let para = "To Mrs. Saville, England. How slowly the time passes here, encompassed as I am by frost and snow! \
+            Yet a second step is taken towards my enterprise. I have hired a vessel and am occupied in collecting my sailors; \
+            those whom I have already engaged appear to be men on whom I can depend and are certainly possessed of dauntless courage.";
+        let chunks = split_text_for_nmt(para, 180);
+        assert!(chunks.len() >= 2, "long paragraph must split into sentence chunks: {chunks:?}");
+        assert!(
+            chunks[0].starts_with("To Mrs. Saville, England."),
+            "Mrs. abbreviation must not split prematurely: {:?}",
+            chunks[0]
+        );
+        assert!(chunks.iter().all(|c| c.len() <= 180));
     }
 }

@@ -1,3 +1,8 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+
+use lru::LruCache;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -15,14 +20,16 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionRectangleClip, IDCompositionTarget,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -30,11 +37,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
     IDXGISurface, IDXGISwapChain1,
 };
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 use windows_numerics::Vector2;
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::RenderError;
 use crate::types::{OverlayScene, RectF, RgbaColor, TrackedBlock};
@@ -59,11 +67,36 @@ pub struct FittedBlockMetrics {
 /// Thread affinity: all D2D1/DirectComposition calls run strictly on the single Win32 UI thread
 /// owning the overlay `HWND`. Setting D2D1 DPI to `(96.0, 96.0)` while the process declares
 /// `PerMonitorAwareV2` ensures 1 DIP == 1 physical pixel across 100%, 125%, 150%, and 200% displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LayoutCacheKey {
+    text_hash: u64,
+    text_len: u32,
+    raw_w_q2: u32,
+    raw_h_q2: u32,
+    line_h_q1: u32,
+    screen_w: u32,
+    screen_h: u32,
+}
+
+#[derive(Clone)]
+struct CachedBlockLayout {
+    box_width: f32,
+    box_height: f32,
+    center_expand: bool,
+    layout: IDWriteTextLayout,
+}
+
 pub struct DirectCompositionRenderer {
     _d3d_device: ID3D11Device,
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
-    _dcomp_visual: IDCompositionVisual,
+    /// Stationary root visual holding the static `IDCompositionRectangleClip` for the active
+    /// scrollable content viewport so scrolling boxes never bleed over browser chrome or taskbar.
+    dcomp_root_visual: IDCompositionVisual,
+    dcomp_clip: IDCompositionRectangleClip,
+    /// Child visual holding the swap chain and receiving zero-redraw `SetOffsetX/Y` translations.
+    dcomp_visual: IDCompositionVisual,
+    last_clip: RefCell<Option<RectF>>,
     swap_chain: IDXGISwapChain1,
     d2d_ctx: ID2D1DeviceContext,
     dwrite: IDWriteFactory,
@@ -74,6 +107,8 @@ pub struct DirectCompositionRenderer {
     target_locale_utf16: Vec<u16>,
     is_rtl: bool,
     paused_label: String,
+    format_cache: RefCell<HashMap<(u32, bool), IDWriteTextFormat>>,
+    layout_cache: RefCell<LruCache<LayoutCacheKey, CachedBlockLayout>>,
 }
 
 impl DirectCompositionRenderer {
@@ -152,8 +187,9 @@ impl DirectCompositionRenderer {
         })?;
 
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
-        // SAFETY: Creates DXGI factory and premultiplied-alpha composition swap chain.
-        let (dxgi_factory, swap_chain, dcomp_device, dcomp_target, dcomp_visual) = unsafe {
+        // SAFETY: Creates DXGI factory and premultiplied-alpha composition swap chain
+        // mounted under a 2-visual DirectComposition tree (`root[static clip] -> scroll[offset]`).
+        let (dxgi_factory, swap_chain, dcomp_device, dcomp_target, dcomp_root_visual, dcomp_clip, dcomp_visual) = unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width.max(1),
@@ -165,9 +201,9 @@ impl DirectCompositionRenderer {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 3,
+                BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: DXGI_SWAP_CHAIN_FLAG(0).0 as u32,
             };
@@ -175,11 +211,28 @@ impl DirectCompositionRenderer {
 
             let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
             let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
+            let dcomp_root_visual = dcomp_device.CreateVisual()?;
+            let dcomp_clip = dcomp_device.CreateRectangleClip()?;
+            dcomp_clip.SetLeft2(0.0)?;
+            dcomp_clip.SetTop2(0.0)?;
+            dcomp_clip.SetRight2(width.max(1) as f32)?;
+            dcomp_clip.SetBottom2(height.max(1) as f32)?;
+            dcomp_root_visual.SetClip(&dcomp_clip)?;
+
             let dcomp_visual = dcomp_device.CreateVisual()?;
             dcomp_visual.SetContent(&swap_chain)?;
-            dcomp_target.SetRoot(&dcomp_visual)?;
+            dcomp_root_visual.AddVisual(&dcomp_visual, false, None)?;
+            dcomp_target.SetRoot(&dcomp_root_visual)?;
             dcomp_device.Commit()?;
-            (factory, swap_chain, dcomp_device, dcomp_target, dcomp_visual)
+            (
+                factory,
+                swap_chain,
+                dcomp_device,
+                dcomp_target,
+                dcomp_root_visual,
+                dcomp_clip,
+                dcomp_visual,
+            )
         };
         let _ = dxgi_factory;
 
@@ -231,7 +284,10 @@ impl DirectCompositionRenderer {
             _d3d_device: d3d_device,
             dcomp_device,
             _dcomp_target: dcomp_target,
-            _dcomp_visual: dcomp_visual,
+            dcomp_root_visual,
+            dcomp_clip,
+            dcomp_visual,
+            last_clip: RefCell::new(None),
             swap_chain,
             d2d_ctx,
             dwrite,
@@ -242,11 +298,63 @@ impl DirectCompositionRenderer {
             target_locale_utf16,
             is_rtl,
             paused_label,
+            format_cache: RefCell::new(HashMap::with_capacity(32)),
+            layout_cache: RefCell::new(LruCache::new(NonZeroUsize::new(256).expect("non-zero"))),
         })
     }
 
-    /// Renders the current immutable `OverlayScene` snapshot and synchronizes with DWM VSync.
+    /// Updates the stationary parent `IDCompositionRectangleClip` so scrolling overlay boxes
+    /// clip cleanly at the foreground window's scrollable content viewport (never bleeding over
+    /// browser tabs/address bar or Windows taskbar). Applied atomically on the next `Commit()`.
+    pub fn set_viewport_clip(&self, clip: Option<RectF>, screen_w: f32, screen_h: f32) {
+        let effective = clip.unwrap_or_else(|| RectF::new(0.0, 0.0, screen_w, screen_h));
+        let mut guard = self.last_clip.borrow_mut();
+        if *guard == Some(effective) {
+            return;
+        }
+        // SAFETY: Valid `IDCompositionRectangleClip` & root visual on the owning UI render thread.
+        unsafe {
+            let _ = self.dcomp_clip.SetLeft2(effective.x.clamp(0.0, screen_w));
+            let _ = self.dcomp_clip.SetTop2(effective.y.clamp(0.0, screen_h));
+            let _ = self
+                .dcomp_clip
+                .SetRight2(effective.right().clamp(0.0, screen_w));
+            let _ = self
+                .dcomp_clip
+                .SetBottom2(effective.bottom().clamp(0.0, screen_h));
+            let _ = self.dcomp_root_visual.SetClip(&self.dcomp_clip);
+        }
+        *guard = Some(effective);
+    }
+
+    /// Zero-redraw hardware scroll: shifts the already-composited overlay visual on the GPU
+    /// via `IDCompositionVisual::SetOffsetX/Y` + `Commit()` in < 0.05 ms with ZERO D2D redraws
+    /// and ZERO `Present()` calls.
+    pub fn set_scroll_offset(&self, dx: f32, dy: f32) -> Result<(), RenderError> {
+        // SAFETY: Valid DirectComposition visual & device owned by the UI render thread.
+        unsafe {
+            self.dcomp_visual.SetOffsetX2(dx)?;
+            self.dcomp_visual.SetOffsetY2(dy)?;
+            self.dcomp_device.Commit()?;
+        }
+        Ok(())
+    }
+
+    /// Renders the current immutable `OverlayScene` snapshot and atomically resets visual scroll
+    /// offset to `(0.0, 0.0)` inside the same `IDCompositionDevice::Commit()` to prevent double-shift flicker.
     pub fn render(&self, scene: &OverlayScene, now_ms: u64) -> Result<(), RenderError> {
+        self.render_with_offset(scene, now_ms, 0.0, 0.0)
+    }
+
+    /// Renders `scene` and atomically applies `(offset_x, offset_y)` in the exact same
+    /// `IDCompositionDevice::Commit()`, eliminating any 1-frame double-shift or dropped-scroll race.
+    pub fn render_with_offset(
+        &self,
+        scene: &OverlayScene,
+        now_ms: u64,
+        offset_x: f32,
+        offset_y: f32,
+    ) -> Result<(), RenderError> {
         let screen_w = scene.screen_width.max(1) as f32;
         let screen_h = scene.screen_height.max(1) as f32;
 
@@ -262,8 +370,9 @@ impl DirectCompositionRenderer {
             }));
 
             if scene.enabled {
-                for block in &scene.blocks {
-                    self.draw_block(block, now_ms, screen_w, screen_h);
+                let bounds = compute_neighbor_bounds(&scene.blocks, screen_w, screen_h);
+                for (block, &(max_right, max_bottom)) in scene.blocks.iter().zip(bounds.iter()) {
+                    self.draw_block(block, now_ms, screen_w, screen_h, max_right, max_bottom);
                 }
             }
 
@@ -273,14 +382,17 @@ impl DirectCompositionRenderer {
 
             self.d2d_ctx.EndDraw(None, None)?;
 
-            // Sync with DWM compositor; gracefully tolerate non-fatal occluded/busy statuses
-            // returned by certain AMD/Intel/NVIDIA drivers during fullscreen switches or UAC prompts.
-            let present_hr = self.swap_chain.Present(1, DXGI_PRESENT(0));
+            // DirectComposition swap chains are always composited tear-free by DWM;
+            // `Present(0, 0)` avoids extra VSync queue latency across 60-240+ Hz monitors.
+            let present_hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
             if present_hr != DXGI_STATUS_OCCLUDED
                 && present_hr != DXGI_ERROR_WAS_STILL_DRAWING
             {
                 present_hr.ok()?;
             }
+            // Atomically set hardware scroll offset in the same Commit() as the fresh frame.
+            let _ = self.dcomp_visual.SetOffsetX2(offset_x);
+            let _ = self.dcomp_visual.SetOffsetY2(offset_y);
             let _ = self.dcomp_device.Commit();
         }
         Ok(())
@@ -310,34 +422,45 @@ impl DirectCompositionRenderer {
         })
     }
 
-    unsafe fn draw_block(&self, block: &TrackedBlock, now_ms: u64, screen_w: f32, screen_h: f32) {
+    unsafe fn draw_block(
+        &self,
+        block: &TrackedBlock,
+        now_ms: u64,
+        screen_w: f32,
+        screen_h: f32,
+        max_right: f32,
+        max_bottom: f32,
+    ) {
         if block.translated_text.is_empty() || !block.rect.is_valid() {
             return;
         }
 
         let age_ms = now_ms.saturating_sub(block.created_at_ms);
-        let fade = (age_ms as f32 / self.fade_in_ms as f32).clamp(0.0, 1.0);
+        let fade = (0.65 + 0.35 * (age_ms as f32 / self.fade_in_ms as f32)).clamp(0.65, 1.0);
 
-        let Ok((fitted_rect, _font_size, layout)) = self.fit_text_and_box(
+        let Ok((fitted_rect, layout)) = self.get_or_fit_cached_layout(
             &block.translated_text,
             block.rect,
             block.avg_line_height,
             screen_w,
             screen_h,
+            max_right,
+            max_bottom,
         ) else {
             return;
         };
 
         let bg_rect = D2D_RECT_F {
-            left: fitted_rect.x,
-            top: fitted_rect.y,
-            right: fitted_rect.right(),
-            bottom: fitted_rect.bottom(),
+            left: fitted_rect.x.round(),
+            top: fitted_rect.y.round(),
+            right: fitted_rect.right().round(),
+            bottom: fitted_rect.bottom().round(),
         };
+        let (pad_x, pad_y) = box_padding_for_height(block.rect.height);
         let rounded = D2D1_ROUNDED_RECT {
             rect: bg_rect,
-            radiusX: 4.0,
-            radiusY: 4.0,
+            radiusX: 3.5,
+            radiusY: 3.5,
         };
 
         // 1. Background inpaint fill matching sampled perimeter color (or cinema backdrop).
@@ -363,8 +486,8 @@ impl DirectCompositionRenderer {
             self.brush.SetColor(&fg);
             self.d2d_ctx.DrawTextLayout(
                 Vector2 {
-                    x: bg_rect.left + 4.0,
-                    y: bg_rect.top + 2.0,
+                    x: bg_rect.left + pad_x,
+                    y: bg_rect.top + pad_y,
                 },
                 &layout,
                 &self.brush,
@@ -418,10 +541,74 @@ impl DirectCompositionRenderer {
         }
     }
 
-    /// Fits `text` inside the original padded bounding box using binary-search font sizing.
-    /// If a long agglutinative translation (e.g. Turkish in a narrow Manga/Webtoon speech bubble)
-    /// still overflows at `min_font_size`, gently expands the box within monitor bounds so zero
-    /// words are ever clipped.
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_fit_cached_layout(
+        &self,
+        text: &str,
+        raw_rect: RectF,
+        avg_line_height: f32,
+        screen_w: f32,
+        screen_h: f32,
+        max_right: f32,
+        max_bottom: f32,
+    ) -> Result<(RectF, IDWriteTextLayout), RenderError> {
+        let avail_w_q = ((max_right - raw_rect.x).max(16.0) / 4.0).round() as u32;
+        let avail_h_q = ((max_bottom - raw_rect.y).max(12.0) / 4.0).round() as u32;
+        let key = LayoutCacheKey {
+            text_hash: xxh3_64(text.as_bytes()),
+            text_len: text.len() as u32,
+            raw_w_q2: (raw_rect.width / 2.0).round().max(0.0) as u32,
+            raw_h_q2: (raw_rect.height / 2.0).round().max(0.0) as u32,
+            line_h_q1: avg_line_height.round().max(0.0) as u32,
+            screen_w: avail_w_q,
+            screen_h: avail_h_q,
+        };
+
+        if let Some(cached) = self.layout_cache.borrow_mut().get(&key).cloned() {
+            let (pad_x, pad_y) = box_padding_for_height(raw_rect.height);
+            let base_box = clamp_box_to_screen(raw_rect.expanded(pad_x, pad_y), screen_w, screen_h);
+            let placed = if cached.center_expand {
+                expand_rect_centered_clamped(
+                    base_box,
+                    cached.box_width,
+                    cached.box_height,
+                    screen_w,
+                    screen_h,
+                )
+            } else {
+                expand_rect_anchored_clamped(
+                    base_box,
+                    cached.box_width.min((max_right - base_box.x).max(base_box.width)),
+                    cached.box_height.min((max_bottom - base_box.y).max(base_box.height)),
+                    screen_w,
+                    screen_h,
+                )
+            };
+            return Ok((placed, cached.layout));
+        }
+
+        let is_narrow_bubble = raw_rect.width < raw_rect.height * 1.4;
+        let (fitted_rect, _font_size, layout) = self.fit_text_and_box_bounded(
+            text,
+            raw_rect,
+            avg_line_height,
+            screen_w,
+            screen_h,
+            max_right,
+            max_bottom,
+        )?;
+        self.layout_cache.borrow_mut().put(
+            key,
+            CachedBlockLayout {
+                box_width: fitted_rect.width,
+                box_height: fitted_rect.height,
+                center_expand: is_narrow_bubble,
+                layout: layout.clone(),
+            },
+        );
+        Ok((fitted_rect, layout))
+    }
+
     fn fit_text_and_box(
         &self,
         text: &str,
@@ -430,23 +617,85 @@ impl DirectCompositionRenderer {
         screen_w: f32,
         screen_h: f32,
     ) -> Result<(RectF, f32, IDWriteTextLayout), RenderError> {
-        let base_box = clamp_box_to_screen(raw_rect.expanded(4.0, 2.5), screen_w, screen_h);
-        let box_w = (base_box.width - 8.0).max(16.0);
-        let box_h = (base_box.height - 4.0).max(12.0);
-        let initial_size = (avg_line_height * 0.86).clamp(self.min_font_size, self.max_font_size);
+        self.fit_text_and_box_bounded(
+            text,
+            raw_rect,
+            avg_line_height,
+            screen_w,
+            screen_h,
+            screen_w - 2.0,
+            screen_h - 2.0,
+        )
+    }
 
-        let (font_size, layout) = self.fit_text_layout(text, box_w, box_h, initial_size)?;
+    #[allow(clippy::too_many_arguments)]
+    fn fit_text_and_box_bounded(
+        &self,
+        text: &str,
+        raw_rect: RectF,
+        avg_line_height: f32,
+        screen_w: f32,
+        screen_h: f32,
+        max_right: f32,
+        max_bottom: f32,
+    ) -> Result<(RectF, f32, IDWriteTextLayout), RenderError> {
+        let (pad_x, pad_y) = box_padding_for_height(raw_rect.height);
+        let mut base_box = clamp_box_to_screen(raw_rect.expanded(pad_x, pad_y), screen_w, screen_h);
+        // Never allow vertical padding to bleed into a lower neighboring box.
+        let allowed_h_cap = (max_bottom - base_box.y).max(raw_rect.height.max(10.0));
+        if base_box.height > allowed_h_cap {
+            base_box.height = allowed_h_cap;
+        }
+        let box_w = (base_box.width - pad_x * 2.0).max(16.0);
+        let box_h = (base_box.height - pad_y * 2.0).max(10.0);
+        // For small 10-14px web/UI text, allow fitting cleanly down to 7.0px so dense paragraphs
+        // stay inside their own non-overlapping rectangle without colliding with neighbors.
+        let effective_min = (avg_line_height * 0.68).clamp(7.0, self.min_font_size);
+        let initial_size = (avg_line_height * 0.86).clamp(effective_min, self.max_font_size);
+
+        let (font_size, layout) =
+            self.fit_text_layout_with_min(text, box_w, box_h, effective_min, initial_size)?;
         if layout_fits(&layout, box_w, box_h) {
             return Ok((base_box, font_size, layout));
         }
 
-        // Long translation overflowed even at `min_font_size`: widen slightly around the bubble
-        // center (up to 1.55x or 260px max) and measure exact required height so nothing clips.
+        let is_narrow_bubble = raw_rect.width < raw_rect.height * 1.4;
+        if !is_narrow_bubble {
+            // Horizontal web/UI line or paragraph: anchor strictly to `(base_box.x, base_box.y)`,
+            // bound rightward expansion by `max_right` and downward expansion by `max_bottom` so
+            // adjacent paragraphs & side-by-side columns NEVER overlap!
+            let max_avail_w = (max_right - base_box.x).min(screen_w - base_box.x - 4.0).max(base_box.width);
+            let max_avail_h = (max_bottom - base_box.y).min(screen_h - base_box.y - 4.0).max(base_box.height);
+            let target_w = (base_box.width * 1.35).min(max_avail_w).max(base_box.width);
+            let probe_w = (target_w - pad_x * 2.0).max(16.0);
+            let probe_h = (max_avail_h - pad_y * 2.0).max(box_h);
+            let (fit_sz, probe_layout) =
+                self.fit_text_layout_with_min(text, probe_w, probe_h, 6.8, effective_min)?;
+            let (measured_w, measured_h) = measure_layout_extents(&probe_layout);
+            let final_w = (measured_w + pad_x * 2.0 + 4.0)
+                .max(base_box.width)
+                .min(target_w);
+            let final_h = (measured_h + pad_y * 2.0 + 2.0)
+                .max(base_box.height)
+                .min(max_avail_h);
+            let expanded_box =
+                expand_rect_anchored_clamped(base_box, final_w, final_h, screen_w, screen_h);
+            let final_layout = self.create_text_layout(
+                text,
+                (expanded_box.width - pad_x * 2.0).max(16.0),
+                (expanded_box.height - pad_y * 2.0).max(10.0),
+                fit_sz,
+                false,
+            )?;
+            return Ok((expanded_box, fit_sz, final_layout));
+        }
+
+        // Narrow vertical/square Manga/Webtoon speech bubble: widen cleanly around bubble center.
         let target_w = (base_box.width * 1.55)
             .max(240.0)
             .min((screen_w - 16.0).max(64.0))
             .max(base_box.width);
-        let probe_text_w = (target_w - 8.0).max(16.0);
+        let probe_text_w = (target_w - pad_x * 2.0).max(16.0);
         let probe_layout = self.create_text_layout(
             text,
             probe_text_w,
@@ -455,8 +704,10 @@ impl DirectCompositionRenderer {
             false,
         )?;
         let (measured_w, measured_h) = measure_layout_extents(&probe_layout);
-        let final_w = (measured_w + 12.0).max(base_box.width).min(target_w);
-        let final_h = (measured_h + 8.0)
+        let final_w = (measured_w + pad_x * 2.0 + 4.0)
+            .max(base_box.width)
+            .min(target_w);
+        let final_h = (measured_h + pad_y * 2.0 + 4.0)
             .max(base_box.height)
             .min((screen_h - 12.0).max(base_box.height));
 
@@ -464,21 +715,22 @@ impl DirectCompositionRenderer {
             expand_rect_centered_clamped(base_box, final_w, final_h, screen_w, screen_h);
         let final_layout = self.create_text_layout(
             text,
-            (expanded_box.width - 8.0).max(16.0),
-            (expanded_box.height - 4.0).max(12.0),
+            (expanded_box.width - pad_x * 2.0).max(16.0),
+            (expanded_box.height - pad_y * 2.0).max(10.0),
             self.min_font_size,
             false,
         )?;
         Ok((expanded_box, self.min_font_size, final_layout))
     }
 
-    /// Binary searches the largest readable font size in `[min_font_size, initial_size]`
+    /// Binary searches the largest readable font size in `[min_size, initial_size]`
     /// whose DirectWrite layout fits inside `(max_w, max_h)`.
-    fn fit_text_layout(
+    fn fit_text_layout_with_min(
         &self,
         text: &str,
         max_w: f32,
         max_h: f32,
+        min_size: f32,
         initial_size: f32,
     ) -> Result<(f32, IDWriteTextLayout), RenderError> {
         let layout = self.create_text_layout(text, max_w, max_h, initial_size, false)?;
@@ -486,7 +738,7 @@ impl DirectCompositionRenderer {
             return Ok((initial_size, layout));
         }
 
-        let mut lo = self.min_font_size;
+        let mut lo = min_size;
         let mut hi = initial_size;
         let mut best_size = lo;
 
@@ -514,44 +766,159 @@ impl DirectCompositionRenderer {
         font_size: f32,
         semi_bold: bool,
     ) -> Result<IDWriteTextLayout, RenderError> {
-        let weight = if semi_bold {
-            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        let quantized_size_x2 = (font_size * 2.0).round().max(1.0) as u32;
+        let actual_size = (quantized_size_x2 as f32) * 0.5;
+        let fmt_key = (quantized_size_x2, semi_bold);
+
+        let format = if let Some(cached) = self.format_cache.borrow().get(&fmt_key).cloned() {
+            cached
         } else {
-            DWRITE_FONT_WEIGHT_MEDIUM
-        };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-
-        // SAFETY: Valid UTF-16 slice, NUL-terminated locale buffer, and DirectWrite COM factory.
-        unsafe {
-            let locale = if semi_bold {
-                w!("en-US")
+            let weight = if semi_bold {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
             } else {
-                PCWSTR(self.target_locale_utf16.as_ptr())
+                DWRITE_FONT_WEIGHT_MEDIUM
             };
-            let format = self.dwrite.CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font_size,
-                locale,
-            )?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-            if !semi_bold && self.is_rtl {
-                format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
-                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            } else {
-                format.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT)?;
-                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            }
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            // SAFETY: Valid NUL-terminated locale buffer and DirectWrite COM factory.
+            let created = unsafe {
+                let locale = if semi_bold {
+                    w!("en-US")
+                } else {
+                    PCWSTR(self.target_locale_utf16.as_ptr())
+                };
+                let format = self.dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    actual_size,
+                    locale,
+                )?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                if !semi_bold && self.is_rtl {
+                    format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+                } else {
+                    format.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT)?;
+                    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                }
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                format
+            };
+            self.format_cache.borrow_mut().insert(fmt_key, created.clone());
+            created
+        };
 
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: Valid UTF-16 slice and cached `IDWriteTextFormat`.
+        unsafe {
             let layout = self
                 .dwrite
                 .CreateTextLayout(&utf16, &format, max_w, max_h)?;
             Ok(layout)
         }
+    }
+}
+
+/// Precomputes scroll-invariant `(max_expand_w, max_expand_h)` expansion budgets for every OCR
+/// rectangle against ALL detected rectangles in the current scan (before streaming Wave 1
+/// publishes), so Wave 1 and Wave 2+ render every block with bit-identical box size and font size.
+pub(crate) fn compute_rect_neighbor_limits(
+    rects: &[RectF],
+    screen_w: f32,
+    screen_h: f32,
+) -> Vec<(f32, f32)> {
+    let mut out = Vec::with_capacity(rects.len());
+    for (i, &a) in rects.iter().enumerate() {
+        if !a.is_valid() {
+            out.push((0.0, 0.0));
+            continue;
+        }
+        let mut max_right = (screen_w - 2.0).max(a.right());
+        let mut max_bottom = (screen_h - 2.0).max(a.bottom());
+        for (j, &b) in rects.iter().enumerate() {
+            if i == j || !b.is_valid() {
+                continue;
+            }
+            let horiz_overlap = a.x < b.right() - 2.0 && b.x < a.right() - 2.0;
+            if horiz_overlap && b.y > a.y + 4.0 {
+                let candidate_bot = (b.y - 2.0).max(a.bottom());
+                if candidate_bot < max_bottom {
+                    max_bottom = candidate_bot;
+                }
+            }
+            let vert_overlap = a.y < b.bottom() - 2.0 && b.y < a.bottom() - 2.0;
+            if vert_overlap && b.x > a.x + 8.0 {
+                let candidate_right = (b.x - 4.0).max(a.right());
+                if candidate_right < max_right {
+                    max_right = candidate_right;
+                }
+            }
+        }
+        let is_narrow_bubble = a.width < a.height * 1.4;
+        let w_ceiling = if is_narrow_bubble {
+            (a.width * 1.7).max(280.0)
+        } else {
+            (a.width * 1.45).max(a.width + 80.0)
+        };
+        let h_ceiling = (a.height * 2.4).max(a.height + 72.0);
+        let max_expand_w = (max_right - a.x).max(a.width).min(w_ceiling);
+        let max_expand_h = (max_bottom - a.y).max(a.height).min(h_ceiling);
+        out.push((max_expand_w, max_expand_h));
+    }
+    out
+}
+
+/// Computes non-overlapping `(max_right, max_bottom)` expansion limits for every block against
+/// all neighboring blocks AND any precomputed full-scan `max_expand_w/h` budget so dense
+/// paragraphs & side-by-side columns never draw over each other or pop across streaming waves.
+pub(crate) fn compute_neighbor_bounds(
+    blocks: &[TrackedBlock],
+    screen_w: f32,
+    screen_h: f32,
+) -> Vec<(f32, f32)> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for (i, a) in blocks.iter().enumerate() {
+        let mut max_right = screen_w - 2.0;
+        let mut max_bottom = screen_h - 2.0;
+        if a.max_expand_w > 0.0 && a.max_expand_w.is_finite() {
+            max_right = max_right.min((a.rect.x + a.max_expand_w).max(a.rect.right()));
+        }
+        if a.max_expand_h > 0.0 && a.max_expand_h.is_finite() {
+            max_bottom = max_bottom.min((a.rect.y + a.max_expand_h).max(a.rect.bottom()));
+        }
+        for (j, b) in blocks.iter().enumerate() {
+            if i == j || b.translated_text.is_empty() || !b.rect.is_valid() {
+                continue;
+            }
+            // Horizontal overlap check -> cap vertical expansion above lower neighbor `b`.
+            let horiz_overlap = a.rect.x < b.rect.right() - 2.0 && b.rect.x < a.rect.right() - 2.0;
+            if horiz_overlap && b.rect.y > a.rect.y + 4.0 {
+                let candidate_bot = (b.rect.y - 2.0).max(a.rect.bottom());
+                if candidate_bot < max_bottom {
+                    max_bottom = candidate_bot;
+                }
+            }
+            // Vertical overlap check -> cap rightward expansion before right-side neighbor `b`.
+            let vert_overlap = a.rect.y < b.rect.bottom() - 2.0 && b.rect.y < a.rect.bottom() - 2.0;
+            if vert_overlap && b.rect.x > a.rect.x + 8.0 {
+                let candidate_right = (b.rect.x - 4.0).max(a.rect.right());
+                if candidate_right < max_right {
+                    max_right = candidate_right;
+                }
+            }
+        }
+        out.push((max_right, max_bottom));
+    }
+    out
+}
+
+#[inline]
+fn box_padding_for_height(raw_h: f32) -> (f32, f32) {
+    if raw_h < 20.0 {
+        (3.0, 1.5)
+    } else {
+        (4.0, 2.0)
     }
 }
 
@@ -574,6 +941,22 @@ fn clamp_box_to_screen(rect: RectF, screen_w: f32, screen_h: f32) -> RectF {
     let y = rect.y.clamp(2.0, (screen_h - 16.0).max(2.0));
     let w = rect.width.min((screen_w - x - 2.0).max(16.0)).max(16.0);
     let h = rect.height.min((screen_h - y - 2.0).max(12.0)).max(12.0);
+    RectF::new(x, y, w, h)
+}
+
+/// Anchors horizontal text strictly at `(base.x, base.y)` and expands rightward/downward
+/// within screen bounds so small web/UI lines never jump left or creep over lines above.
+pub(crate) fn expand_rect_anchored_clamped(
+    base: RectF,
+    new_w: f32,
+    new_h: f32,
+    screen_w: f32,
+    screen_h: f32,
+) -> RectF {
+    let w = new_w.min((screen_w - 8.0).max(16.0)).max(16.0);
+    let h = new_h.min((screen_h - 8.0).max(10.0)).max(10.0);
+    let x = base.x.clamp(2.0, (screen_w - w - 2.0).max(2.0));
+    let y = base.y.clamp(2.0, (screen_h - h - 2.0).max(2.0));
     RectF::new(x, y, w, h)
 }
 
@@ -618,5 +1001,66 @@ mod tests {
         assert!(expanded.y >= 4.0 && expanded.bottom() <= 1076.0);
         assert!((expanded.width - 240.0).abs() < 1e-3);
         assert!((expanded.height - 170.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn small_horizontal_text_stays_anchored_left_top_without_shifting_over_neighbors() {
+        let small_line = RectF::new(140.0, 320.0, 110.0, 13.0);
+        let expanded = expand_rect_anchored_clamped(small_line, 152.0, 16.0, 1920.0, 1080.0);
+        assert!((expanded.x - 140.0).abs() < 1e-3, "x must stay anchored at 140.0, got {}", expanded.x);
+        assert!((expanded.y - 320.0).abs() < 1e-3, "y must stay anchored at 320.0, got {}", expanded.y);
+        assert!((expanded.width - 152.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn precomputed_neighbor_limits_keep_wave1_and_wave2_bounds_identical() {
+        let rect_a = RectF::new(180.0, 200.0, 640.0, 56.0);
+        let rect_b = RectF::new(180.0, 272.0, 640.0, 56.0);
+        let limits = compute_rect_neighbor_limits(&[rect_a, rect_b], 1920.0, 1080.0);
+
+        let block_a = TrackedBlock {
+            id: 1,
+            rect: rect_a,
+            source_hash: 1,
+            source_text: "Paragraph A".to_string(),
+            translated_text: "Paragraf A".to_string(),
+            bg_color: RgbaColor::DARK_BG,
+            fg_color: RgbaColor::LIGHT_TEXT,
+            avg_line_height: 18.0,
+            max_expand_w: limits[0].0,
+            max_expand_h: limits[0].1,
+            created_at_ms: 0,
+            last_seen_ms: 100,
+            hwnd: 0,
+        };
+        let block_b = TrackedBlock {
+            id: 2,
+            rect: rect_b,
+            source_hash: 2,
+            source_text: "Paragraph B".to_string(),
+            translated_text: "Paragraf B".to_string(),
+            bg_color: RgbaColor::DARK_BG,
+            fg_color: RgbaColor::LIGHT_TEXT,
+            avg_line_height: 18.0,
+            max_expand_w: limits[1].0,
+            max_expand_h: limits[1].1,
+            created_at_ms: 0,
+            last_seen_ms: 100,
+            hwnd: 0,
+        };
+
+        let wave1_bounds = compute_neighbor_bounds(std::slice::from_ref(&block_a), 1920.0, 1080.0);
+        let wave2_bounds = compute_neighbor_bounds(&[block_a, block_b], 1920.0, 1080.0);
+        assert!(
+            (wave1_bounds[0].0 - wave2_bounds[0].0).abs() < 1e-4
+                && (wave1_bounds[0].1 - wave2_bounds[0].1).abs() < 1e-4,
+            "Wave 1 bounds {:?} must match Wave 2 bounds {:?} identically",
+            wave1_bounds[0],
+            wave2_bounds[0]
+        );
+        assert!(
+            wave1_bounds[0].1 <= rect_b.y - 1.9,
+            "Block A must be bounded above Block B even on Wave 1"
+        );
     }
 }

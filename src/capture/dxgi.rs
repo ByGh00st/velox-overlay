@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 
+use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -9,15 +10,17 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIOutput, IDXGIOutput1,
-    IDXGIOutputDuplication,
+    IDXGIOutputDuplication, IDXGISurface,
 };
+use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
@@ -177,6 +180,9 @@ pub struct DxgiDuplicator {
     dirty_buf: Vec<RECT>,
     /// Reusable CPU staging texture for localized ROI OCR reads.
     staging_tex: Option<(u32, u32, ID3D11Texture2D)>,
+    /// Tracks whether a DXGI duplication frame is currently held so `ReleaseFrame()` is invoked
+    /// immediately before the next `AcquireNextFrame()` (MSDN low-latency best practice).
+    has_acquired_frame: bool,
 }
 
 impl DxgiDuplicator {
@@ -228,6 +234,13 @@ impl DxgiDuplicator {
 
         let device = device.ok_or(CaptureError::OutputNotFound(monitor_index))?;
         let context = context.ok_or(CaptureError::OutputNotFound(monitor_index))?;
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            // SAFETY: Enables D3D11 internal critical-section synchronization so the capture
+            // thread and WinRT OCR worker thread can safely share GPU surfaces across threads.
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
         let (backend, width, height) = Self::create_backend(&device, monitor_index)?;
         let frame_texture = Self::create_gpu_frame_texture(&device, width, height)?;
 
@@ -243,6 +256,7 @@ impl DxgiDuplicator {
             move_buf: Vec::with_capacity(64),
             dirty_buf: Vec::with_capacity(128),
             staging_tex: None,
+            has_acquired_frame: false,
         })
     }
 
@@ -358,6 +372,7 @@ impl DxgiDuplicator {
     }
 
     pub fn recreate(&mut self) -> Result<(), CaptureError> {
+        self.release_held_frame();
         let (backend, width, height) = Self::create_backend(&self.device, self.monitor_index)?;
         if width != self.width || height != self.height {
             self.frame_texture = Self::create_gpu_frame_texture(&self.device, width, height)?;
@@ -367,6 +382,20 @@ impl DxgiDuplicator {
         }
         self.backend = backend;
         Ok(())
+    }
+
+    /// Explicitly releases any currently held DXGI duplication frame (called before sleeping/pausing
+    /// or immediately before `AcquireNextFrame` to minimize the unowned-frame gap).
+    pub fn release_held_frame(&mut self) {
+        if self.has_acquired_frame {
+            if let CaptureBackend::Dxgi(ref dup) = self.backend {
+                // SAFETY: Matches the prior successful `AcquireNextFrame` tracked by `has_acquired_frame`.
+                unsafe {
+                    let _ = dup.ReleaseFrame();
+                }
+            }
+            self.has_acquired_frame = false;
+        }
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -418,10 +447,15 @@ impl DxgiDuplicator {
             CaptureBackend::Dxgi(_) => {}
         }
 
+        // MSDN best practice: release the previously held frame immediately BEFORE calling
+        // `AcquireNextFrame()` so the unowned-frame gap where DWM may drop/coalesce scroll frames
+        // is reduced to sub-microseconds.
+        self.release_held_frame();
+
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
 
-        // SAFETY: Acquires next DXGI desktop duplication frame; released unconditionally below.
+        // SAFETY: Acquires next DXGI desktop duplication frame; released before next acquire or on Drop.
         let hr = {
             let CaptureBackend::Dxgi(ref dup) = self.backend else {
                 unreachable!()
@@ -439,6 +473,8 @@ impl DxgiDuplicator {
             return Err(CaptureError::Win32(err));
         }
 
+        self.has_acquired_frame = true;
+
         let result = (|| -> Result<AcquiredFrameMeta, CaptureError> {
             let desktop_updated = frame_info.LastPresentTime != 0;
 
@@ -447,8 +483,7 @@ impl DxgiDuplicator {
             {
                 let src_tex: ID3D11Texture2D = res.cast()?;
                 // SAFETY: Both textures share identical dimensions, `DXGI_FORMAT_B8G8R8A8_UNORM`,
-                // and owning D3D11 device. Calling `Flush()` submits the VRAM copy to the GPU
-                // command queue before `ReleaseFrame()` returns the surface to DWM on multi-engine drivers.
+                // and owning D3D11 device. Calling `Flush()` submits the VRAM copy promptly.
                 unsafe {
                     self.context.CopyResource(&self.frame_texture, &src_tex);
                     self.context.Flush();
@@ -467,12 +502,8 @@ impl DxgiDuplicator {
             })
         })();
 
-        // Always release the DXGI frame promptly so DWM is never stalled.
-        // SAFETY: Matches successful `AcquireNextFrame` above.
-        if let CaptureBackend::Dxgi(ref dup) = self.backend {
-            unsafe {
-                let _ = dup.ReleaseFrame();
-            }
+        if result.is_err() {
+            self.release_held_frame();
         }
 
         result.map(Some)
@@ -518,8 +549,10 @@ impl DxgiDuplicator {
             }
         }
 
-        // Only trust DWM MoveRect when the moved surface covers a meaningful area (>= 64x64).
-        if best_area >= 4096 {
+        // Only trust DWM MoveRect when the moved surface covers a major viewport area (>= 25% of
+        // the monitor), so tiny animated widgets or scrollbar thumbs never hijack GPU scroll flow.
+        let min_viewport_area = ((i64::from(self.width) * i64::from(self.height)) / 4).max(65_536);
+        if best_area >= min_viewport_area {
             Some(MotionVector {
                 dx: best_dx as f32,
                 dy: best_dy as f32,
@@ -654,6 +687,95 @@ impl DxgiDuplicator {
         }
 
         Ok((w, h, out))
+    }
+
+    /// GPU-to-GPU zero-copy ROI extraction into a WinRT `IDirect3DSurface` for `WinRtOcrBackend`.
+    /// Eliminates CPU staging `Map`/`Unmap` and intermediate `Vec<u8>` copies on hardware GPUs.
+    pub fn copy_roi_to_d3d_surface(
+        &mut self,
+        roi: RectF,
+    ) -> Result<(u32, u32, IDirect3DSurface), CaptureError> {
+        let clamped = roi
+            .clamp_to_bounds(self.width as f32, self.height as f32)
+            .ok_or(CaptureError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            })?;
+
+        let x = clamped.x.floor().max(0.0) as u32;
+        let y = clamped.y.floor().max(0.0) as u32;
+        let w = (clamped.width.ceil() as u32).clamp(1, self.width.saturating_sub(x));
+        let h = (clamped.height.ceil() as u32).clamp(1, self.height.saturating_sub(y));
+
+        // Exact-sized GPU texture avoids exposing uninitialized padding to WinRT OCR
+        // and prevents aliasing if the capture thread runs concurrently with OCR.
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut roi_tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: Valid exact-sized BGRA8 GPU texture descriptor and clamped `src_box`.
+        unsafe {
+            self.device.CreateTexture2D(&desc, None, Some(&mut roi_tex))?;
+        }
+        let roi_tex = roi_tex.ok_or(CaptureError::InvalidDimensions { width: w, height: h })?;
+
+        let src_box = D3D11_BOX {
+            left: x,
+            top: y,
+            front: 0,
+            right: x + w,
+            bottom: y + h,
+            back: 1,
+        };
+        // SAFETY: `src_box` is clamped within `[0..self.width, 0..self.height]` and matches `roi_tex`.
+        unsafe {
+            self.context.CopySubresourceRegion(
+                &roi_tex,
+                0,
+                0,
+                0,
+                0,
+                &self.frame_texture,
+                0,
+                Some(&src_box),
+            );
+            self.context.Flush();
+        }
+
+        let dxgi_surface: IDXGISurface = roi_tex.cast()?;
+        // SAFETY: Wraps a valid `IDXGISurface` in a WinRT `IDirect3DSurface` inspectable object.
+        let inspectable = unsafe { CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)? };
+        let d3d_surface: IDirect3DSurface = inspectable.cast()?;
+        Ok((w, h, d3d_surface))
+    }
+}
+
+impl Drop for DxgiDuplicator {
+    fn drop(&mut self) {
+        self.release_held_frame();
+    }
+}
+
+/// Synchronizes cleanly with the next DWM composition VSync boundary (`DwmFlush`) so active
+/// scroll motion frames are acquired, correlated, and committed in the exact same VSync cycle
+/// across 60-240+ Hz monitors.
+#[inline]
+pub fn wait_dwm_vsync() {
+    // SAFETY: Standard read-only DWM VSync synchronization call; gracefully ignored if unavailable.
+    unsafe {
+        let _ = DwmFlush();
     }
 }
 

@@ -12,7 +12,8 @@ use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::capture::monitors::{MonitorDescriptor, list_monitors};
 use crate::config::{AppConfig, ByokProvider, CaptureRegion, TranslatorMode};
 use crate::error::AppError;
-use crate::lang::{is_offline_pair_supported, recommended_ocr_tag};
+use crate::hardware::{HardwareProfile, apply_hardware_profile, detect_hardware_profile};
+use crate::lang::is_offline_pair_supported;
 use crate::ocr::OcrBackend;
 use crate::ocr::manga_ocr::{MangaOcrPaths, ensure_manga_ocr_model};
 use crate::ocr::onnx_ocr::{PaddlePackPaths, ensure_paddle_ocr_pack, paddle_pack_for_lang};
@@ -81,15 +82,19 @@ pub struct OverlayController {
     last_error: Arc<RwLock<Option<String>>>,
     engine_thread: Mutex<Option<JoinHandle<()>>>,
     model_download_lock: Mutex<()>,
+    preview_offline_cache: Mutex<Option<Arc<MarianOnnxTranslator>>>,
 }
 
 impl OverlayController {
     pub fn new() -> Self {
         let cfg = AppConfig::load_or_default().unwrap_or_default();
-        let ocr_tag = recommended_ocr_tag(&cfg.source_lang, &cfg.preferred_ocr_lang);
-        let initial_ocr = WinRtOcrBackend::new(&ocr_tag)
-            .map(|o| o.language_tag().to_string())
-            .unwrap_or_else(|_| "yok".to_string());
+        let initial_ocr = WinRtOcrBackend::new_for_pair(
+            &cfg.source_lang,
+            &cfg.target_lang,
+            &cfg.preferred_ocr_lang,
+        )
+        .map(|o| o.language_tag().to_string())
+        .unwrap_or_else(|_| "yok".to_string());
 
         let initial_region = cfg.capture_region.map(CaptureRegion::to_rect_f);
         let initial_subtitle = cfg.subtitle_mode;
@@ -111,6 +116,7 @@ impl OverlayController {
             last_error: Arc::new(RwLock::new(None)),
             engine_thread: Mutex::new(None),
             model_download_lock: Mutex::new(()),
+            preview_offline_cache: Mutex::new(None),
         }
     }
 
@@ -142,6 +148,9 @@ impl OverlayController {
         self.audio_caption_mode
             .store(next.audio_caption_mode, Ordering::Release);
         *self.config.write() = next.clone();
+        if let Some(prev) = self.preview_offline_cache.lock().take() {
+            prev.unload_now();
+        }
 
         if was_running {
             self.stop();
@@ -162,6 +171,12 @@ impl OverlayController {
         // Join any finished previous thread cleanly.
         if let Some(prev) = slot.take() {
             let _ = prev.join();
+        }
+
+        // Reclaim any cached preview ONNX sessions before starting the live overlay so we
+        // never hold duplicate encoder/decoder sessions in RAM simultaneously.
+        if let Some(prev_preview) = self.preview_offline_cache.lock().take() {
+            prev_preview.unload_now();
         }
 
         let cfg = self.config.read().clone();
@@ -195,9 +210,24 @@ impl OverlayController {
         let handle = thread::Builder::new()
             .name("velox-engine-host".to_string())
             .spawn(move || {
-                if let Err(err) = run_overlay_with_signals(cfg, signals) {
-                    tracing::error!(error = %err, "overlay engine exited with error");
-                    *err_slot.write() = Some(err.to_string());
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_overlay_with_signals(cfg, signals)
+                }));
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::error!(error = %err, "overlay engine exited with error");
+                        *err_slot.write() = Some(err.to_string());
+                    }
+                    Err(panic_payload) => {
+                        let msg = panic_payload
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_string())
+                            .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unexpected internal engine panic".to_string());
+                        tracing::error!(panic = %msg, "overlay engine panic caught safely");
+                        *err_slot.write() = Some(format!("Motor beklenmedik hata verdi: {msg}"));
+                    }
                 }
                 running_flag.store(false, Ordering::Release);
             })
@@ -291,22 +321,30 @@ impl OverlayController {
         let (translated, engine) = match cfg.translator_mode {
             TranslatorMode::Offline => {
                 if !is_offline_pair_supported(src, dst) {
-                    return Err(AppError::Translate(
-                        crate::error::TranslateError::ModelMissing(format!(
-                            "Offline translation supports English → Turkish; selected pair is {src} → {dst}. No text was sent to an online service."
-                        )),
-                    ));
+                    // Non-local pair: gracefully fall back to UltraLite so translation still works.
+                    let lite = UltraLiteTranslator::new(src, dst);
+                    let out = lite.translate_one(text)?;
+                    (out, format!("{} (yerel çift dışı yedek)", lite.model_name()))
+                } else {
+                    let local = {
+                        let mut guard = self.preview_offline_cache.lock();
+                        if let Some(existing) = guard.as_ref() {
+                            Arc::clone(existing)
+                        } else {
+                            let loaded = Arc::new(MarianOnnxTranslator::load(
+                                &cfg.model_dir,
+                                cfg.auto_download_model,
+                                cfg.nmt_intra_threads,
+                                cfg.max_decode_tokens,
+                            )?);
+                            *guard = Some(Arc::clone(&loaded));
+                            loaded
+                        }
+                    };
+                    let out = local.translate_one(text)?;
+                    let label = local.model_name().to_string();
+                    (out, label)
                 }
-                let local = MarianOnnxTranslator::load(
-                    &cfg.model_dir,
-                    cfg.auto_download_model,
-                    cfg.nmt_intra_threads,
-                    cfg.max_decode_tokens,
-                )?;
-                let out = local.translate_one(text)?;
-                let label = local.model_name().to_string();
-                local.unload_now();
-                (out, label)
             }
             TranslatorMode::Byok => {
                 let key = ByokSecretStore::get_key(cfg.byok_provider);
@@ -358,6 +396,18 @@ impl OverlayController {
         Ok(paths.pack_name)
     }
 
+    /// One-click per-language installer: downloads the matching PaddleOCR ONNX pack for
+    /// `lang_code` (no admin elevation required) and ensures local EN→TR NMT weights when applicable.
+    pub fn install_language_pack(&self, lang_code: &str) -> Result<String, AppError> {
+        let _download_guard = self.model_download_lock.lock();
+        let cfg = self.config.read().clone();
+        let paths = ensure_paddle_ocr_pack(&cfg.ocr_model_dir, lang_code, true)?;
+        if lang_code.eq_ignore_ascii_case("en") || lang_code.eq_ignore_ascii_case("tr") {
+            let _ = ensure_en_tr_model(&cfg.model_dir, true)?;
+        }
+        Ok(paths.pack_name)
+    }
+
     /// Downloads English OCR + local EN→TR translation models, configures the matching pair,
     /// and starts the overlay so the user can recover from remote translation rate limits.
     pub fn setup_local_english_to_turkish(&self) -> Result<EngineStatusDto, AppError> {
@@ -392,6 +442,19 @@ impl OverlayController {
 
     pub fn list_monitors(&self) -> Vec<MonitorDescriptor> {
         list_monitors()
+    }
+
+    pub fn hardware_profile(&self) -> HardwareProfile {
+        let mon_idx = self.config.read().monitor_index;
+        detect_hardware_profile(mon_idx)
+    }
+
+    pub fn auto_tune_hardware(&self) -> Result<(AppConfig, HardwareProfile), AppError> {
+        let mut cfg = self.config.read().clone();
+        let profile = detect_hardware_profile(cfg.monitor_index);
+        apply_hardware_profile(&mut cfg, &profile);
+        let saved = self.update_config(cfg)?;
+        Ok((saved, profile))
     }
 
     pub fn select_region_interactive(&self) -> Result<Option<CaptureRegion>, AppError> {

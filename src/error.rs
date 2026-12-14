@@ -19,8 +19,12 @@ pub enum CaptureError {
 
 #[derive(Debug, Error)]
 pub enum OcrError {
-    #[error("no Windows OCR language pack is installed on this system")]
+    #[error("OCR recognizer or model is unavailable or incomplete")]
     NoRecognizerAvailable,
+    #[error("no Windows OCR language pack is installed on this system")]
+    NoWindowsLanguagePack,
+    #[error("OCR model download failed: {0}")]
+    ModelDownload(#[from] TranslateError),
     #[error("invalid pixel buffer length: expected {expected} bytes, got {actual}")]
     InvalidBufferSize { expected: usize, actual: usize },
     #[error("WinRT OCR error: {0}")]

@@ -448,13 +448,11 @@ impl WhisperOnnxRecognizer {
     }
 
     fn build_sessions(&self) -> Result<ActiveWhisperSessions, AppError> {
-        let env = ort::init()
-            .build()
-            .map_err(|e| AppError::Config(e.to_string()))?;
+        let env = crate::ort_env::shared_ort_environment().map_err(AppError::Config)?;
 
         let build_one = |file: &Path| -> Result<Session, AppError> {
             let cpu_ep = ep::CPU::default().with_arena_allocator(false).build();
-            Session::builder(&env)
+            Session::builder(env)
                 .map_err(|e| AppError::Config(e.to_string()))?
                 .with_execution_providers([cpu_ep])
                 .map_err(|e| AppError::Config(e.to_string()))?

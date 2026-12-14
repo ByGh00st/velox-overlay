@@ -151,3 +151,26 @@ export interface PreviewTranslation {
   engine: string;
   ram_mb: number;
 }
+
+export interface HardwareProfile {
+  cpu_logical_cores: number;
+  total_ram_gb: number;
+  gpu_name: string;
+  gpu_vram_mb: number;
+  is_discrete_gpu: boolean;
+  monitor_refresh_hz: number;
+  tier: "high" | "balanced" | "lite" | string;
+  recommended_fps: number;
+  recommended_nmt_threads: number;
+  recommended_gpu_flow: boolean;
+  recommended_low_impact: boolean;
+  recommended_settle_ms: number;
+  recommended_idle_rescan_ms: number;
+  recommended_cache_capacity: number;
+  recommended_idle_unload_secs: number;
+}
+
+export interface AutoTuneResult {
+  config: AppConfig;
+  profile: HardwareProfile;
+}

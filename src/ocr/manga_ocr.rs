@@ -2,7 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ndarray::{Array2, Array4, ArrayD};
-use ort::environment::Environment;
 use ort::ep;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -12,6 +11,7 @@ use parking_lot::Mutex;
 use crate::error::OcrError;
 use crate::ocr::OcrBackend;
 use crate::ocr::onnx_ocr::{extract_dbnet_boxes, preprocess_det_bgra};
+use crate::ort_env::shared_ort_environment;
 use crate::translate::downloader::download_verified_atomic;
 use crate::types::{OcrLine, RectF};
 
@@ -99,15 +99,13 @@ pub fn ensure_manga_ocr_model(
             file = %dest.display(),
             "downloading SHA-256 verified MangaOCR furigana ONNX asset"
         );
-        download_verified_atomic(url, dest, min_bytes, None)
-            .map_err(|_| OcrError::NoRecognizerAvailable)?;
+        download_verified_atomic(url, dest, min_bytes, None)?;
     }
 
     Ok(paths)
 }
 
 struct MangaSessions {
-    _env: Environment,
     det: Session,
     encoder: Session,
     decoder: Session,
@@ -137,13 +135,11 @@ impl MangaOcrBackend {
             return Err(OcrError::NoRecognizerAvailable);
         }
 
-        let env = ort::init()
-            .build()
-            .map_err(|_| OcrError::NoRecognizerAvailable)?;
+        let env = shared_ort_environment().map_err(|_| OcrError::NoRecognizerAvailable)?;
 
         let build = |file: &Path| -> Result<Session, OcrError> {
             let cpu_ep = ep::CPU::default().with_arena_allocator(false).build();
-            Session::builder(&env)
+            Session::builder(env)
                 .map_err(|_| OcrError::NoRecognizerAvailable)?
                 .with_execution_providers([cpu_ep])
                 .map_err(|_| OcrError::NoRecognizerAvailable)?
@@ -168,7 +164,6 @@ impl MangaOcrBackend {
         Ok(Self {
             vocab,
             sessions: Mutex::new(MangaSessions {
-                _env: env,
                 det,
                 encoder,
                 decoder,

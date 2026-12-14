@@ -1,24 +1,28 @@
-// velox-overlay D3D11 Compute Shaders:
-// 1. CS_DownsampleLuma : 4x box downsample BGRA -> R8_UNORM luma
-// 2. CS_BlockMatchFlow : 16x16 SAD block-matching optical flow for scroll tracking
-// 3. CS_SampleBoxColors: Perimeter background + interior contrast text color sampling
+// velox-overlay Universal D3D11 Compute Shaders (cs_5_0, vendor-agnostic):
+// 1. CS_BuildRowSignatures : 1:1 full-vertical multi-strip 4-quadrant row signatures
+// 2. CS_CorrelateStrips    : Exact 1px vertical 1D cross-correlation + parabolic refinement
+// 3. CS_SampleBoxColors    : Perimeter background + interior contrast text color sampling
 
 cbuffer FlowParams : register(b0) {
     uint full_width;
     uint full_height;
-    uint luma_width;
-    uint luma_height;
-    uint grid_cols;
-    uint grid_rows;
+    uint num_strips;
+    int  search_center_dy;
+    int  search_radius_dy;
     uint box_count;
-    uint pad0;
+    uint y_margin_top;
+    uint y_margin_bot;
 };
 
-struct FlowSample {
-    float dx;
+struct StripFlowSample {
     float dy;
     float sad;
+    float second_sad;
+    float zero_sad;
     float variance;
+    float valid_rows;
+    float pad0;
+    float pad1;
 };
 
 struct ColorBoxInput {
@@ -34,12 +38,12 @@ struct ColorBoxOutput {
 };
 
 Texture2D<float4> g_curr_bgra : register(t0);
-Texture2D<float>  g_prev_luma : register(t1);
-Texture2D<float>  g_curr_luma : register(t2);
+StructuredBuffer<float4> g_ref_sig : register(t1);
+StructuredBuffer<float4> g_curr_sig : register(t2);
 StructuredBuffer<ColorBoxInput> g_boxes : register(t3);
 
-RWTexture2D<float> g_out_luma : register(u0);
-RWStructuredBuffer<FlowSample> g_flow_out : register(u1);
+RWStructuredBuffer<float4> g_out_sig : register(u0);
+RWStructuredBuffer<StripFlowSample> g_flow_out : register(u1);
 RWStructuredBuffer<ColorBoxOutput> g_color_out : register(u2);
 
 float rgb_to_luma(float3 rgb) {
@@ -47,156 +51,225 @@ float rgb_to_luma(float3 rgb) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass 1: 4x4 Box Downsample to Luma (1920x1080 -> 480x270)
+// Pass 1: 1:1 Full-Vertical Multi-Strip Contrast-Aware Row Signature
+// Encodes `(avg_left, contrast_left, avg_right, contrast_right)` per strip using
+// 12 horizontal taps per half. Preserves razor-sharp 1px ink signatures for both
+// small 10px fonts and large headings across light and dark themes.
+// Dispatch(ceil(full_height / 64), num_strips, 1)
 // ---------------------------------------------------------------------------
-[numthreads(16, 16, 1)]
-void CS_DownsampleLuma(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= luma_width || tid.y >= luma_height) {
+[numthreads(64, 1, 1)]
+void CS_BuildRowSignatures(uint3 tid : SV_DispatchThreadID) {
+    uint y = tid.x;
+    uint strip = tid.y;
+    if (y >= full_height || strip >= num_strips) {
         return;
     }
 
-    uint base_x = tid.x * 4;
-    uint base_y = tid.y * 4;
-    float acc = 0.0f;
+    // Exclude outer 4% horizontal margins (window chrome & scrollbars).
+    float margin_x = float(full_width) * 0.04f;
+    float usable_w = max(float(full_width) - 2.0f * margin_x, float(num_strips * 4));
+    float strip_w = usable_w / float(num_strips);
+    float strip_x0 = margin_x + float(strip) * strip_w;
+    float half_w = strip_w * 0.5f;
+    int max_x = int(full_width) - 1;
 
+    float avg_out[2] = { 0.0f, 0.0f };
+    float rng_out[2] = { 0.0f, 0.0f };
     [unroll]
-    for (uint dy = 0; dy < 4; ++dy) {
+    for (int hi = 0; hi < 2; ++hi) {
+        float acc = 0.0f;
+        float lo = 1.0f;
+        float hi_l = 0.0f;
+        float hx0 = strip_x0 + float(hi) * half_w;
         [unroll]
-        for (uint dx = 0; dx < 4; ++dx) {
-            uint sx = min(base_x + dx, full_width - 1);
-            uint sy = min(base_y + dy, full_height - 1);
-            float4 px = g_curr_bgra.Load(int3(sx, sy, 0));
-            acc += rgb_to_luma(px.rgb);
+        for (int s = 0; s < 12; ++s) {
+            float t = (float(s) + 0.5f) / 12.0f;
+            int sx = clamp(int(hx0 + half_w * t), 0, max_x);
+            float3 rgb = g_curr_bgra.Load(int3(sx, int(y), 0)).rgb;
+            float l = rgb_to_luma(rgb);
+            acc += l;
+            lo = min(lo, l);
+            hi_l = max(hi_l, l);
         }
+        avg_out[hi] = acc / 12.0f;
+        rng_out[hi] = min((hi_l - lo) * 1.5f, 1.5f);
     }
 
-    g_out_luma[tid.xy] = acc * 0.0625f;
+    g_out_sig[strip * full_height + y] = float4(avg_out[0], rng_out[0], avg_out[1], rng_out[1]);
 }
 
 // ---------------------------------------------------------------------------
-// Pass 2: Coarse-to-Fine 16x16 Block Matching on 1/4-Res Luma
-// Search range on luma: dx in [-4..4], dy in [-18..18] => full-res +-16px X, +-72px Y
+// Pass 2: Parallel 1px Vertical Multi-Strip Row-Signature Correlation
+// Dispatch(num_strips, 1, 1) — 128 threads collaboratively scan [center-R..center+R]
+// and evaluate fine 1px refinement, zero_sad, and strip variance in parallel (zero
+// serial global-memory scans on lane 0).
 // ---------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void CS_BlockMatchFlow(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= grid_cols || tid.y >= grid_rows) {
-        return;
-    }
+groupshared float gs_best_sad[128];
+groupshared int   gs_best_dy[128];
+groupshared float gs_second_sad[128];
+groupshared int   gs_second_dy[128];
+groupshared int   gs_coarse_best_dy;
+groupshared float gs_fine_sad[9];
+groupshared float gs_zero_sad;
+groupshared float gs_variance;
 
-    const int BLOCK = 16;
-    const int MARGIN_X = 6;
-    const int MARGIN_Y = 20;
-
-    int bx = MARGIN_X + int(tid.x) * BLOCK;
-    int by = MARGIN_Y + int(tid.y) * BLOCK;
-    uint out_idx = tid.y * grid_cols + tid.x;
-
-    if (bx + BLOCK + MARGIN_X >= int(luma_width) || by + BLOCK + MARGIN_Y >= int(luma_height)) {
-        FlowSample empty_sample;
-        empty_sample.dx = 0.0f;
-        empty_sample.dy = 0.0f;
-        empty_sample.sad = 999.0f;
-        empty_sample.variance = 0.0f;
-        g_flow_out[out_idx] = empty_sample;
-        return;
-    }
-
-    // Compute texture variance of the previous block (subsampled 2x2 = 64 taps).
-    float sum = 0.0f;
-    float sum_sq = 0.0f;
-    for (int py = 0; py < BLOCK; py += 2) {
-        for (int px = 0; px < BLOCK; px += 2) {
-            float v = g_prev_luma.Load(int3(bx + px, by + py, 0));
-            sum += v;
-            sum_sq += v * v;
+float eval_strip_sad(uint strip_base, int y_start, int y_end, int dy, int step) {
+    float sad = 0.0f;
+    float count = 0.0f;
+    for (int y = y_start; y < y_end; y += step) {
+        int cy = y + dy;
+        // Clamp strictly inside `[y_start, y_end)` so static browser tabs, address bars,
+        // and the Windows taskbar NEVER leak into correlation at any non-zero scroll offset.
+        if (cy >= y_start && cy < y_end) {
+            float4 r = g_ref_sig[strip_base + uint(y)];
+            float4 c = g_curr_sig[strip_base + uint(cy)];
+            float4 d = abs(r - c);
+            sad += (d.x + d.y + d.z + d.w) * 0.25f;
+            count += 1.0f;
         }
     }
-    float mean = sum / 64.0f;
-    float variance = max(0.0f, (sum_sq / 64.0f) - mean * mean);
+    if (count < 24.0f) {
+        return 999.0f;
+    }
+    return sad / count;
+}
 
-    // Flat/uniform regions carry no reliable motion cues.
-    if (variance < 0.0008f) {
-        FlowSample flat_sample;
-        flat_sample.dx = 0.0f;
-        flat_sample.dy = 0.0f;
-        flat_sample.sad = 0.0f;
-        flat_sample.variance = variance;
-        g_flow_out[out_idx] = flat_sample;
+[numthreads(128, 1, 1)]
+void CS_CorrelateStrips(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint strip = gid.x;
+    uint lane = gtid.x;
+    if (strip >= num_strips) {
         return;
     }
 
-    // Zero-motion baseline bias avoids jitter on static text.
-    float best_sad = 0.0f;
-    for (int py = 0; py < BLOCK; py += 2) {
-        for (int px = 0; px < BLOCK; px += 2) {
-            float p = g_prev_luma.Load(int3(bx + px, by + py, 0));
-            float c = g_curr_luma.Load(int3(bx + px, by + py, 0));
-            best_sad += abs(p - c);
+    uint strip_base = strip * full_height;
+    int h = int(full_height);
+    // Exclude top browser chrome/tabs and bottom taskbar from the correlation window.
+    int y_start = clamp(int(y_margin_top), 0, max(h - 32, 0));
+    int y_end   = clamp(h - int(y_margin_bot), y_start + 32, h);
+
+    int radius = max(search_radius_dy, 1);
+    int coarse_step = (radius > 32) ? 2 : 1;
+    int row_stride = (radius > 32) ? 2 : 1;
+    int total_cands = (2 * radius) / coarse_step + 1;
+
+    float local_best_sad = 999.0f;
+    int   local_best_dy = search_center_dy;
+    float local_second_sad = 999.0f;
+    int   local_second_dy = search_center_dy;
+
+    for (int idx = int(lane); idx < total_cands; idx += 128) {
+        int dy = search_center_dy - radius + idx * coarse_step;
+        float s = eval_strip_sad(strip_base, y_start, y_end, dy, row_stride);
+        if (s < local_best_sad) {
+            if (abs(dy - local_best_dy) >= 6) {
+                local_second_sad = local_best_sad;
+                local_second_dy = local_best_dy;
+            }
+            local_best_sad = s;
+            local_best_dy = dy;
+        } else if (s < local_second_sad && abs(dy - local_best_dy) >= 6) {
+            local_second_sad = s;
+            local_second_dy = dy;
         }
     }
-    int best_dx = 0;
-    int best_dy = 0;
 
-    // Fast exit if the block is virtually identical in place.
-    if (best_sad > 0.25f) {
-        // Coarse search (step = 2 in luma space -> 8px in full res)
-        int coarse_dx = 0;
-        int coarse_dy = 0;
-        float coarse_sad = best_sad;
+    gs_best_sad[lane] = local_best_sad;
+    gs_best_dy[lane] = local_best_dy;
+    gs_second_sad[lane] = local_second_sad;
+    gs_second_dy[lane] = local_second_dy;
+    GroupMemoryBarrierWithGroupSync();
 
-        for (int sdy = -18; sdy <= 18; sdy += 2) {
-            for (int sdx = -4; sdx <= 4; sdx += 2) {
-                if (sdx == 0 && sdy == 0) {
-                    continue;
-                }
-                float sad = 0.0f;
-                for (int py = 0; py < BLOCK; py += 2) {
-                    for (int px = 0; px < BLOCK; px += 2) {
-                        float p = g_prev_luma.Load(int3(bx + px, by + py, 0));
-                        float c = g_curr_luma.Load(int3(bx + px + sdx, by + py + sdy, 0));
-                        sad += abs(p - c);
-                    }
-                }
-                if (sad + 0.08f < coarse_sad) {
-                    coarse_sad = sad;
-                    coarse_dx = sdx;
-                    coarse_dy = sdy;
-                }
+    // Parallel reduction / fast LDS scan for coarse winner (128 LDS floats).
+    if (lane == 0) {
+        float best_sad = 999.0f;
+        int best_dy = search_center_dy;
+        for (int i = 0; i < 128; ++i) {
+            if (gs_best_sad[i] < best_sad) {
+                best_sad = gs_best_sad[i];
+                best_dy = gs_best_dy[i];
+            }
+        }
+        gs_coarse_best_dy = best_dy;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Phase B: Parallel 1px full-density refinement (9 consecutive offsets [-4..+4] around
+    // coarse_best_dy), plus zero_sad (lane 9) and strip variance (lane 10) simultaneously.
+    int coarse_dy = gs_coarse_best_dy;
+    int min_dy = search_center_dy - radius;
+    int max_dy = search_center_dy + radius;
+    if (lane < 9u) {
+        int dy = coarse_dy + int(lane) - 4;
+        if (dy >= min_dy && dy <= max_dy) {
+            gs_fine_sad[lane] = eval_strip_sad(strip_base, y_start, y_end, dy, 1);
+        } else {
+            gs_fine_sad[lane] = 999.0f;
+        }
+    } else if (lane == 9u) {
+        gs_zero_sad = eval_strip_sad(strip_base, y_start, y_end, 0, 2);
+    } else if (lane == 10u) {
+        float sum = 0.0f;
+        float sum_sq = 0.0f;
+        float vcount = 0.0f;
+        for (int y = y_start; y < y_end; y += 2) {
+            float4 r = g_ref_sig[strip_base + uint(y)];
+            float m = (r.x + r.y + r.z + r.w) * 0.25f;
+            sum += m;
+            sum_sq += m * m;
+            vcount += 1.0f;
+        }
+        float mean = sum / max(vcount, 1.0f);
+        gs_variance = max(0.0f, (sum_sq / max(vcount, 1.0f)) - mean * mean);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0) {
+        // Pick exact 1px winner from indices [1..7] so neighbors [idx-1] and [idx+1] are precomputed.
+        int best_slot = 4;
+        float fine_best_sad = gs_fine_sad[4];
+        for (int k = 1; k <= 7; ++k) {
+            if (gs_fine_sad[k] < fine_best_sad) {
+                fine_best_sad = gs_fine_sad[k];
+                best_slot = k;
+            }
+        }
+        int fine_best_dy = coarse_dy + best_slot - 4;
+
+        // Recompute distant second-best peak across all 128 lanes.
+        float second_sad = 999.0f;
+        for (int j = 0; j < 128; ++j) {
+            if (abs(gs_best_dy[j] - fine_best_dy) >= 6 && gs_best_sad[j] < second_sad) {
+                second_sad = gs_best_sad[j];
+            }
+            if (abs(gs_second_dy[j] - fine_best_dy) >= 6 && gs_second_sad[j] < second_sad) {
+                second_sad = gs_second_sad[j];
             }
         }
 
-        best_dx = coarse_dx;
-        best_dy = coarse_dy;
-        best_sad = coarse_sad;
-
-        // Fine refinement +-1 luma pixel (4px full res)
-        for (int fdy = -1; fdy <= 1; ++fdy) {
-            for (int fdx = -1; fdx <= 1; ++fdx) {
-                int sdx = clamp(coarse_dx + fdx, -MARGIN_X, MARGIN_X);
-                int sdy = clamp(coarse_dy + fdy, -MARGIN_Y, MARGIN_Y);
-                float sad = 0.0f;
-                for (int py = 0; py < BLOCK; py += 2) {
-                    for (int px = 0; px < BLOCK; px += 2) {
-                        float p = g_prev_luma.Load(int3(bx + px, by + py, 0));
-                        float c = g_curr_luma.Load(int3(bx + px + sdx, by + py + sdy, 0));
-                        sad += abs(p - c);
-                    }
-                }
-                if (sad + 0.02f < best_sad) {
-                    best_sad = sad;
-                    best_dx = sdx;
-                    best_dy = sdy;
-                }
+        // 3-point parabolic sub-pixel refinement using precomputed LDS neighbors (zero extra reads).
+        float refined_dy = float(fine_best_dy);
+        float s_prev = gs_fine_sad[best_slot - 1];
+        float s_next = gs_fine_sad[best_slot + 1];
+        if (s_prev < 900.0f && s_next < 900.0f) {
+            float denom = 2.0f * (s_prev - 2.0f * fine_best_sad + s_next);
+            if (denom > 1e-5f) {
+                float frac = clamp((s_prev - s_next) / denom, -0.5f, 0.5f);
+                refined_dy += frac;
             }
         }
-    }
 
-    FlowSample out_sample;
-    out_sample.dx = float(best_dx) * 4.0f;
-    out_sample.dy = float(best_dy) * 4.0f;
-    out_sample.sad = best_sad / 64.0f;
-    out_sample.variance = variance;
-    g_flow_out[out_idx] = out_sample;
+        StripFlowSample out_s;
+        out_s.dy = refined_dy;
+        out_s.sad = fine_best_sad;
+        out_s.second_sad = second_sad;
+        out_s.zero_sad = gs_zero_sad;
+        out_s.variance = gs_variance;
+        out_s.valid_rows = float(y_end - y_start);
+        out_s.pad0 = 0.0f;
+        out_s.pad1 = 0.0f;
+        g_flow_out[strip] = out_s;
+    }
 }
 
 // ---------------------------------------------------------------------------

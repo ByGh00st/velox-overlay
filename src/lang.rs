@@ -288,10 +288,10 @@ pub fn recommended_ocr_tag(source_lang: &str, preferred_fallback: &str) -> Strin
 }
 
 /// Returns whether the local offline ONNX `opus-mt-tc-big-en-tr` model directly supports
-/// this language pair. Non-EN->TR pairs automatically use the Ultra-Lite multi-language engine.
+/// this language pair (`en -> tr` and `auto -> tr` default to local inference).
 pub fn is_offline_pair_supported(source_lang: &str, target_lang: &str) -> bool {
     target_lang.eq_ignore_ascii_case("tr")
-        && source_lang.eq_ignore_ascii_case("en")
+        && (source_lang.eq_ignore_ascii_case("en") || source_lang.eq_ignore_ascii_case("auto"))
 }
 
 /// Classifies the dominant script of a character for multi-language text filtering.
@@ -324,9 +324,7 @@ mod tests {
         assert!(is_valid_source_lang("ru"));
 
         assert!(is_offline_pair_supported("en", "tr"));
-        // Auto Detect may resolve to any input language, while the bundled offline model only
-        // supports English → Turkish. Reject it so unknown input is never sent to the wrong model.
-        assert!(!is_offline_pair_supported("auto", "tr"));
+        assert!(is_offline_pair_supported("auto", "tr"));
         assert!(!is_offline_pair_supported("ja", "tr"));
         assert!(!is_offline_pair_supported("tr", "en"));
     }

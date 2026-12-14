@@ -1,5 +1,6 @@
 use crate::cache::TranslationCache;
-use crate::lang::{ScriptFamily, char_script, find_language};
+use crate::lang::{ScriptFamily, char_script};
+use crate::lang_detect::is_already_target_language;
 use crate::types::{OcrLine, RectF, TextBlock};
 
 /// Groups OCR lines into coherent paragraphs / UI labels for default `auto -> tr` horizontal mode.
@@ -112,6 +113,14 @@ fn has_cjk_chars(s: &str) -> bool {
             Some(ScriptFamily::Japanese | ScriptFamily::Chinese | ScriptFamily::Korean)
         )
     })
+}
+
+#[inline]
+fn starts_with_list_marker(s: &str) -> bool {
+    let t = s.trim_start();
+    t.starts_with(['•', '▪', '◦', '‣', '●', '○', '▸', '►'])
+        || t.starts_with("- ")
+        || t.starts_with("* ")
 }
 
 /// Clusters vertical Manga/CJK columns in authentic **right-to-left** reading order.
@@ -264,10 +273,23 @@ fn merge_horizontal_lines(
                 continue;
             }
 
+            // Bound oversized book/article paragraphs (e.g. 10-15 line walls of text) into clean
+            // <= 5-line / <= 480-char chunks so boxes fit cleanly, cache better on scroll, and
+            // stream progressively without delaying the entire page.
+            let cluster_chars: usize = cluster.lines.iter().map(String::len).sum();
+            if !manga_mode && (cluster.lines.len() >= 5 || cluster_chars + text.len() > 480) {
+                continue;
+            }
+
             // Manga English speech bubbles often have slightly tighter centered wrapping.
-            let max_v_gap = if manga_mode { ref_h * 1.35 } else { ref_h * 1.15 };
+            // Keep non-manga vertical gap tight (0.92x) so distinct small-text rows/items do not over-merge.
+            let max_v_gap = if manga_mode { ref_h * 1.35 } else { ref_h * 0.92 };
             let v_gap = rect.y - cluster.last_line_rect.bottom();
             if v_gap < -ref_h * 0.4 || v_gap > max_v_gap {
+                continue;
+            }
+            // Never merge a new bullet/list item into the previous paragraph or bullet item.
+            if !manga_mode && starts_with_list_marker(&text) && v_gap > ref_h * 0.15 {
                 continue;
             }
 
@@ -325,11 +347,12 @@ fn merge_horizontal_lines(
         .into_iter()
         .filter_map(|c| {
             let raw_merged = join_paragraph_lines(&c.lines);
-            let merged = normalize_comic_all_caps(&raw_merged);
-            if !should_translate_for_target(&merged, source_lang, target_lang) {
+            let normalized_case = normalize_comic_all_caps(&raw_merged);
+            if !should_translate_for_target(&normalized_case, source_lang, target_lang) {
                 return None;
             }
-            let (source_hash, normalized) = TranslationCache::hash_text(&merged);
+            let cleaned = clean_english_ocr_artifacts(&normalized_case, source_lang, target_lang);
+            let (source_hash, normalized) = TranslationCache::hash_text(&cleaned);
             let line_count = c.lines.len();
             let avg_line_height = c.height_sum / line_count as f32;
             Some(TextBlock {
@@ -468,28 +491,14 @@ pub fn should_translate_for_target(text: &str, source_lang: &str, target_lang: &
 
     let mut total_letters = 0usize;
     let mut cjk_or_non_latin = 0usize;
-    let mut turkish_specific = 0usize;
-    let mut target_script_hits = 0usize;
-
-    let target_script = find_language(target_lang).map(|l| l.script);
-    let source_script = find_language(source_lang).map(|l| l.script);
 
     for ch in trimmed.chars() {
         if ch.is_alphabetic() {
             total_letters += 1;
-            if let Some(sc) = char_script(ch) {
-                if sc != ScriptFamily::Latin {
-                    cjk_or_non_latin += 1;
-                }
-                if Some(sc) == target_script && sc != ScriptFamily::Latin {
-                    target_script_hits += 1;
-                }
-            }
-            if matches!(
-                ch,
-                'ğ' | 'Ğ' | 'ş' | 'Ş' | 'ı' | 'İ' | 'ö' | 'Ö' | 'ü' | 'Ü' | 'ç' | 'Ç'
-            ) {
-                turkish_specific += 1;
+            if let Some(sc) = char_script(ch)
+                && sc != ScriptFamily::Latin
+            {
+                cjk_or_non_latin += 1;
             }
         }
     }
@@ -504,22 +513,33 @@ pub fn should_translate_for_target(text: &str, source_lang: &str, target_lang: &
         return false;
     }
 
-    if target_lang.eq_ignore_ascii_case("tr")
-        && !source_lang.eq_ignore_ascii_case("tr")
-        && (turkish_specific >= 2 || (turkish_specific == 1 && total_letters <= 12))
-    {
-        return false;
-    }
-
-    if let Some(ts) = target_script
-        && ts != ScriptFamily::Latin
-        && source_script != Some(ts)
-        && target_script_hits * 4 >= total_letters * 3
-    {
+    // Universal 19-language guard: never translate text that is already written in `target_lang`
+    // (works across all Latin & non-Latin scripts while rescuing English OCR `ı`/`İ` glitches).
+    if is_already_target_language(trimmed, source_lang, target_lang) {
         return false;
     }
 
     true
+}
+
+/// Repairs isolated Turkish-OCR confusable artifacts (`ı` -> `i`, `İ` -> `I`) inside already-verified
+/// English/non-Turkish text (common when Windows falls back to `OCR: tr` on small fonts or subtitles).
+pub fn clean_english_ocr_artifacts(text: &str, source_lang: &str, target_lang: &str) -> String {
+    if !target_lang.eq_ignore_ascii_case("tr") || source_lang.eq_ignore_ascii_case("tr") {
+        return text.to_string();
+    }
+    if !text.contains(['ı', 'İ']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'ı' => out.push('i'),
+            'İ' => out.push('I'),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -603,6 +623,25 @@ mod tests {
         assert!(should_translate_for_target("안녕하세요", "ko", "tr"));
         assert!(should_translate_for_target("Einstellungen", "de", "tr"));
         assert!(!should_translate_for_target("Привет мир", "auto", "ru"));
+
+        // Long English paragraph with 3 Turkish OCR artifacts (`ı`, `İ`, `ü`) MUST still translate!
+        let long_en_with_tr_ocr_glitches = "How slowly the time passes here, encompassed as I am by frost and snow! \
+            Yet a second step ıs taken towards my enterprise. İ have hired a vessel and am occupied in collecting \
+            my sailors; those whom I have already engaged appear to be men on whom I can depend and are certainly \
+            possessed of dauntless courage. You may deem me romantic, my dear sister, but I bitterly feel the want.";
+        assert!(
+            should_translate_for_target(long_en_with_tr_ocr_glitches, "auto", "tr"),
+            "long English paragraph with <1% Turkish OCR glitches must NOT be dropped"
+        );
+        let cleaned = clean_english_ocr_artifacts("What are you doıng? İt is ready.", "auto", "tr");
+        assert_eq!(cleaned, "What are you doing? It is ready.");
+        // Already-Turkish ASCII UI labels must NOT be sent to EN->TR translator.
+        assert!(!should_translate_for_target("Anasayfa Kurumsal Mevzuat", "auto", "tr"));
+        assert!(!should_translate_for_target(
+            "Kamuoyu Duyurusu (Veri Ihlali Bildirimi) — Hotels.com L.P.",
+            "auto",
+            "tr"
+        ));
     }
 
     #[test]

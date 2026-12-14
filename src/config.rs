@@ -9,11 +9,11 @@ use crate::lang::{is_valid_source_lang, is_valid_target_lang};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TranslatorMode {
-    /// Zero-RAM-spike (~16 MB RAM total, 0% CPU burst) batched keep-alive translator.
+    /// 100% internet-free local ONNX INT8+Q4 model (default first-class engine).
     #[default]
-    UltraLite,
-    /// 100% internet-free local ONNX INT8+Q4 model with 20s idle RAM auto-unload.
     Offline,
+    /// Zero-RAM-spike (~16 MB RAM total, 0% CPU burst) batched keep-alive translator.
+    UltraLite,
     /// Context-aware BYOK translator (DeepL, Gemini, OpenAI, or local Ollama) with
     /// rolling dialogue memory for high-accuracy Manga/RPG translation.
     Byok,
@@ -167,10 +167,10 @@ impl Default for AppConfig {
         let logical_cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2);
-        let nmt_threads = (logical_cpus / 3).clamp(1, 3);
+        let nmt_threads = (logical_cpus / 2).clamp(2, 6);
 
         Self {
-            translator_mode: TranslatorMode::UltraLite,
+            translator_mode: TranslatorMode::Offline,
             ocr_engine: OcrEngineMode::WinRt,
             manga_mode: false,
             subtitle_mode: false,
@@ -187,19 +187,19 @@ impl Default for AppConfig {
             capture_region: None,
             target_fps: 60,
             scroll_velocity_threshold_px: 2.5,
-            settle_delay_ms: 95,
-            idle_rescan_ms: 2000,
+            settle_delay_ms: 110,
+            idle_rescan_ms: 1200,
             cache_capacity: 4_096,
             max_decode_tokens: 128,
             nmt_intra_threads: nmt_threads,
-            idle_unload_secs: 20,
+            idle_unload_secs: 180,
             enable_gpu_optical_flow: true,
-            low_impact_scheduling: true,
+            low_impact_scheduling: false,
             min_font_size: 9.5,
             max_font_size: 42.0,
             mask_opacity: 0.95,
             fade_in_ms: 80,
-            model_dir: base_dir.join("models").join("opus-mt-tc-big-en-tr"),
+            model_dir: base_dir.join("models").join("firefox-en-tr-int8"),
             ocr_model_dir: default_ocr_model_dir(),
             audio_model_dir: default_audio_model_dir(),
             auto_download_model: true,
@@ -217,12 +217,32 @@ impl AppConfig {
     pub fn load_or_default() -> Result<Self, AppError> {
         let path = Self::config_path();
         if !path.exists() {
-            return Ok(Self::default());
+            let mut cfg = Self::default();
+            let profile = crate::hardware::detect_hardware_profile(cfg.monitor_index);
+            crate::hardware::apply_hardware_profile(&mut cfg, &profile);
+            return Ok(cfg);
         }
         let raw = std::fs::read_to_string(&path)
             .map_err(|e| AppError::Config(format!("failed to read {}: {e}", path.display())))?;
         let mut cfg: Self = serde_json::from_str(&raw)
             .map_err(|e| AppError::Config(format!("failed to parse {}: {e}", path.display())))?;
+        // Seamless migration from legacy 459 MB Opus-MT default path to 34 MB Firefox INT8 SSRU.
+        let legacy_default = default_app_data_dir()
+            .join("models")
+            .join("opus-mt-tc-big-en-tr");
+        if cfg.model_dir == legacy_default {
+            cfg.model_dir = default_app_data_dir()
+                .join("models")
+                .join("firefox-en-tr-int8");
+        }
+        // Migrate overly aggressive legacy scroll settle (35ms caused mid-wheel-scroll OCR churn)
+        // and short 20s idle ONNX unload to stable reading defaults.
+        if cfg.settle_delay_ms <= 45 {
+            cfg.settle_delay_ms = 110;
+        }
+        if cfg.idle_unload_secs == 20 {
+            cfg.idle_unload_secs = 180;
+        }
         cfg.sanitize();
         Ok(cfg)
     }

@@ -4,6 +4,7 @@ import {
   BookOpen,
   Check,
   Copy,
+  Cpu,
   Crop,
   Download,
   Eye,
@@ -16,7 +17,6 @@ import {
   Keyboard,
   Languages,
   LayoutDashboard,
-  Maximize2,
   Monitor,
   Moon,
   Pause,
@@ -31,12 +31,13 @@ import {
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LanguagePicker } from "./components/LanguagePicker";
-import { getUiStrings, QUICK_TARGET_CODES, type UiLang } from "./i18n";
-import { veloxApi } from "./lib/ipc";
+import { QUICK_TARGET_CODES, type UiLang } from "./i18n";
+import { isTauriRuntime, veloxApi } from "./lib/ipc";
 import type {
   AppConfig,
   ByokProvider,
   EngineStatus,
+  HardwareProfile,
   HotkeyConfig,
   LanguageCatalog,
   MonitorDescriptor,
@@ -75,7 +76,7 @@ const INITIAL_STATUS: EngineStatus = {
   last_flow_us: 0,
   render_fps: 0,
   active_ocr_lang: "—",
-  active_engine: "Idle",
+  active_engine: "Beklemede",
   offline_model_ready: false,
   offline_pair_supported: true,
   paddle_ocr_ready: false,
@@ -111,37 +112,28 @@ const OLLAMA_PRESETS = ["qwen2.5:3b", "gemma3:4b", "llama3.2:3b", "mistral:7b"] 
 
 function formatRecordedHotkey(e: KeyboardEvent): string | null {
   const key = e.key;
-  if (key === "Control" || key === "Alt" || key === "Shift" || key === "Meta") {
-    return null;
-  }
+  if (key === "Control" || key === "Alt" || key === "Shift" || key === "Meta") return null;
   const mods: string[] = [];
   if (e.ctrlKey) mods.push("Ctrl");
   if (e.altKey) mods.push("Alt");
   if (e.shiftKey) mods.push("Shift");
   if (mods.length === 0) return "NEED_MOD";
 
-  let normalizedKey: string | null = null;
-  if (/^[a-zA-Z0-9]$/.test(key)) {
-    normalizedKey = key.toUpperCase();
-  } else if (/^F([1-9]|1[0-2])$/i.test(key)) {
-    normalizedKey = key.toUpperCase();
-  } else if (key === "End" || key === "Delete" || key === "Backspace" || key === "Pause") {
-    normalizedKey = key;
-  }
-  if (!normalizedKey) return null;
-  return [...mods, normalizedKey].join("+");
+  let normalized: string | null = null;
+  if (/^[a-zA-Z0-9]$/.test(key)) normalized = key.toUpperCase();
+  else if (/^F([1-9]|1[0-2])$/i.test(key)) normalized = key.toUpperCase();
+  else if (key === "End" || key === "Delete" || key === "Backspace" || key === "Pause") normalized = key;
+  return normalized ? [...mods, normalized].join("+") : null;
 }
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>("overview");
-  const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = window.localStorage.getItem("velox-theme");
-    return saved === "dark" ? "dark" : "light";
-  });
-  const [localUiLang, setLocalUiLang] = useState<UiLang>(() => {
-    const saved = window.localStorage.getItem("velox-ui-lang");
-    return saved === "en" ? "en" : "tr";
-  });
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    window.localStorage.getItem("velox-theme") === "dark" ? "dark" : "light",
+  );
+  const [localUiLang, setLocalUiLang] = useState<UiLang>(() =>
+    window.localStorage.getItem("velox-ui-lang") === "en" ? "en" : "tr",
+  );
 
   const [config, setConfig] = useState<AppConfig | null>(null);
   const configSaveQueue = useRef<Promise<void>>(Promise.resolve());
@@ -160,20 +152,23 @@ export default function App() {
 
   const [langQuery, setLangQuery] = useState("");
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [installingLang, setInstallingLang] = useState<string | null>(null);
   const [downloadingModel, setDownloadingModel] = useState(false);
-  const [downloadingPaddle, setDownloadingPaddle] = useState(false);
-  const [downloadingManga, setDownloadingManga] = useState(false);
   const [downloadingLocalSetup, setDownloadingLocalSetup] = useState(false);
-  const [pendingOcrEngine, setPendingOcrEngine] = useState<OcrEngineMode | null>(null);
+  const [downloadingOcr, setDownloadingOcr] = useState(false);
   const [downloadingWhisper, setDownloadingWhisper] = useState(false);
   const [selectingRegion, setSelectingRegion] = useState(false);
   const [togglingAutostart, setTogglingAutostart] = useState(false);
   const [recordingHotkey, setRecordingHotkey] = useState<HotkeyField | null>(null);
 
-  // Write-only BYOK API key draft (never loaded in plaintext from backend).
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [savingKey, setSavingKey] = useState(false);
   const [keySavedNotice, setKeySavedNotice] = useState<string | null>(null);
+  const [hardware, setHardware] = useState<HardwareProfile | null>(null);
+  const [tuningHardware, setTuningHardware] = useState(false);
+  const [autoTuneNotice, setAutoTuneNotice] = useState<string | null>(null);
+
+  const inDesktop = isTauriRuntime();
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -187,21 +182,16 @@ export default function App() {
       veloxApi.getStatus(),
       veloxApi.getLanguages(),
       veloxApi.getMonitors(),
+      veloxApi.getHardwareProfile(),
     ])
-      .then(([cfg, st, langs, mons]) => {
+      .then(([cfg, st, langs, mons, hw]) => {
         if (!active) return;
         setConfig(cfg);
         setLocalUiLang(cfg.ui_lang === "en" ? "en" : "tr");
         setStatus(st);
         setCatalog(langs);
         setMonitors(mons);
-        // A saved OCR choice can outlive its model files (for example after a reinstall).
-        // Ask on startup too; only prompting on a fresh click leaves this broken state silent.
-        if (cfg.ocr_engine === "paddle_onnx" && !st.paddle_ocr_ready) {
-          setPendingOcrEngine("paddle_onnx");
-        } else if (cfg.ocr_engine === "manga_ocr" && !st.manga_ocr_ready) {
-          setPendingOcrEngine("manga_ocr");
-        }
+        setHardware(hw);
       })
       .catch((err: unknown) => {
         if (!active) return;
@@ -221,8 +211,8 @@ export default function App() {
         .then((st) => {
           if (mounted) setStatus(st);
         })
-        .catch(() => {
-          // Keep last known snapshot on transient poll errors.
+        .catch((err: unknown) => {
+          console.warn("Status poll warning:", err);
         });
     }, 1200);
     return () => {
@@ -250,7 +240,7 @@ export default function App() {
   }, []);
 
   const uiLang: UiLang = config ? (config.ui_lang === "en" ? "en" : "tr") : localUiLang;
-  const t = useMemo(() => getUiStrings(uiLang), [uiLang]);
+  const isEn = uiLang === "en";
 
   const handleSetUiLang = useCallback(
     (nextLang: UiLang) => {
@@ -263,7 +253,6 @@ export default function App() {
     [config, persistConfig],
   );
 
-  // Interactive global hotkey recorder listener when user clicks a shortcut pill.
   useEffect(() => {
     if (!recordingHotkey || !config) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -276,30 +265,25 @@ export default function App() {
       const combo = formatRecordedHotkey(e);
       if (combo === null) return;
       if (combo === "NEED_MOD") {
-        setErrorMsg(t.hotkeyNeedMod);
+        setErrorMsg(isEn ? "Use Ctrl, Alt, or Shift with a key." : "Ctrl, Alt veya Shift ile bir tuş seçin.");
         return;
       }
       setRecordingHotkey(null);
       void persistConfig({
         ...config,
-        hotkeys: {
-          ...config.hotkeys,
-          [recordingHotkey]: combo,
-        },
+        hotkeys: { ...config.hotkeys, [recordingHotkey]: combo },
       });
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [config, persistConfig, recordingHotkey, t.hotkeyNeedMod]);
+  }, [config, isEn, persistConfig, recordingHotkey]);
 
   const handleStartStop = useCallback(async () => {
     setBusyAction(true);
     setErrorMsg(null);
     try {
-      const nextStatus = status.running
-        ? await veloxApi.stopOverlay()
-        : await veloxApi.startOverlay();
-      setStatus(nextStatus);
+      const next = status.running ? await veloxApi.stopOverlay() : await veloxApi.startOverlay();
+      setStatus(next);
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -307,200 +291,30 @@ export default function App() {
     }
   }, [status.running]);
 
-  const handleHideControlCenter = useCallback(async () => {
-    try {
-      await getCurrentWindow().hide();
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
-  const handleToggleVisible = useCallback(async () => {
-    try {
-      setStatus(await veloxApi.toggleVisible());
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
-  const handleTogglePause = useCallback(async () => {
-    try {
-      setStatus(await veloxApi.togglePaused());
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
-  const handleRescan = useCallback(async () => {
-    try {
-      setStatus(await veloxApi.forceRescan());
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
-  const handleSwapLanguages = useCallback(() => {
-    if (!config || config.source_lang === "auto") return;
-    void persistConfig({
-      ...config,
-      source_lang: config.target_lang,
-      target_lang: config.source_lang,
-    });
-  }, [config, persistConfig]);
-
   const handlePreviewTranslate = useCallback(async () => {
     if (!previewInput.trim() || !config) return;
     setPreviewBusy(true);
     setErrorMsg(null);
     try {
-      const res = await veloxApi.translatePreview(
-        previewInput,
-        config.source_lang,
-        config.target_lang,
-      );
+      const res = await veloxApi.translatePreview(previewInput, config.source_lang, config.target_lang);
       setPreviewResult(res);
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      setErrorMsg(message.includes("RATE_LIMITED") ? t.rateLimitedError : message);
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setPreviewBusy(false);
     }
-  }, [config, previewInput, t.rateLimitedError]);
-
-  const handleCopyOcrCmd = useCallback(
-    async (code: string, capability: string) => {
-      const cmd = `Add-WindowsCapability -Online -Name ${capability}`;
-      try {
-        await navigator.clipboard.writeText(cmd);
-        setCopiedCode(code);
-        window.setTimeout(() => {
-          setCopiedCode((curr) => (curr === code ? null : curr));
-        }, 2000);
-      } catch {
-        setErrorMsg(t.clipboardError);
-      }
-    },
-    [t.clipboardError],
-  );
-
-  const handleDownloadOffline = useCallback(async () => {
-    setDownloadingModel(true);
-    setErrorMsg(null);
-    try {
-      await veloxApi.downloadOfflineModel();
-      setStatus(await veloxApi.getStatus());
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDownloadingModel(false);
-    }
-  }, []);
-
-  const downloadAndActivateOcrEngine = useCallback(
-    async (engine: OcrEngineMode): Promise<boolean> => {
-      if (!config) return false;
-      setDownloadingPaddle(engine === "paddle_onnx");
-      setDownloadingManga(engine === "manga_ocr");
-      setErrorMsg(null);
-      try {
-        if (engine === "paddle_onnx") await veloxApi.downloadPaddleOcr();
-        if (engine === "manga_ocr") await veloxApi.downloadMangaOcr();
-        await configSaveQueue.current;
-        const latestConfig = await veloxApi.getConfig();
-        await persistConfig({ ...latestConfig, ocr_engine: engine });
-        setStatus(await veloxApi.getStatus());
-        return true;
-      } catch (err: unknown) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-        return false;
-      } finally {
-        setDownloadingPaddle(false);
-        setDownloadingManga(false);
-      }
-    },
-    [config, persistConfig],
-  );
-
-  const handleActivateOcrEngine = useCallback(
-    (engine: OcrEngineMode) => {
-      if (!config) return;
-      const needsDownload =
-        (engine === "paddle_onnx" && !status.paddle_ocr_ready) ||
-        (engine === "manga_ocr" && !status.manga_ocr_ready);
-      if (needsDownload) {
-        setPendingOcrEngine(engine);
-        return;
-      }
-      void persistConfig({ ...config, ocr_engine: engine });
-    },
-    [config, persistConfig, status.manga_ocr_ready, status.paddle_ocr_ready],
-  );
-
-  const handleDownloadPaddle = useCallback(
-    () => void downloadAndActivateOcrEngine("paddle_onnx"),
-    [downloadAndActivateOcrEngine],
-  );
-
-  const handleDownloadMangaOcr = useCallback(
-    () => void downloadAndActivateOcrEngine("manga_ocr"),
-    [downloadAndActivateOcrEngine],
-  );
-
-  const handleConfirmOcrDownload = useCallback(async () => {
-    if (!pendingOcrEngine) return;
-    await downloadAndActivateOcrEngine(pendingOcrEngine);
-    setPendingOcrEngine(null);
-  }, [downloadAndActivateOcrEngine, pendingOcrEngine]);
-
-  const handleLocalEnglishToTurkishSetup = useCallback(async () => {
-    setDownloadingLocalSetup(true);
-    setErrorMsg(null);
-    try {
-      setStatus(await veloxApi.setupLocalEnglishToTurkish());
-      setConfig(await veloxApi.getConfig());
-      setPreviewResult(null);
-      await getCurrentWindow().hide();
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDownloadingLocalSetup(false);
-    }
-  }, []);
-
-  const handleDownloadWhisper = useCallback(async () => {
-    setDownloadingWhisper(true);
-    setErrorMsg(null);
-    try {
-      await veloxApi.downloadWhisperModel();
-      setStatus(await veloxApi.getStatus());
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDownloadingWhisper(false);
-    }
-  }, []);
-
-  const handleToggleAutostart = useCallback(async () => {
-    setTogglingAutostart(true);
-    setErrorMsg(null);
-    try {
-      await veloxApi.setAutostart(!status.autostart_enabled);
-      setStatus(await veloxApi.getStatus());
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTogglingAutostart(false);
-    }
-  }, [status.autostart_enabled]);
+  }, [config, previewInput]);
 
   const handleSelectRegion = useCallback(async () => {
     setSelectingRegion(true);
     setErrorMsg(null);
     try {
-      await veloxApi.selectCaptureRegion();
-      const [cfg, st] = await Promise.all([veloxApi.getConfig(), veloxApi.getStatus()]);
-      setConfig(cfg);
-      setStatus(st);
+      const region = await veloxApi.selectCaptureRegion();
+      if (region) {
+        const [cfg, st] = await Promise.all([veloxApi.getConfig(), veloxApi.getStatus()]);
+        setConfig(cfg);
+        setStatus(st);
+      }
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -520,141 +334,196 @@ export default function App() {
   }, []);
 
   const handleSaveByokKey = useCallback(async () => {
-    if (!config) return;
+    if (!config || !apiKeyDraft.trim()) return;
     setSavingKey(true);
     setErrorMsg(null);
-    setKeySavedNotice(null);
     try {
-      await veloxApi.saveByokKey(config.byok_provider, apiKeyDraft);
+      await veloxApi.saveByokKey(config.byok_provider, apiKeyDraft.trim());
       setApiKeyDraft("");
       setStatus(await veloxApi.getStatus());
-      setKeySavedNotice(t.keySavedNotice);
+      setKeySavedNotice(isEn ? "API key saved securely." : "API anahtarı güvenle kaydedildi.");
       window.setTimeout(() => setKeySavedNotice(null), 2500);
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingKey(false);
     }
-  }, [apiKeyDraft, config, t.keySavedNotice]);
+  }, [apiKeyDraft, config, isEn]);
 
-  const targetLanguages = useMemo(
+  const handleCopyOcrCmd = useCallback(async (code: string, capability: string) => {
+    const cmd = `Add-WindowsCapability -Online -Name ${capability}`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCode(code);
+      window.setTimeout(() => setCopiedCode((curr) => (curr === code ? null : curr)), 2000);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleInstallLanguagePack = useCallback(async (code: string) => {
+    setInstallingLang(code);
+    setErrorMsg(null);
+    try {
+      await veloxApi.installLanguagePack(code);
+      const [langs, st] = await Promise.all([veloxApi.getLanguages(), veloxApi.getStatus()]);
+      setCatalog(langs);
+      setStatus(st);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallingLang(null);
+    }
+  }, []);
+
+  const handleOcrEngineSelect = useCallback(
+    async (engine: OcrEngineMode) => {
+      if (!config) return;
+      if (engine === "paddle_onnx" && !status.paddle_ocr_ready) {
+        setDownloadingOcr(true);
+        try {
+          await veloxApi.downloadPaddleOcr();
+        } catch (err: unknown) {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+          setDownloadingOcr(false);
+          return;
+        }
+        setDownloadingOcr(false);
+      } else if (engine === "manga_ocr" && !status.manga_ocr_ready) {
+        setDownloadingOcr(true);
+        try {
+          await veloxApi.downloadMangaOcr();
+        } catch (err: unknown) {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+          setDownloadingOcr(false);
+          return;
+        }
+        setDownloadingOcr(false);
+      }
+      void persistConfig({ ...config, ocr_engine: engine });
+    },
+    [config, persistConfig, status.manga_ocr_ready, status.paddle_ocr_ready],
+  );
+
+  const handleSetupLocalEnTr = useCallback(async () => {
+    setDownloadingLocalSetup(true);
+    setErrorMsg(null);
+    try {
+      const nextStatus = await veloxApi.setupLocalEnglishToTurkish();
+      setConfig(await veloxApi.getConfig());
+      setStatus(nextStatus);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingLocalSetup(false);
+    }
+  }, []);
+
+  const handleAutoTuneHardware = useCallback(async () => {
+    setTuningHardware(true);
+    setErrorMsg(null);
+    setAutoTuneNotice(null);
+    try {
+      const res = await veloxApi.autoTuneHardware();
+      setConfig(res.config);
+      setHardware(res.profile);
+      setStatus(await veloxApi.getStatus());
+      setAutoTuneNotice(
+        isEn
+          ? `Tuned for ${res.profile.monitor_refresh_hz} Hz • ${res.profile.gpu_name} • ${res.profile.recommended_nmt_threads} threads`
+          : `${res.profile.monitor_refresh_hz} Hz • ${res.profile.gpu_name} • ${res.profile.recommended_nmt_threads} thread için optimize edildi ✓`,
+      );
+      window.setTimeout(() => setAutoTuneNotice(null), 5000);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTuningHardware(false);
+    }
+  }, [isEn]);
+
+  const sourceLangs = useMemo(() => catalog?.languages ?? [], [catalog]);
+  const targetLangs = useMemo(
     () => (catalog?.languages ?? []).filter((l) => l.selectable_as_target),
     [catalog],
   );
-
-  const quickTargetLanguages = useMemo(() => {
-    const byCode = new Map(targetLanguages.map((l) => [l.code, l]));
-    return QUICK_TARGET_CODES.map((c) => byCode.get(c)).filter(
-      (l): l is NonNullable<typeof l> => Boolean(l),
-    );
-  }, [targetLanguages]);
-
   const filteredLanguages = useMemo(() => {
-    const list = (catalog?.languages ?? []).filter((l) => l.code !== "auto");
+    const all = catalog?.languages ?? [];
     const q = langQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
+    if (!q) return all;
+    return all.filter(
       (l) =>
-        l.name_tr.toLowerCase().includes(q) ||
         l.name_en.toLowerCase().includes(q) ||
+        l.name_tr.toLowerCase().includes(q) ||
         l.native_name.toLowerCase().includes(q) ||
         l.code.toLowerCase().includes(q),
     );
   }, [catalog, langQuery]);
 
-  const cacheHitRate = useMemo(() => {
-    const total = status.cache_hits + status.cache_misses;
-    if (total === 0) return "—";
-    return `${Math.round((status.cache_hits / total) * 100)}%`;
-  }, [status.cache_hits, status.cache_misses]);
+  const statusTone = !status.running
+    ? "idle"
+    : status.paused
+      ? "paused"
+      : !status.visible
+        ? "hidden"
+        : "live";
 
-  const statusLabel = status.running
-    ? status.paused
-      ? t.statusPaused
-      : status.visible
-        ? t.statusRunning
-        : t.statusHidden
-    : t.statusReady;
+  const statusText = !status.running
+    ? isEn
+      ? "Ready"
+      : "Hazır"
+    : status.paused
+      ? isEn
+        ? "Paused"
+        : "Duraklatıldı"
+      : !status.visible
+        ? isEn
+          ? "Hidden"
+          : "Gizli"
+        : isEn
+          ? "Live Translating"
+          : "Canlı Çeviri Aktif";
 
-  const modeBadgeLabel = (mode: TranslatorMode): string => {
-    switch (mode) {
-      case "ultra_lite":
-        return t.badgeUltraLite;
-      case "offline":
-        return t.badgeOffline;
-      case "byok":
-        return t.badgeByok;
-    }
-  };
+  const visibleError = errorMsg ?? status.last_error;
 
-  const setTranslatorMode = (mode: TranslatorMode) => {
-    if (!config) return;
-    void persistConfig({ ...config, translator_mode: mode });
-  };
-
-  const setOcrEngine = (engine: OcrEngineMode) => {
-    void handleActivateOcrEngine(engine);
-  };
-
-  const handleProviderChange = (provider: ByokProvider) => {
-    if (!config) return;
-    const preset = BYOK_DEFAULTS[provider];
-    void persistConfig({
-      ...config,
-      byok_provider: provider,
-      byok_model: preset.model,
-      byok_endpoint: preset.endpoint,
-    });
-  };
-
-  const activeHotkeys = config?.hotkeys ?? DEFAULT_HOTKEYS;
-
-  const hotkeyRows: { field: HotkeyField; label: string }[] = [
-    { field: "toggle", label: t.hkToggle },
-    { field: "region", label: t.hkRegion },
-    { field: "subtitle", label: t.hkSubtitle },
-    { field: "audio", label: t.hkAudio },
-    { field: "pause", label: t.hkPause },
-    { field: "rescan", label: t.hkRescan },
-    { field: "quit", label: t.hkQuit },
-    { field: "hard_shutdown", label: t.hkHardShutdown },
+  const hotkeyRows: Array<{ field: HotkeyField; label: string }> = [
+    { field: "toggle", label: isEn ? "Show / Hide Overlay" : "Katmanı Göster / Gizle" },
+    { field: "region", label: isEn ? "Select Capture Region" : "Ekran Bölgesi Seç" },
+    { field: "subtitle", label: isEn ? "Subtitle Mode" : "Altyazı Modu" },
+    { field: "audio", label: isEn ? "Audio Captions" : "Sesli Altyazı" },
+    { field: "pause", label: isEn ? "Pause / Resume" : "Duraklat / Devam Et" },
+    { field: "rescan", label: isEn ? "Force Rescan" : "Ekranı Yeniden Tara" },
+    { field: "quit", label: isEn ? "Graceful Quit" : "Güvenli Çıkış" },
+    { field: "hard_shutdown", label: isEn ? "Emergency Exit" : "Acil Kapatma" },
   ];
-
-  const pendingOcrLabel =
-    pendingOcrEngine === "manga_ocr"
-      ? "MangaOCR (~111 MB)"
-      : `PP-OCRv5 (${status.paddle_ocr_pack})`;
-  const currentError = errorMsg ?? status.last_error;
-  const paddleModelMissing = currentError?.includes("PaddleOCR model is unavailable") ?? false;
-  const byokKeyMissing = Boolean(
-    config?.translator_mode === "byok" &&
-      status.byok_key_status.key_required &&
-      !status.byok_key_status.has_key,
-  );
 
   return (
     <div className="app-shell">
-      {/* Left Navigation Sidebar */}
-      <aside className="sidebar" aria-label="Main navigation">
+      <aside className="sidebar">
         <div>
           <div className="brand">
-            <div className="brand-mark" aria-hidden="true">
-              V
-            </div>
+            <div className="brand-mark">V</div>
             <div>
               <div className="brand-title">Velox Overlay</div>
-              <div className="brand-sub">{t.brandSub}</div>
+              <div className="brand-sub">
+                {inDesktop
+                  ? isEn
+                    ? "Control Center"
+                    : "Kontrol Merkezi"
+                  : isEn
+                    ? "Web Preview"
+                    : "Web Önizleme"}
+              </div>
             </div>
           </div>
 
-          <nav className="nav-list">
+          <nav className="nav-list" aria-label="Main navigation">
             <button
               type="button"
               className={`nav-btn ${tab === "overview" ? "active" : ""}`}
               onClick={() => setTab("overview")}
             >
               <LayoutDashboard size={17} />
-              <span>{t.navOverview}</span>
+              <span>{isEn ? "Overview" : "Genel Bakış"}</span>
             </button>
             <button
               type="button"
@@ -662,15 +531,15 @@ export default function App() {
               onClick={() => setTab("media")}
             >
               <Film size={17} />
-              <span>{t.navMedia}</span>
+              <span>{isEn ? "Media, Games & Audio" : "Film, Oyun & Ses"}</span>
             </button>
             <button
               type="button"
               className={`nav-btn ${tab === "languages" ? "active" : ""}`}
               onClick={() => setTab("languages")}
             >
-              <Globe size={17} />
-              <span>{t.navLanguages}</span>
+              <Languages size={17} />
+              <span>{isEn ? "Languages & OCR" : "Diller & OCR"}</span>
             </button>
             <button
               type="button"
@@ -678,1408 +547,1347 @@ export default function App() {
               onClick={() => setTab("settings")}
             >
               <SlidersHorizontal size={17} />
-              <span>{t.navSettings}</span>
+              <span>{isEn ? "Settings" : "Ayarlar"}</span>
             </button>
           </nav>
         </div>
 
         <div className="sidebar-footer">
           <div className="status-chip">
-            <span
-              className={`dot ${
-                status.running ? (status.paused ? "paused" : "running") : ""
-              }`}
-            />
-            <span>{statusLabel}</span>
+            <span className={`dot ${statusTone}`} />
+            <span>{statusText}</span>
           </div>
 
-          <div className="lang-segment" role="group" aria-label={t.uiLangLabel}>
+          <div className="sidebar-prefs">
             <button
               type="button"
-              className={`lang-segment-btn ${uiLang === "tr" ? "active" : ""}`}
-              onClick={() => handleSetUiLang("tr")}
-              aria-pressed={uiLang === "tr"}
+              className="btn-ghost-sm"
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             >
-              <Languages size={13} />
-              <span>Türkçe</span>
+              {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+              <span>{theme === "dark" ? (isEn ? "Light" : "Açık") : isEn ? "Dark" : "Koyu"}</span>
             </button>
             <button
               type="button"
-              className={`lang-segment-btn ${uiLang === "en" ? "active" : ""}`}
-              onClick={() => handleSetUiLang("en")}
-              aria-pressed={uiLang === "en"}
+              className="btn-ghost-sm"
+              onClick={() => handleSetUiLang(uiLang === "tr" ? "en" : "tr")}
             >
-              <span>English</span>
+              <span>{uiLang.toUpperCase()}</span>
             </button>
           </div>
-
-          <button
-            type="button"
-            className="nav-btn"
-            onClick={() => setTheme((curr) => (curr === "light" ? "dark" : "light"))}
-            aria-label="Tema / Theme"
-          >
-            {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
-            <span>{theme === "light" ? t.themeDark : t.themeLight}</span>
-          </button>
-
-          <div className="sidebar-version">v0.5.4 • Rust + DComp</div>
+          <div className="sidebar-version">v0.5.4 • Local-First</div>
         </div>
       </aside>
 
-      {/* Main Scrollable Workspace */}
-      <main className="content">
-        {(currentError || byokKeyMissing) && (
-          <div className="alert alert-error" role="alert" style={{ marginBottom: 14 }}>
-            <Info size={16} />
-            <span style={{ flex: 1 }}>
-              {paddleModelMissing
-                ? t.paddleModelUnavailable
-                : currentError?.includes("RATE_LIMITED")
-                ? t.rateLimitedError
-                : currentError}
-            </span>
-            {byokKeyMissing && <span style={{ flex: 1 }}>{t.byokMissingKeyError}</span>}
-            {paddleModelMissing && (
-              <button
-                type="button"
-                className="btn"
-                disabled={downloadingPaddle}
-                onClick={handleDownloadPaddle}
-              >
-                <Download size={14} />
-                {downloadingPaddle ? t.dlPaddleBusy : t.confirmDownload}
-              </button>
-            )}
-            {byokKeyMissing && (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={downloadingLocalSetup}
-                  onClick={() => void handleLocalEnglishToTurkishSetup()}
-                >
-                  <Download size={14} />
-                  {downloadingLocalSetup ? t.localSetupBusy : t.localSetupAction}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setTranslatorMode("ultra_lite")}
-                >
-                  {t.useUltraLite}
-                </button>
-              </>
-            )}
+      <main className="main-pane">
+        {visibleError && (
+          <div className="alert-banner" role="alert">
+            <span>{visibleError}</span>
+            <button type="button" className="btn-ghost-sm" onClick={() => setErrorMsg(null)}>
+              ✕
+            </button>
           </div>
         )}
 
-        {pendingOcrEngine && (
-          <div className="confirm-backdrop">
-            <section
-              className="confirm-dialog"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="ocr-download-title"
-              aria-describedby="ocr-download-description"
-            >
-              <div className="confirm-icon">
-                <Download size={20} />
-              </div>
-              <h2 id="ocr-download-title">{pendingOcrLabel}</h2>
-              <p id="ocr-download-description">{t.ocrDownloadPrompt(pendingOcrLabel)}</p>
-              <div className="btn-row confirm-actions">
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={downloadingPaddle || downloadingManga}
-                  onClick={() => setPendingOcrEngine(null)}
-                >
-                  {t.cancel}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={downloadingPaddle || downloadingManga}
-                  onClick={() => void handleConfirmOcrDownload()}
-                >
-                  <Download size={14} />
-                  <span>
-                    {downloadingPaddle || downloadingManga
-                      ? pendingOcrEngine === "manga_ocr"
-                        ? t.dlMangaBusy
-                        : t.dlPaddleBusy
-                      : t.confirmDownload}
-                  </span>
-                </button>
-              </div>
-            </section>
-          </div>
-        )}
-
-        {/* TAB 1: OVERVIEW */}
-        {tab === "overview" && config && (
-          <div className="stack">
-            <header className="page-header">
-              <div>
-                <h1>{t.overviewTitle}</h1>
-                <p>{t.overviewSub}</p>
-              </div>
-              <div className="btn-row">
-                {(config.audio_caption_mode || status.audio_caption_mode) && (
-                  <span className="badge badge-success">
-                    <Headphones size={12} />
-                    <span>{t.badgeAudioMode}</span>
-                  </span>
-                )}
-                {(config.subtitle_mode || status.subtitle_mode) && (
-                  <span className="badge badge-success">
-                    <Film size={12} />
-                    <span>{t.badgeSubtitleMode}</span>
-                  </span>
-                )}
-                {config.manga_mode && (
-                  <span className="badge badge-success">
-                    <BookOpen size={12} />
-                    <span>{t.badgeMangaMode}</span>
-                  </span>
-                )}
-                <span className="badge badge-accent">
-                  {modeBadgeLabel(config.translator_mode)}
-                </span>
-              </div>
-            </header>
-
-            <section className={`card hero-bar ${status.running ? "live" : ""}`}>
-              <div className="hero-meta">
-                <div className={`hero-icon ${status.running ? "active" : ""}`}>
-                  <Sparkles size={20} />
-                </div>
-                <div>
-                  <div className="hero-heading">{statusLabel}</div>
-                  <div className="hero-desc">
-                    {status.running
-                      ? `${status.active_engine} • OCR: ${status.active_ocr_lang}`
-                      : t.heroStoppedDesc}
-                  </div>
-                </div>
-              </div>
-
-              <div className="btn-row">
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={selectingRegion}
-                  onClick={() => void handleSelectRegion()}
-                  title={`${t.regionSelectTitle} (${activeHotkeys.region})`}
-                >
-                  <Crop size={14} />
-                  <span>
-                    {selectingRegion
-                      ? t.regionSelecting
-                      : status.active_region
-                        ? `${Math.round(status.active_region.width)}×${Math.round(status.active_region.height)}`
-                        : `${(t.hkRegion.split("(")[0] ?? t.regionSelectBtn).trim()} (${activeHotkeys.region})`}
-                  </span>
-                </button>
-
-                {status.active_region && (
-                  <button
-                    type="button"
-                    className="btn btn-icon"
-                    onClick={() => void handleClearRegion()}
-                    aria-label={t.regionClearTitle}
-                    title={t.regionClearTitle}
-                  >
-                    <Maximize2 size={15} />
-                  </button>
-                )}
-
-                {status.running && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handleHideControlCenter()}
-                      title={t.hidePanelHint}
-                    >
-                      <EyeOff size={15} />
-                      <span>{t.hideControlCenter}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-icon"
-                      onClick={() => void handleToggleVisible()}
-                      aria-label={t.hkToggle}
-                      title={`${t.hkToggle} (${activeHotkeys.toggle})`}
-                    >
-                      {status.visible ? <Eye size={16} /> : <EyeOff size={16} />}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-icon"
-                      onClick={() => void handleTogglePause()}
-                      aria-label={t.hkPause}
-                      title={`${t.hkPause} (${activeHotkeys.pause})`}
-                    >
-                      {status.paused ? <Play size={16} /> : <Pause size={16} />}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-icon"
-                      onClick={() => void handleRescan()}
-                      aria-label={t.hkRescan}
-                      title={`${t.hkRescan} (${activeHotkeys.rescan})`}
-                    >
-                      <RefreshCw size={16} />
-                    </button>
-                  </>
-                )}
-
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  className={`btn ${status.running ? "btn-danger" : "btn-primary"}`}
-                  onClick={() => void handleStartStop()}
-                >
-                  {status.running ? (
-                    <>
-                      <Square size={14} />
-                      <span>{t.btnStop}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Play size={14} />
-                      <span>{t.btnStart}</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </section>
-
-            {status.running && (
-              <div className="alert alert-info" role="status">
-                <Info size={15} />
-                <span>{t.hidePanelHint}</span>
-              </div>
-            )}
-
-            {/* Language Pair + Quick Target Chips + Quick Mode Pills */}
-            <section className="card">
-              <h2 className="card-title">
-                <span>{t.langPairTitle}</span>
-              </h2>
-              <p className="language-mode-note">{t.translationModesNote}</p>
-              {config.translator_mode === "offline" && !status.offline_pair_supported && (
-                <div className="alert alert-info language-mode-warning" role="status">
-                  <Info size={15} />
-                  <span>{t.offlinePairWarn}</span>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setTranslatorMode("ultra_lite")}
-                  >
-                    {t.switchToOnline}
-                  </button>
-                </div>
-              )}
-
-              <div className="lang-pair-grid">
-                <div>
-                  <label className="field-label" htmlFor="source-lang">
-                    {t.sourceLangLabel}
-                  </label>
-                  <select
-                    id="source-lang"
-                    className="select-input"
-                    value={config.source_lang}
-                    onChange={(e) =>
-                      void persistConfig({ ...config, source_lang: e.target.value })
-                    }
-                  >
-                    {(catalog?.languages ?? []).map((lang) => (
-                      <option key={lang.code} value={lang.code}>
-                        {uiLang === "en" ? lang.name_en : lang.name_tr} ({lang.native_name})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <button
-                  type="button"
-                  className="btn btn-icon"
-                  disabled={config.source_lang === "auto"}
-                  onClick={handleSwapLanguages}
-                  aria-label={t.swapLangTitle}
-                  title={t.swapLangTitle}
-                >
-                  <ArrowLeftRight size={16} />
-                </button>
-
-                <div>
-                  <label className="field-label" htmlFor="target-lang">
-                    {t.targetLangLabel}
-                  </label>
-                  <LanguagePicker
-                    id="target-lang"
-                    value={config.target_lang}
-                    languages={targetLanguages}
-                    uiLang={uiLang}
-                    searchPlaceholder={t.searchLangPlaceholder}
-                    noResultsLabel={t.noLanguageResults}
-                    onSelect={(code) =>
-                      void persistConfig({ ...config, target_lang: code })
-                    }
-                  />
-                </div>
-              </div>
-
-              <div className="quick-target-bar">
-                <span className="field-label" style={{ marginBottom: 0 }}>
-                  {t.quickTargetsLabel}
-                </span>
-                <div className="chip-row" role="group" aria-label={t.targetLangLabel}>
-                  {quickTargetLanguages.map((lang) => (
-                    <button
-                      key={lang.code}
-                      type="button"
-                      className={`chip-btn ${
-                        config.target_lang === lang.code ? "active" : ""
-                      }`}
-                      onClick={() =>
-                        void persistConfig({ ...config, target_lang: lang.code })
-                      }
-                    >
-                      {lang.native_name} ({lang.code.toUpperCase()})
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* 1-Click Quick Active Mode Pills */}
-              <div className="quick-mode-pills" role="group" aria-label={t.quickModeBarTitle}>
-                <button
-                  type="button"
-                  className={`mode-pill ${config.subtitle_mode ? "on" : ""}`}
-                  onClick={() =>
-                    void persistConfig({ ...config, subtitle_mode: !config.subtitle_mode })
-                  }
-                >
-                  <Film size={14} />
-                  <span>{t.badgeSubtitleMode}</span>
-                  <kbd>{activeHotkeys.subtitle}</kbd>
-                </button>
-                <button
-                  type="button"
-                  className={`mode-pill ${config.audio_caption_mode ? "on" : ""}`}
-                  onClick={() =>
-                    void persistConfig({
-                      ...config,
-                      audio_caption_mode: !config.audio_caption_mode,
-                    })
-                  }
-                >
-                  <Headphones size={14} />
-                  <span>{t.badgeAudioMode}</span>
-                  <kbd>{activeHotkeys.audio}</kbd>
-                </button>
-                <button
-                  type="button"
-                  className={`mode-pill ${config.manga_mode ? "on" : ""}`}
-                  onClick={() =>
-                    void persistConfig({ ...config, manga_mode: !config.manga_mode })
-                  }
-                >
-                  <BookOpen size={14} />
-                  <span>{t.badgeMangaMode}</span>
-                </button>
-              </div>
-            </section>
-
-            {/* Live Metrics */}
-            <section className="metrics-grid" aria-label="Live telemetry">
-              <div className="metric-card">
-                <div className="metric-label">{t.metricRam}</div>
-                <div className="metric-value">{status.ram_mb.toFixed(1)} MB</div>
-                <div className="metric-sub">{t.metricRamSub}</div>
-              </div>
-              <div className="metric-card">
-                <div className="metric-label">{t.metricBlocks}</div>
-                <div className="metric-value">{status.active_blocks}</div>
-                <div className="metric-sub">{t.metricBlocksSub}</div>
-              </div>
-              <div className="metric-card">
-                <div className="metric-label">{t.metricCache}</div>
-                <div className="metric-value">{cacheHitRate}</div>
-                <div className="metric-sub">
-                  {t.metricCacheSub(status.cache_hits, status.cache_misses)}
-                </div>
-              </div>
-              <div className="metric-card">
-                <div className="metric-label">{t.metricOcrNmt}</div>
-                <div className="metric-value">
-                  {status.last_ocr_ms}ms / {status.last_nmt_ms}ms
-                </div>
-                <div className="metric-sub">OCR: {status.active_ocr_lang}</div>
-              </div>
-            </section>
-
-            {/* Instant Preview Translator */}
-            <section className="card">
-              <h2 className="card-title">
-                <span>{t.previewTitle}</span>
-                <span className="badge">
-                  {config.source_lang.toUpperCase()} → {config.target_lang.toUpperCase()}
-                </span>
-              </h2>
-              <textarea
-                className="textarea-input"
-                value={previewInput}
-                onChange={(e) => setPreviewInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                    void handlePreviewTranslate();
-                  }
-                }}
-                placeholder={t.previewPlaceholder}
-              />
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  marginTop: 10,
-                }}
-              >
-                <span className="hero-desc">{t.previewShortcut}</span>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={previewBusy || !previewInput.trim()}
-                  onClick={() => void handlePreviewTranslate()}
-                >
-                  {previewBusy ? t.previewBusy : t.previewRun}
-                </button>
-              </div>
-
-              {previewResult && (
-                <div className="preview-output">
-                  <div className="preview-text">{previewResult.translated}</div>
-                  <div className="preview-foot">
-                    {previewResult.latency_ms} ms • {previewResult.engine} •{" "}
-                    {previewResult.ram_mb.toFixed(1)} MB RAM
-                  </div>
-                </div>
-              )}
-            </section>
-          </div>
-        )}
-
-        {/* TAB 2: MOVIES, GAMES & LIVE AUDIO */}
-        {tab === "media" && config && (
-          <div className="stack">
-            <header className="page-header">
-              <div>
-                <h1>{t.mediaPageTitle}</h1>
-                <p>{t.mediaPageSub}</p>
-              </div>
-              <span className="badge badge-success">
-                <ShieldCheck size={12} />
-                <span>{t.audioLocalBadge}</span>
-              </span>
-            </header>
-
-            {/* Live WASAPI Audio Loopback + Whisper ONNX Card */}
-            <section className="card">
-              <h2 className="card-title">
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Headphones size={16} />
-                  <span>{t.audioModeTitle}</span>
-                </span>
-                <span
-                  className={`badge ${
-                    status.whisper_model_ready ? "badge-success" : "badge-warning"
-                  }`}
-                >
-                  Whisper-Tiny: {status.whisper_model_ready ? t.ready : t.missing}
-                </span>
-              </h2>
-
-              <div className="toggle-row" style={{ paddingTop: 0 }}>
-                <div>
-                  <div className="toggle-title">
-                    {t.badgeAudioMode} ({activeHotkeys.audio})
-                  </div>
-                  <div className="toggle-desc">{t.audioModeDesc}</div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={config.audio_caption_mode}
-                  aria-label={t.audioModeTitle}
-                  className={`switch ${config.audio_caption_mode ? "on" : ""}`}
-                  onClick={() =>
-                    void persistConfig({
-                      ...config,
-                      audio_caption_mode: !config.audio_caption_mode,
-                    })
-                  }
-                />
-              </div>
-
-              <div className="btn-row" style={{ marginTop: 12 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={downloadingWhisper || status.whisper_model_ready}
-                  onClick={() => void handleDownloadWhisper()}
-                >
-                  <Download size={15} />
-                  <span>
-                    {status.whisper_model_ready
-                      ? t.dlWhisperReady
-                      : downloadingWhisper
-                        ? t.dlWhisperBusy
-                        : t.dlWhisperAction}
-                  </span>
-                </button>
-              </div>
-            </section>
-
-            {/* Fullscreen Game/Movie Subtitle Mode + Manga RTL Mode */}
-            <section className="card">
-              <div className="toggle-row" style={{ paddingTop: 0 }}>
-                <div>
-                  <div className="toggle-title">
-                    {t.subtitleModeTitle} ({activeHotkeys.subtitle})
-                  </div>
-                  <div className="toggle-desc">{t.subtitleModeDesc}</div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={config.subtitle_mode}
-                  aria-label={t.subtitleModeTitle}
-                  className={`switch ${config.subtitle_mode ? "on" : ""}`}
-                  onClick={() =>
-                    void persistConfig({ ...config, subtitle_mode: !config.subtitle_mode })
-                  }
-                />
-              </div>
-
-              <div className="toggle-row" style={{ paddingBottom: 0 }}>
-                <div>
-                  <div className="toggle-title">{t.mangaModeTitle}</div>
-                  <div className="toggle-desc">{t.mangaModeDesc}</div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={config.manga_mode}
-                  aria-label={t.mangaModeTitle}
-                  className={`switch ${config.manga_mode ? "on" : ""}`}
-                  onClick={() =>
-                    void persistConfig({ ...config, manga_mode: !config.manga_mode })
-                  }
-                />
-              </div>
-            </section>
-
-            {/* Multi-Monitor & Region Selector Card */}
-            <section className="card">
-              <h2 className="card-title">
-                <span>{t.monitorsTitle}</span>
-                <span className="badge">{t.monitorsDetected(monitors.length)}</span>
-              </h2>
-              <div className="mode-grid-2">
-                {monitors.map((mon) => (
-                  <button
-                    key={mon.index}
-                    type="button"
-                    className={`mode-option ${
-                      config.monitor_index === mon.index ? "selected" : ""
-                    }`}
-                    onClick={() =>
-                      void persistConfig({
-                        ...config,
-                        monitor_index: mon.index,
-                        capture_region: null,
-                      })
-                    }
-                  >
-                    <div className="mode-title">
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <Monitor size={15} />
-                        <span>Monitor {mon.index + 1}</span>
-                      </span>
-                      {mon.is_primary && (
-                        <span className="badge badge-success">{t.primaryBadge}</span>
-                      )}
-                    </div>
-                    <div className="mode-desc">
-                      {mon.width} × {mon.height} px • {Math.round((mon.dpi_scale || 1) * 100)}% DPI
-                      {" • "}({mon.left}, {mon.top})
-                    </div>
-                  </button>
-                ))}
-              </div>
-              <div className="btn-row" style={{ marginTop: 12 }}>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={selectingRegion}
-                  onClick={() => void handleSelectRegion()}
-                >
-                  <Crop size={14} />
-                  <span>
-                    {t.regionSelectBtn.replace("Ctrl+Alt+S", activeHotkeys.region)}
-                  </span>
-                </button>
-                {status.active_region && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleClearRegion()}
-                  >
-                    <Maximize2 size={14} />
-                    <span>
-                      {t.resetFullscreen} ({Math.round(status.active_region.width)}×
-                      {Math.round(status.active_region.height)})
-                    </span>
-                  </button>
-                )}
-              </div>
-            </section>
-          </div>
-        )}
-
-        {/* TAB 3: LANGUAGES & OCR */}
-        {tab === "languages" && config && (
-          <div className="stack">
-            <header className="page-header">
-              <div>
-                <h1>{t.langsPageTitle}</h1>
-                <p>{t.langsPageSub}</p>
-              </div>
-              <span className="badge badge-success">
-                {t.winrtInstalledCount(catalog?.installed_ocr.length ?? 0)}
-              </span>
-            </header>
-
-            {/* OCR Engine Selector Card */}
-            <section className="card">
-              <h2 className="card-title">
-                <span>{t.ocrEngineTitle}</span>
-                <div className="btn-row">
-                  <span
-                    className={`badge ${
-                      status.paddle_ocr_ready ? "badge-success" : "badge-warning"
-                    }`}
-                  >
-                    PP-OCRv5 ({status.paddle_ocr_pack}):{" "}
-                    {status.paddle_ocr_ready ? t.ready : t.missing}
-                  </span>
-                  <span
-                    className={`badge ${
-                      status.manga_ocr_ready ? "badge-success" : "badge-warning"
-                    }`}
-                  >
-                    MangaOCR: {status.manga_ocr_ready ? t.ready : t.missing}
-                  </span>
-                </div>
-              </h2>
-              <div className="mode-grid">
-                <button
-                  type="button"
-                  className={`mode-option ${
-                    config.ocr_engine === "win_rt" ? "selected" : ""
-                  }`}
-                  disabled={downloadingPaddle || downloadingManga || downloadingLocalSetup}
-                  onClick={() => setOcrEngine("win_rt")}
-                >
-                  <div className="mode-title">
-                    <span>Windows WinRT</span>
-                    <span className="badge badge-success">11 ms</span>
-                  </div>
-                  <div className="mode-desc">{t.winrtDesc}</div>
-                </button>
-
-                <button
-                  type="button"
-                  className={`mode-option ${
-                    config.ocr_engine === "paddle_onnx" ? "selected" : ""
-                  }`}
-                  disabled={downloadingPaddle || downloadingManga || downloadingLocalSetup}
-                  onClick={() => setOcrEngine("paddle_onnx")}
-                >
-                  <div className="mode-title">
-                    <span>PaddleOCR v5</span>
-                    <span className="badge badge-accent">ONNX</span>
-                  </div>
-                  <div className="mode-desc">{t.paddleDesc}</div>
-                </button>
-
-                <button
-                  type="button"
-                  className={`mode-option ${
-                    config.ocr_engine === "manga_ocr" ? "selected" : ""
-                  }`}
-                  disabled={downloadingPaddle || downloadingManga || downloadingLocalSetup}
-                  onClick={() => setOcrEngine("manga_ocr")}
-                >
-                  <div className="mode-title">
-                    <span>MangaOCR</span>
-                    <span className="badge badge-accent">Furigana JP</span>
-                  </div>
-                  <div className="mode-desc">{t.mangaOcrDesc}</div>
-                </button>
-              </div>
-
-              <div className="btn-row" style={{ marginTop: 12, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={downloadingPaddle || downloadingLocalSetup || status.paddle_ocr_ready}
-                  onClick={() => void handleDownloadPaddle()}
-                >
-                  <Download size={15} />
-                  <span>
-                    {status.paddle_ocr_ready
-                      ? t.dlPaddleReady(status.paddle_ocr_pack)
-                      : downloadingPaddle
-                        ? t.dlPaddleBusy
-                        : t.dlPaddleAction(status.paddle_ocr_pack)}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={downloadingManga || downloadingLocalSetup || status.manga_ocr_ready}
-                  onClick={() => void handleDownloadMangaOcr()}
-                >
-                  <Download size={15} />
-                  <span>
-                    {status.manga_ocr_ready
-                      ? t.dlMangaReady
-                      : downloadingManga
-                        ? t.dlMangaBusy
-                        : t.dlMangaAction}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={downloadingModel || downloadingLocalSetup || status.offline_model_ready}
-                  onClick={() => void handleDownloadOffline()}
-                >
-                  <Download size={15} />
-                  <span>
-                    {status.offline_model_ready
-                      ? t.dlOfflineReady
-                      : downloadingModel
-                        ? t.dlOfflineBusy
-                        : t.dlOfflineAction}
-                  </span>
-                </button>
-              </div>
-
-              <div style={{ marginTop: 18, paddingTop: 16, borderTop: "1px solid var(--border)" }}>
-                <h3 style={{ margin: "0 0 6px" }}>{t.localSetupTitle}</h3>
-                <p className="hero-desc" style={{ margin: "0 0 12px" }}>
-                  {t.localSetupDesc}
-                </p>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={downloadingLocalSetup || downloadingPaddle || downloadingManga}
-                  onClick={() => void handleLocalEnglishToTurkishSetup()}
-                >
-                  <Download size={15} />
-                  <span>{downloadingLocalSetup ? t.localSetupBusy : t.localSetupAction}</span>
-                </button>
-              </div>
-            </section>
-
-            {/* Supported Languages Grid */}
-            <section className="card">
-              <div className="card-title">
-                <span>{t.supportedLangsTitle(filteredLanguages.length)}</span>
-                <input
-                  type="search"
-                  className="text-input"
-                  style={{ maxWidth: 260 }}
-                  placeholder={t.searchLangPlaceholder}
-                  value={langQuery}
-                  onChange={(e) => setLangQuery(e.target.value)}
-                />
-              </div>
-
-              <div className="lang-cards">
-                {filteredLanguages.map((lang) => {
-                  const isTarget = config.target_lang === lang.code;
-                  const isSource = config.source_lang === lang.code;
-                  return (
-                    <div key={lang.code} className="lang-tile">
-                      <div className="lang-tile-top">
-                        <div>
-                          <div className="lang-native">{lang.native_name}</div>
-                          <div className="lang-tr">
-                            {uiLang === "en" ? lang.name_en : lang.name_tr} • {lang.code}
-                          </div>
-                        </div>
-                        <span
-                          className={`badge ${lang.ocr_installed ? "badge-success" : ""}`}
-                        >
-                          {lang.ocr_installed ? t.winrtInstalled : t.winrtMissing}
+        {!config ? (
+          <section className="card">
+            <p className="hero-desc">{isEn ? "Loading configuration..." : "Ayarlar yükleniyor..."}</p>
+          </section>
+        ) : (
+          <>
+            {tab === "overview" && (
+              <div className="stack">
+                <section className={`card hero-bar ${status.running ? "live" : ""}`}>
+                  <div className="hero-main">
+                    <div>
+                      <div className="hero-title-row">
+                        <h1 className="page-title" style={{ margin: 0 }}>
+                          {statusText}
+                        </h1>
+                        {!inDesktop && (
+                          <span className="web-badge">
+                            {isEn ? "Browser Test Mode" : "Tarayıcı Test Modu"}
+                          </span>
+                        )}
+                        <span className="engine-pill">
+                          {config.translator_mode === "offline"
+                            ? isEn
+                              ? "Local ONNX"
+                              : "Yerel ONNX"
+                            : config.translator_mode === "ultra_lite"
+                              ? "Ultra-Lite"
+                              : "BYOK API"}
                         </span>
                       </div>
-
-                      <div className="lang-actions">
-                        {lang.selectable_as_target && (
-                          <button
-                            type="button"
-                            className={`chip-btn ${isTarget ? "active" : ""}`}
-                            onClick={() =>
-                              void persistConfig({ ...config, target_lang: lang.code })
-                            }
-                          >
-                            {isTarget ? `✓ ${t.activeTarget}` : t.setAsTarget}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className={`chip-btn ${isSource ? "active" : ""}`}
-                          onClick={() =>
-                            void persistConfig({ ...config, source_lang: lang.code })
-                          }
-                        >
-                          {isSource ? `✓ ${t.activeSource}` : t.setAsSource}
-                        </button>
-                      </div>
-
-                      {!lang.ocr_installed && (
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ padding: "6px 10px", fontSize: 12 }}
-                          onClick={() =>
-                            void handleCopyOcrCmd(lang.code, lang.ocr_capability)
-                          }
-                        >
-                          {copiedCode === lang.code ? (
-                            <>
-                              <Check size={13} />
-                              <span>{t.copyCmdCopied}</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy size={13} />
-                              <span>{t.copyCmd}</span>
-                            </>
-                          )}
-                        </button>
-                      )}
+                      <p className="hero-desc">
+                        {status.running
+                          ? `${status.active_engine} • OCR: ${status.active_ocr_lang}`
+                          : isEn
+                            ? "Local ONNX is prioritized by default. Pick your languages and press Start."
+                            : "Varsayılan olarak yerel ONNX motoru önceliklidir. Dilleri seçip Başlat'a basın."}
+                      </p>
                     </div>
-                  );
-                })}
-              </div>
-            </section>
-          </div>
-        )}
 
-        {/* TAB 4: SETTINGS & HOTKEYS */}
-        {tab === "settings" && config && (
-          <div className="stack">
-            <header className="page-header">
-              <div>
-                <h1>{t.settingsTitle}</h1>
-                <p>{t.settingsSub}</p>
-              </div>
-            </header>
-
-            {/* Interface Language & Windows Startup Card */}
-            <section className="card">
-              <h2 className="card-title">
-                <span>{t.interfaceLangTitle}</span>
-                <span className="badge badge-accent">
-                  {uiLang === "tr" ? "Türkçe (TR)" : "English (EN)"}
-                </span>
-              </h2>
-              <p className="hero-desc" style={{ marginBottom: 12 }}>
-                {t.interfaceLangDesc}
-              </p>
-              <div className="mode-grid-2">
-                <button
-                  type="button"
-                  className={`mode-option ${uiLang === "tr" ? "selected" : ""}`}
-                  onClick={() => handleSetUiLang("tr")}
-                >
-                  <div className="mode-title">
-                    <span>Türkçe</span>
-                    <span className="badge">TR</span>
-                  </div>
-                  <div className="mode-desc">
-                    Türkçe arayüz, sistem tepsisi ve overlay durum bildirimleri.
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  className={`mode-option ${uiLang === "en" ? "selected" : ""}`}
-                  onClick={() => handleSetUiLang("en")}
-                >
-                  <div className="mode-title">
-                    <span>English</span>
-                    <span className="badge">EN</span>
-                  </div>
-                  <div className="mode-desc">
-                    English Control Center UI, system tray, and overlay status badges.
-                  </div>
-                </button>
-              </div>
-
-              <div className="toggle-row" style={{ marginTop: 14, paddingBottom: 0 }}>
-                <div>
-                  <div className="toggle-title">{t.autostartTitle}</div>
-                  <div className="toggle-desc">{t.autostartDesc}</div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  disabled={togglingAutostart}
-                  aria-checked={status.autostart_enabled}
-                  aria-label={t.autostartTitle}
-                  className={`switch ${status.autostart_enabled ? "on" : ""}`}
-                  onClick={() => void handleToggleAutostart()}
-                />
-              </div>
-            </section>
-
-            {/* Translation Engine Profile */}
-            <section className="card">
-              <h2 className="card-title">
-                <span>{t.translatorProfileTitle}</span>
-              </h2>
-              <div className="mode-grid">
-                <button
-                  type="button"
-                  className={`mode-option ${
-                    config.translator_mode === "ultra_lite" ? "selected" : ""
-                  }`}
-                  onClick={() => setTranslatorMode("ultra_lite")}
-                >
-                  <div className="mode-title">
-                    <span>Ultra-Lite</span>
-                    <span className="badge badge-success">~16 MB</span>
-                  </div>
-                  <div className="mode-desc">{t.ultraLiteDesc}</div>
-                </button>
-
-                <button
-                  type="button"
-                  className={`mode-option ${
-                    config.translator_mode === "byok" ? "selected" : ""
-                  }`}
-                  onClick={() => setTranslatorMode("byok")}
-                >
-                  <div className="mode-title">
-                    <span>{t.badgeByok}</span>
-                    <span className="badge badge-accent">Manga / RPG</span>
-                  </div>
-                  <div className="mode-desc">{t.byokDesc}</div>
-                </button>
-
-                <button
-                  type="button"
-                  className={`mode-option ${
-                    config.translator_mode === "offline" ? "selected" : ""
-                  }`}
-                  onClick={() => setTranslatorMode("offline")}
-                >
-                  <div className="mode-title">
-                    <span>{t.badgeOffline}</span>
-                    <span className="badge">EN → TR</span>
-                  </div>
-                  <div className="mode-desc">{t.offlineDesc}</div>
-                </button>
-              </div>
-            </section>
-
-            {/* BYOK Context-Aware Settings Card */}
-            {config.translator_mode === "byok" && (
-              <section className="card">
-                <h2 className="card-title">
-                  <span>{t.byokTitle}</span>
-                  <span
-                    className={`badge ${
-                      status.byok_key_status.has_key || !status.byok_key_status.key_required
-                        ? "badge-success"
-                        : "badge-warning"
-                    }`}
-                  >
-                    {!status.byok_key_status.key_required
-                      ? t.byokOllamaBadge
-                      : status.byok_key_status.has_key
-                        ? t.byokKeySavedBadge(status.byok_key_status.masked_hint ?? "••••")
-                        : t.byokKeyRequiredBadge}
-                  </span>
-                </h2>
-
-                <div className="settings-grid">
-                  <div>
-                    <label className="field-label" htmlFor="byok-provider">
-                      {t.byokProviderLabel}
-                    </label>
-                    <select
-                      id="byok-provider"
-                      className="select-input"
-                      value={config.byok_provider}
-                      onChange={(e) => handleProviderChange(e.target.value as ByokProvider)}
-                    >
-                      <option value="deepl_free">DeepL Free API</option>
-                      <option value="deepl_pro">DeepL Pro API</option>
-                      <option value="gemini">Google Gemini API</option>
-                      <option value="open_ai_compatible">
-                        OpenAI / OpenRouter / Groq
-                      </option>
-                      <option value="ollama">{t.byokOllamaOption}</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="field-label" htmlFor="byok-model">
-                      {t.byokModelLabel}
-                    </label>
-                    <input
-                      id="byok-model"
-                      className="text-input"
-                      disabled={
-                        config.byok_provider === "deepl_free" ||
-                        config.byok_provider === "deepl_pro"
-                      }
-                      value={config.byok_model}
-                      onChange={(e) =>
-                        void persistConfig({ ...config, byok_model: e.target.value })
-                      }
-                      placeholder="gemini-2.5-flash-lite / gpt-4o-mini / qwen2.5:3b"
-                    />
-                  </div>
-
-                  {config.byok_provider === "ollama" && (
-                    <div style={{ gridColumn: "1 / -1" }}>
-                      <span className="field-label">{t.ollamaPresetsLabel}</span>
-                      <div className="chip-row">
-                        {OLLAMA_PRESETS.map((model) => (
-                          <button
-                            key={model}
-                            type="button"
-                            className={`chip-btn ${config.byok_model === model ? "active" : ""}`}
-                            onClick={() =>
-                              void persistConfig({
-                                ...config,
-                                byok_provider: "ollama",
-                                byok_model: model,
-                                byok_endpoint: "http://localhost:11434/v1/chat/completions",
-                              })
-                            }
-                          >
-                            {model}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {(config.byok_provider === "open_ai_compatible" ||
-                    config.byok_provider === "ollama") && (
-                    <div style={{ gridColumn: "1 / -1" }}>
-                      <label className="field-label" htmlFor="byok-endpoint">
-                        API Endpoint URL
-                      </label>
-                      <input
-                        id="byok-endpoint"
-                        className="text-input"
-                        value={config.byok_endpoint}
-                        onChange={(e) =>
-                          void persistConfig({ ...config, byok_endpoint: e.target.value })
-                        }
-                        placeholder="http://localhost:11434/v1/chat/completions"
-                      />
-                    </div>
-                  )}
-
-                  {config.byok_provider !== "ollama" && (
-                    <div style={{ gridColumn: "1 / -1" }}>
-                      <label className="field-label" htmlFor="byok-key">
-                        {t.byokKeyLabel}
-                      </label>
-                      <div className="btn-row">
-                        <input
-                          id="byok-key"
-                          type="password"
-                          className="text-input"
-                          value={apiKeyDraft}
-                          onChange={(e) => setApiKeyDraft(e.target.value)}
-                          placeholder={
-                            status.byok_key_status.has_key
-                              ? t.byokKeyExistingPlaceholder(
-                                  status.byok_key_status.masked_hint ?? "••••",
-                                )
-                              : t.byokKeyPlaceholder
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={savingKey || !apiKeyDraft.trim()}
-                          onClick={() => void handleSaveByokKey()}
-                        >
-                          <KeyRound size={14} />
-                          <span>{savingKey ? t.btnSaving : t.btnSave}</span>
-                        </button>
-                      </div>
-                      {keySavedNotice && (
-                        <div className="hero-desc" style={{ marginTop: 6, color: "var(--success)" }}>
-                          {keySavedNotice}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="slider-row" style={{ gridColumn: "1 / -1" }}>
-                    <div className="slider-header">
-                      <span>{t.byokContextLabel}</span>
-                      <strong>
-                        {config.byok_context_window === 0
-                          ? t.offLabel
-                          : t.byokContextLines(config.byok_context_window)}
-                      </strong>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={12}
-                      step={1}
-                      value={config.byok_context_window}
-                      onChange={(e) =>
-                        void persistConfig({
-                          ...config,
-                          byok_context_window: Number(e.target.value),
-                        })
-                      }
-                    />
-                  </div>
-                </div>
-              </section>
-            )}
-
-            {/* FPS Target Card */}
-            <section className="card">
-              <h2 className="card-title">
-                <span>{t.fpsTitle}</span>
-                <span className="badge badge-accent">{config.target_fps} FPS</span>
-              </h2>
-              <div className="mode-grid">
-                {[
-                  { fps: 60, title: "60 FPS", tag: t.fps60Tag, desc: t.fps60Desc },
-                  { fps: 120, title: "120 FPS", tag: t.fps120Tag, desc: t.fps120Desc },
-                  { fps: 144, title: "144 FPS", tag: t.fps144Tag, desc: t.fps144Desc },
-                ].map((opt) => (
-                  <button
-                    key={opt.fps}
-                    type="button"
-                    className={`mode-option ${
-                      config.target_fps === opt.fps ? "selected" : ""
-                    }`}
-                    onClick={() => void persistConfig({ ...config, target_fps: opt.fps })}
-                  >
-                    <div className="mode-title">
-                      <span>{opt.title}</span>
-                      <span className="badge">{opt.tag}</span>
-                    </div>
-                    <div className="mode-desc">{opt.desc}</div>
-                  </button>
-                ))}
-              </div>
-            </section>
-
-            {/* Appearance & Low-End PC Tuning */}
-            <section className="card">
-              <h2 className="card-title">
-                <span>{t.tuningTitle}</span>
-              </h2>
-              <div className="settings-grid">
-                <div className="slider-row">
-                  <div className="slider-header">
-                    <span>{t.maskOpacity}</span>
-                    <strong>{Math.round(config.mask_opacity * 100)}%</strong>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.4}
-                    max={1.0}
-                    step={0.01}
-                    value={config.mask_opacity}
-                    onChange={(e) =>
-                      void persistConfig({
-                        ...config,
-                        mask_opacity: Number(e.target.value),
-                      })
-                    }
-                  />
-                </div>
-
-                <div className="slider-row">
-                  <div className="slider-header">
-                    <span>{t.settleDelay}</span>
-                    <strong>{config.settle_delay_ms} ms</strong>
-                  </div>
-                  <input
-                    type="range"
-                    min={40}
-                    max={300}
-                    step={10}
-                    value={config.settle_delay_ms}
-                    onChange={(e) =>
-                      void persistConfig({
-                        ...config,
-                        settle_delay_ms: Number(e.target.value),
-                      })
-                    }
-                  />
-                </div>
-
-                <div className="slider-row">
-                  <div className="slider-header">
-                    <span>{t.minFontSize}</span>
-                    <strong>{config.min_font_size.toFixed(1)} px</strong>
-                  </div>
-                  <input
-                    type="range"
-                    min={8}
-                    max={18}
-                    step={0.5}
-                    value={config.min_font_size}
-                    onChange={(e) =>
-                      void persistConfig({
-                        ...config,
-                        min_font_size: Number(e.target.value),
-                      })
-                    }
-                  />
-                </div>
-
-                <div className="slider-row">
-                  <div className="slider-header">
-                    <span>{t.idleUnload}</span>
-                    <strong>
-                      {config.idle_unload_secs === 0
-                        ? t.offLabel
-                        : `${config.idle_unload_secs} s`}
-                    </strong>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={120}
-                    step={5}
-                    value={config.idle_unload_secs}
-                    onChange={(e) =>
-                      void persistConfig({
-                        ...config,
-                        idle_unload_secs: Number(e.target.value),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-
-              <div style={{ marginTop: 14 }}>
-                <div className="toggle-row">
-                  <div>
-                    <div className="toggle-title">{t.ecoQosTitle}</div>
-                    <div className="toggle-desc">{t.ecoQosDesc}</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={config.low_impact_scheduling}
-                    aria-label={t.ecoQosTitle}
-                    className={`switch ${config.low_impact_scheduling ? "on" : ""}`}
-                    onClick={() =>
-                      void persistConfig({
-                        ...config,
-                        low_impact_scheduling: !config.low_impact_scheduling,
-                      })
-                    }
-                  />
-                </div>
-
-                <div className="toggle-row" style={{ paddingBottom: 0 }}>
-                  <div>
-                    <div className="toggle-title">{t.gpuFlowTitle}</div>
-                    <div className="toggle-desc">{t.gpuFlowDesc}</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={config.enable_gpu_optical_flow}
-                    aria-label={t.gpuFlowTitle}
-                    className={`switch ${config.enable_gpu_optical_flow ? "on" : ""}`}
-                    onClick={() =>
-                      void persistConfig({
-                        ...config,
-                        enable_gpu_optical_flow: !config.enable_gpu_optical_flow,
-                      })
-                    }
-                  />
-                </div>
-              </div>
-            </section>
-
-            {/* Interactive Customizable Hotkey Recorder Card */}
-            <section className="card">
-              <h2 className="card-title">
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Keyboard size={16} />
-                  <span>{t.hotkeysTitle}</span>
-                </span>
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ padding: "5px 10px", fontSize: 12 }}
-                  onClick={() => {
-                    setRecordingHotkey(null);
-                    void persistConfig({ ...config, hotkeys: { ...DEFAULT_HOTKEYS } });
-                  }}
-                >
-                  <RotateCcw size={13} />
-                  <span>{t.hotkeyResetBtn}</span>
-                </button>
-              </h2>
-              <p className="hero-desc" style={{ marginBottom: 12 }}>
-                {t.hotkeyRecordHint}
-              </p>
-              <div className="kbd-grid">
-                {hotkeyRows.map(({ field, label }) => {
-                  const isRec = recordingHotkey === field;
-                  return (
-                    <div key={field} className="kbd-item">
-                      <span>{label}</span>
+                    <div className="hero-actions">
                       <button
                         type="button"
-                        className={`kbd-btn ${isRec ? "recording" : ""}`}
-                        onClick={() => setRecordingHotkey(isRec ? null : field)}
+                        className={`btn-primary ${status.running ? "danger" : ""}`}
+                        disabled={busyAction}
+                        onClick={() => void handleStartStop()}
                       >
-                        {isRec ? t.hotkeyListening : activeHotkeys[field]}
+                        {status.running ? <Square size={16} /> : <Play size={16} />}
+                        <span>{status.running ? (isEn ? "Stop" : "Durdur") : isEn ? "Start" : "Başlat"}</span>
+                      </button>
+
+                      {status.running && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => void veloxApi.toggleVisible().then(setStatus)}
+                            title={isEn ? "Show / Hide Overlay" : "Göster / Gizle"}
+                          >
+                            {status.visible ? <EyeOff size={16} /> : <Eye size={16} />}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => void veloxApi.togglePaused().then(setStatus)}
+                            title={isEn ? "Pause / Resume" : "Duraklat / Devam"}
+                          >
+                            <Pause size={16} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => void veloxApi.forceRescan().then(setStatus)}
+                            title={isEn ? "Force Rescan" : "Yeniden Tara"}
+                          >
+                            <RefreshCw size={16} />
+                          </button>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={selectingRegion}
+                        onClick={() => void handleSelectRegion()}
+                      >
+                        <Crop size={16} />
+                        <span>
+                          {config.capture_region
+                            ? `${Math.round(config.capture_region.width)}×${Math.round(config.capture_region.height)}`
+                            : isEn
+                              ? "Select Region"
+                              : "Bölge Seç"}
+                        </span>
+                      </button>
+
+                      {config.capture_region && (
+                        <button
+                          type="button"
+                          className="btn-ghost-sm"
+                          onClick={() => void handleClearRegion()}
+                          title={isEn ? "Reset Region" : "Tam Ekrana Dön"}
+                        >
+                          <RotateCcw size={15} />
+                        </button>
+                      )}
+
+                      {inDesktop && status.running && (
+                        <button
+                          type="button"
+                          className="btn-ghost-sm"
+                          onClick={() => void getCurrentWindow().hide()}
+                        >
+                          {isEn ? "Hide to Tray" : "Tepsiye Al"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-header-row">
+                    <span className="card-title">
+                      <Globe size={16} />
+                      {isEn ? "Languages & Quick Modes" : "Dil Çifti ve Hızlı Modlar"}
+                    </span>
+                    <span className="hero-desc">
+                      {config.source_lang.toUpperCase()} → {config.target_lang.toUpperCase()}
+                    </span>
+                  </div>
+
+                  <div className="lang-row">
+                    <div className="field">
+                      <label htmlFor="src-lang">{isEn ? "Source Language" : "Kaynak Dil"}</label>
+                      <LanguagePicker
+                        id="src-lang"
+                        value={config.source_lang}
+                        languages={sourceLangs}
+                        uiLang={uiLang}
+                        searchPlaceholder={isEn ? "Search language..." : "Dil ara..."}
+                        noResultsLabel={isEn ? "No results" : "Sonuç yok"}
+                        onSelect={(code) => void persistConfig({ ...config, source_lang: code })}
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      className="btn-icon swap-btn"
+                      disabled={config.source_lang === "auto"}
+                      onClick={() =>
+                        void persistConfig({
+                          ...config,
+                          source_lang: config.target_lang,
+                          target_lang: config.source_lang,
+                        })
+                      }
+                      title={isEn ? "Swap Languages" : "Dilleri Değiştir"}
+                    >
+                      <ArrowLeftRight size={16} />
+                    </button>
+
+                    <div className="field">
+                      <label htmlFor="dst-lang">{isEn ? "Target Language" : "Hedef Dil"}</label>
+                      <LanguagePicker
+                        id="dst-lang"
+                        value={config.target_lang}
+                        languages={targetLangs}
+                        uiLang={uiLang}
+                        searchPlaceholder={isEn ? "Search language..." : "Dil ara..."}
+                        noResultsLabel={isEn ? "No results" : "Sonuç yok"}
+                        onSelect={(code) => void persistConfig({ ...config, target_lang: code })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="quick-pills" style={{ marginTop: 12 }}>
+                    {QUICK_TARGET_CODES.map((code) => (
+                      <button
+                        key={code}
+                        type="button"
+                        className={`pill-btn ${config.target_lang === code ? "active" : ""}`}
+                        onClick={() => void persistConfig({ ...config, target_lang: code })}
+                      >
+                        {code.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="quick-mode-pills">
+                    <button
+                      type="button"
+                      className={`mode-pill ${config.subtitle_mode ? "on" : ""}`}
+                      onClick={() =>
+                        void persistConfig({ ...config, subtitle_mode: !config.subtitle_mode })
+                      }
+                    >
+                      <Film size={14} />
+                      <span>{isEn ? "Subtitle Mode" : "Altyazı Modu"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`mode-pill ${config.audio_caption_mode ? "on" : ""}`}
+                      onClick={() =>
+                        void persistConfig({
+                          ...config,
+                          audio_caption_mode: !config.audio_caption_mode,
+                        })
+                      }
+                    >
+                      <Headphones size={14} />
+                      <span>{isEn ? "Audio Captions" : "Sesli Altyazı"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`mode-pill ${config.manga_mode ? "on" : ""}`}
+                      onClick={() => void persistConfig({ ...config, manga_mode: !config.manga_mode })}
+                    >
+                      <BookOpen size={14} />
+                      <span>{isEn ? "Manga Bubbles" : "Manga Balonları"}</span>
+                    </button>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-header-row">
+                    <span className="card-title">
+                      <Cpu size={16} />
+                      {isEn ? "Translation Engine (Local-First)" : "Çeviri Motoru (Önce Yerel)"}
+                    </span>
+                    <div className="inline-input-row">
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        disabled={tuningHardware}
+                        onClick={() => void handleAutoTuneHardware()}
+                      >
+                        <Sparkles size={14} />
+                        <span>
+                          {tuningHardware
+                            ? isEn
+                              ? "Tuning..."
+                              : "Ayarlanıyor..."
+                            : isEn
+                              ? "Auto-Tune for PC"
+                              : "PC'ye Göre Ayarla"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        disabled={downloadingLocalSetup}
+                        onClick={() => void handleSetupLocalEnTr()}
+                      >
+                        <ShieldCheck size={14} />
+                        <span>
+                          {downloadingLocalSetup
+                            ? isEn
+                              ? "Setting up..."
+                              : "Kuruluyor..."
+                            : isEn
+                              ? "1-Click Local EN→TR"
+                              : "Tek Tık Yerel EN→TR"}
+                        </span>
                       </button>
                     </div>
-                  );
-                })}
+                  </div>
+                  {autoTuneNotice && (
+                    <div className="info-banner" style={{ marginBottom: 12 }}>
+                      <Check size={16} />
+                      <span>{autoTuneNotice}</span>
+                    </div>
+                  )}
+
+                  <div className="mode-cards-3">
+                    {(
+                      [
+                        {
+                          id: "offline" as TranslatorMode,
+                          title: isEn ? "Local-First (ONNX)" : "Yerel Öncelikli (ONNX)",
+                          desc: status.offline_model_ready
+                            ? isEn
+                              ? "Firefox INT8 (~34 MB) • ~100–160 MB active RAM"
+                              : "Firefox INT8 (~34 MB) • ~100–160 MB aktif RAM"
+                            : isEn
+                              ? "Downloads ~34 MB once • 100% offline EN→TR"
+                              : "Tek sefer ~34 MB indir • %100 çevrimdışı EN→TR",
+                        },
+                        {
+                          id: "ultra_lite" as TranslatorMode,
+                          title: isEn ? "Ultra-Lite Online" : "Hızlı Çevrimiçi",
+                          desc: isEn
+                            ? "20+ languages • ~20–40 MB RAM • auto fallback"
+                            : "20+ dil • ~20–40 MB RAM • otomatik yedekli",
+                        },
+                        {
+                          id: "byok" as TranslatorMode,
+                          title: isEn ? "BYOK (Own API Key)" : "BYOK (Kendi API Anahtarın)",
+                          desc: isEn
+                            ? "DeepL, Gemini, OpenAI or local Ollama"
+                            : "DeepL, Gemini, OpenAI veya yerel Ollama",
+                        },
+                      ] as const
+                    ).map((mode) => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        className={`mode-card ${config.translator_mode === mode.id ? "active" : ""}`}
+                        onClick={() => void persistConfig({ ...config, translator_mode: mode.id })}
+                      >
+                        <div className="mode-card-title">{mode.title}</div>
+                        <div className="mode-card-desc">{mode.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+
+                  {config.translator_mode === "offline" && !status.offline_model_ready && (
+                    <div className="inline-callout" style={{ marginTop: 12 }}>
+                      <span>
+                        {isEn
+                          ? "Local EN → TR ONNX model is not downloaded yet."
+                          : "Yerel EN → TR ONNX modeli henüz indirilmedi."}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={downloadingModel}
+                        onClick={() => {
+                          setDownloadingModel(true);
+                          void veloxApi
+                            .downloadOfflineModel()
+                            .then(() => veloxApi.getStatus().then(setStatus))
+                            .catch((err: unknown) =>
+                              setErrorMsg(err instanceof Error ? err.message : String(err)),
+                            )
+                            .finally(() => setDownloadingModel(false));
+                        }}
+                      >
+                        <Download size={15} />
+                        <span>
+                          {downloadingModel
+                            ? isEn
+                              ? "Downloading..."
+                              : "İndiriliyor..."
+                            : isEn
+                              ? "Download Model"
+                              : "Modeli İndir"}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  {config.translator_mode === "offline" && !status.offline_pair_supported && (
+                    <div className="info-banner" style={{ marginTop: 12 }}>
+                      <Info size={16} />
+                      <span>
+                        {isEn
+                          ? `Local ONNX handles EN/Auto → TR. For ${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()}, Ultra-Lite fallback will be used automatically.`
+                          : `Yerel ONNX modeli EN/Auto → TR içindir. ${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()} çiftinde otomatik çevrimiçi yedek kullanılır.`}
+                      </span>
+                    </div>
+                  )}
+
+                  {config.translator_mode === "byok" && (
+                    <div className="byok-panel" style={{ marginTop: 14 }}>
+                      <div className="settings-grid">
+                        <div className="field">
+                          <label htmlFor="byok-provider">{isEn ? "Provider" : "Sağlayıcı"}</label>
+                          <select
+                            id="byok-provider"
+                            className="select-input"
+                            value={config.byok_provider}
+                            onChange={(e) => {
+                              const prov = e.target.value as ByokProvider;
+                              const defs = BYOK_DEFAULTS[prov];
+                              void persistConfig({
+                                ...config,
+                                byok_provider: prov,
+                                byok_model: defs.model,
+                                byok_endpoint: defs.endpoint,
+                              });
+                            }}
+                          >
+                            <option value="deepl_free">DeepL Free</option>
+                            <option value="deepl_pro">DeepL Pro</option>
+                            <option value="gemini">Google Gemini</option>
+                            <option value="open_ai_compatible">OpenAI / Compatible</option>
+                            <option value="ollama">Ollama (Local)</option>
+                          </select>
+                        </div>
+
+                        {config.byok_provider !== "ollama" && (
+                          <div className="field">
+                            <label htmlFor="byok-key">
+                              <KeyRound size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                              {status.byok_key_status.has_key
+                                ? `${isEn ? "Saved:" : "Kayıtlı:"} ${status.byok_key_status.masked_hint ?? "••••"}`
+                                : isEn
+                                  ? "API Key"
+                                  : "API Anahtarı"}
+                            </label>
+                            <div className="inline-input-row">
+                              <input
+                                id="byok-key"
+                                type="password"
+                                className="text-input"
+                                placeholder={isEn ? "Paste API key..." : "API anahtarını yapıştırın..."}
+                                value={apiKeyDraft}
+                                onChange={(e) => setApiKeyDraft(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={savingKey || !apiKeyDraft.trim()}
+                                onClick={() => void handleSaveByokKey()}
+                              >
+                                {savingKey ? "..." : isEn ? "Save" : "Kaydet"}
+                              </button>
+                            </div>
+                            {keySavedNotice && <span className="helper-ok">{keySavedNotice}</span>}
+                          </div>
+                        )}
+
+                        {(config.byok_provider === "gemini" ||
+                          config.byok_provider === "open_ai_compatible" ||
+                          config.byok_provider === "ollama") && (
+                          <div className="field">
+                            <label htmlFor="byok-model">{isEn ? "Model Name" : "Model Adı"}</label>
+                            <input
+                              id="byok-model"
+                              type="text"
+                              className="text-input"
+                              value={config.byok_model}
+                              onChange={(e) =>
+                                void persistConfig({ ...config, byok_model: e.target.value })
+                              }
+                            />
+                            {config.byok_provider === "ollama" && (
+                              <div className="quick-pills" style={{ marginTop: 6 }}>
+                                {OLLAMA_PRESETS.map((preset) => (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    className={`pill-btn ${config.byok_model === preset ? "active" : ""}`}
+                                    onClick={() =>
+                                      void persistConfig({ ...config, byok_model: preset })
+                                    }
+                                  >
+                                    {preset}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {(config.byok_provider === "open_ai_compatible" ||
+                          config.byok_provider === "ollama") && (
+                          <div className="field">
+                            <label htmlFor="byok-endpoint">{isEn ? "Endpoint URL" : "Endpoint Adresi"}</label>
+                            <input
+                              id="byok-endpoint"
+                              type="url"
+                              className="text-input"
+                              value={config.byok_endpoint}
+                              onChange={(e) =>
+                                void persistConfig({ ...config, byok_endpoint: e.target.value })
+                              }
+                            />
+                          </div>
+                        )}
+
+                        <div className="field">
+                          <label htmlFor="byok-ctx">
+                            {isEn ? "Dialogue Context Window" : "Bağlam Hafızası"}:{" "}
+                            {config.byok_context_window}
+                          </label>
+                          <input
+                            id="byok-ctx"
+                            type="range"
+                            min={0}
+                            max={12}
+                            step={1}
+                            value={config.byok_context_window}
+                            onChange={(e) =>
+                              void persistConfig({
+                                ...config,
+                                byok_context_window: Number(e.target.value),
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                <section className="metrics-grid" aria-label="Live telemetry">
+                  <div className="metric-card">
+                    <span className="metric-label">{isEn ? "Memory (RAM)" : "Bellek (RAM)"}</span>
+                    <strong className="metric-value">{status.ram_mb.toFixed(1)} MB</strong>
+                    <span className="metric-sub">
+                      {config.translator_mode === "offline"
+                        ? isEn
+                          ? "Local ONNX + Host"
+                          : "Yerel ONNX + Ana Süreç"
+                        : isEn
+                          ? "Native Host Working Set"
+                          : "Aktif Süreç Kullanımı"}
+                    </span>
+                  </div>
+                  <div className="metric-card">
+                    <span className="metric-label">{isEn ? "OCR / NMT Speed" : "OCR / Çeviri Hızı"}</span>
+                    <strong className="metric-value">
+                      {status.last_ocr_ms} / {status.last_nmt_ms} ms
+                    </strong>
+                    <span className="metric-sub">Flow: {status.last_flow_us} µs</span>
+                  </div>
+                  <div className="metric-card">
+                    <span className="metric-label">{isEn ? "L1 Cache" : "L1 Önbellek"}</span>
+                    <strong className="metric-value">
+                      {status.cache_hits} / {status.cache_misses}
+                    </strong>
+                    <span className="metric-sub">Hit / Miss</span>
+                  </div>
+                  <div className="metric-card">
+                    <span className="metric-label">{isEn ? "Render & Blocks" : "Render & Kutular"}</span>
+                    <strong className="metric-value">
+                      {Math.round(status.render_fps)} FPS • {status.active_blocks}
+                    </strong>
+                    <span className="metric-sub">DirectComposition</span>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-header-row">
+                    <span className="card-title">
+                      <Sparkles size={16} />
+                      {isEn ? "Instant Translation Test" : "Anlık Çeviri Önizleme"}
+                    </span>
+                    <span className="hero-desc">Ctrl + Enter</span>
+                  </div>
+                  <textarea
+                    className="preview-textarea"
+                    rows={3}
+                    value={previewInput}
+                    onChange={(e) => setPreviewInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        void handlePreviewTranslate();
+                      }
+                    }}
+                    placeholder={
+                      isEn ? "Enter text to test active translator..." : "Aktif motoru test etmek için metin yazın..."
+                    }
+                  />
+                  <div className="preview-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={previewBusy || !previewInput.trim()}
+                      onClick={() => void handlePreviewTranslate()}
+                    >
+                      {previewBusy
+                        ? isEn
+                          ? "Translating..."
+                          : "Çevriliyor..."
+                        : isEn
+                          ? "Translate Now"
+                          : "Şimdi Çevir"}
+                    </button>
+                  </div>
+                  {previewResult && (
+                    <div className="preview-output">
+                      <div className="preview-text">{previewResult.translated}</div>
+                      <div className="preview-foot">
+                        {previewResult.latency_ms} ms • {previewResult.engine} •{" "}
+                        {previewResult.ram_mb.toFixed(1)} MB RAM
+                      </div>
+                    </div>
+                  )}
+                </section>
               </div>
-            </section>
-          </div>
+            )}
+
+            {tab === "media" && (
+              <div className="stack">
+                <section className="card">
+                  <h2 className="section-title">{isEn ? "Cinema, Game & Manga Modes" : "Sinema, Oyun ve Manga Modları"}</h2>
+                  <div className="toggle-list">
+                    <label className="toggle-row">
+                      <div>
+                        <div className="toggle-title">
+                          <Film size={16} />{" "}
+                          {isEn ? "Cinema & Game Subtitle Mode" : "Oyun & Film Altyazı Modu"}
+                        </div>
+                        <div className="toggle-desc">
+                          {isEn
+                            ? "Polls lower subtitle band every 200 ms with high-contrast backdrop."
+                            : "Alt yazı bandını 200 ms aralıkla tarar ve yüksek kontrastlı arka plan çizer."}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={config.subtitle_mode}
+                        onChange={(e) =>
+                          void persistConfig({ ...config, subtitle_mode: e.target.checked })
+                        }
+                      />
+                    </label>
+
+                    <label className="toggle-row">
+                      <div>
+                        <div className="toggle-title">
+                          <Headphones size={16} />{" "}
+                          {isEn ? "Live Audio Captions (WASAPI + Whisper)" : "Canlı Sesli Altyazı (WASAPI + Whisper)"}
+                        </div>
+                        <div className="toggle-desc">
+                          {isEn
+                            ? "Transcribes and translates system audio locally without internet."
+                            : "Sistem sesini yerel olarak yazıya döker ve anlık çeviri altyazısı üretir."}
+                        </div>
+                      </div>
+                      <div className="inline-input-row">
+                        {!status.whisper_model_ready && (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            disabled={downloadingWhisper}
+                            onClick={() => {
+                              setDownloadingWhisper(true);
+                              void veloxApi
+                                .downloadWhisperModel()
+                                .then(() => veloxApi.getStatus().then(setStatus))
+                                .catch((err: unknown) =>
+                                  setErrorMsg(err instanceof Error ? err.message : String(err)),
+                                )
+                                .finally(() => setDownloadingWhisper(false));
+                            }}
+                          >
+                            <Download size={14} />
+                            <span>{downloadingWhisper ? "..." : "Whisper İndir"}</span>
+                          </button>
+                        )}
+                        <input
+                          type="checkbox"
+                          checked={config.audio_caption_mode}
+                          onChange={(e) =>
+                            void persistConfig({ ...config, audio_caption_mode: e.target.checked })
+                          }
+                        />
+                      </div>
+                    </label>
+
+                    <label className="toggle-row">
+                      <div>
+                        <div className="toggle-title">
+                          <BookOpen size={16} /> {isEn ? "Manga & Webtoon Mode" : "Manga & Webtoon Modu"}
+                        </div>
+                        <div className="toggle-desc">
+                          {isEn
+                            ? "Right-to-left vertical speech-bubble grouping and widening."
+                            : "Sağdan sola dikey konuşma balonu gruplama ve genişletme."}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={config.manga_mode}
+                        onChange={(e) => void persistConfig({ ...config, manga_mode: e.target.checked })}
+                      />
+                    </label>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <h2 className="section-title">{isEn ? "OCR Engine" : "Metin Tanıma (OCR) Motoru"}</h2>
+                  <div className="mode-cards-3">
+                    {(
+                      [
+                        {
+                          id: "win_rt" as OcrEngineMode,
+                          title: "Windows OCR (WinRT)",
+                          desc: isEn ? "12 ms, native Windows engine" : "12 ms, yerleşik Windows motoru",
+                          ready: true,
+                        },
+                        {
+                          id: "paddle_onnx" as OcrEngineMode,
+                          title: "PaddleOCR PP-OCRv5",
+                          desc: isEn ? "Stylized game & UI fonts" : "Stilize oyun ve arayüz fontları",
+                          ready: status.paddle_ocr_ready,
+                        },
+                        {
+                          id: "manga_ocr" as OcrEngineMode,
+                          title: "MangaOCR (ViT+BERT)",
+                          desc: isEn ? "Japanese vertical bubbles" : "Japonca dikey manga balonları",
+                          ready: status.manga_ocr_ready,
+                        },
+                      ] as const
+                    ).map((eng) => (
+                      <button
+                        key={eng.id}
+                        type="button"
+                        disabled={downloadingOcr}
+                        className={`mode-card ${config.ocr_engine === eng.id ? "active" : ""}`}
+                        onClick={() => void handleOcrEngineSelect(eng.id)}
+                      >
+                        <div className="mode-card-title">
+                          {eng.title} {eng.ready ? <Check size={14} /> : <Download size={14} />}
+                        </div>
+                        <div className="mode-card-desc">
+                          {downloadingOcr && config.ocr_engine !== eng.id ? "..." : eng.desc}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {tab === "languages" && (
+              <div className="stack">
+                <section className="card">
+                  <div className="card-header-row">
+                    <h2 className="section-title" style={{ margin: 0 }}>
+                      <Download size={16} />{" "}
+                      {isEn ? "Model & Pack Download Center" : "Model ve Dil Paketi İndirme Merkezi"}
+                    </h2>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={downloadingLocalSetup}
+                      onClick={() => void handleSetupLocalEnTr()}
+                    >
+                      <ShieldCheck size={15} />
+                      <span>
+                        {downloadingLocalSetup
+                          ? isEn
+                            ? "Installing..."
+                            : "Kuruluyor..."
+                          : isEn
+                            ? "1-Click Full Local Setup"
+                            : "Tek Tık Tam Yerel Kurulum"}
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="lang-table">
+                    <div className="lang-table-row">
+                      <div>
+                        <strong>
+                          {isEn
+                            ? "Local NMT Model (Firefox Translations INT8, ~34 MB)"
+                            : "Yerel Çeviri Modeli (Firefox INT8, ~34 MB)"}
+                        </strong>
+                        <div className="hero-desc">
+                          {isEn ? "100% offline neural translation (~430 MB)" : "%100 internetsiz yapay zeka çevirisi (~430 MB)"}
+                        </div>
+                      </div>
+                      {status.offline_model_ready ? (
+                        <span className="ocr-badge ok">{isEn ? "Ready ✓" : "Kurulu ✓"}</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={downloadingModel}
+                          onClick={() => {
+                            setDownloadingModel(true);
+                            void veloxApi
+                              .downloadOfflineModel()
+                              .then(() => veloxApi.getStatus().then(setStatus))
+                              .catch((err: unknown) =>
+                                setErrorMsg(err instanceof Error ? err.message : String(err)),
+                              )
+                              .finally(() => setDownloadingModel(false));
+                          }}
+                        >
+                          <Download size={14} />
+                          <span>{downloadingModel ? "..." : isEn ? "Download" : "İndir"}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="lang-table-row">
+                      <div>
+                        <strong>PaddleOCR PP-OCRv5 ({status.paddle_ocr_pack})</strong>
+                        <div className="hero-desc">
+                          {isEn ? "Multi-language stylized & game font OCR" : "Çok dilli stilize & oyun fontu OCR paketi"}
+                        </div>
+                      </div>
+                      {status.paddle_ocr_ready ? (
+                        <span className="ocr-badge ok">{isEn ? "Ready ✓" : "Kurulu ✓"}</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={downloadingOcr}
+                          onClick={() => {
+                            setDownloadingOcr(true);
+                            void veloxApi
+                              .downloadPaddleOcr()
+                              .then(() => veloxApi.getStatus().then(setStatus))
+                              .catch((err: unknown) =>
+                                setErrorMsg(err instanceof Error ? err.message : String(err)),
+                              )
+                              .finally(() => setDownloadingOcr(false));
+                          }}
+                        >
+                          <Download size={14} />
+                          <span>{downloadingOcr ? "..." : isEn ? "Download" : "İndir"}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="lang-table-row">
+                      <div>
+                        <strong>MangaOCR (ViT+BERT)</strong>
+                        <div className="hero-desc">
+                          {isEn ? "Japanese vertical speech-bubble OCR" : "Japonca dikey manga balonu OCR modeli"}
+                        </div>
+                      </div>
+                      {status.manga_ocr_ready ? (
+                        <span className="ocr-badge ok">{isEn ? "Ready ✓" : "Kurulu ✓"}</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={downloadingOcr}
+                          onClick={() => {
+                            setDownloadingOcr(true);
+                            void veloxApi
+                              .downloadMangaOcr()
+                              .then(() => veloxApi.getStatus().then(setStatus))
+                              .catch((err: unknown) =>
+                                setErrorMsg(err instanceof Error ? err.message : String(err)),
+                              )
+                              .finally(() => setDownloadingOcr(false));
+                          }}
+                        >
+                          <Download size={14} />
+                          <span>{downloadingOcr ? "..." : isEn ? "Download" : "İndir"}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="lang-table-row">
+                      <div>
+                        <strong>Whisper-Tiny ONNX</strong>
+                        <div className="hero-desc">
+                          {isEn ? "Live system audio speech-to-text captions" : "Canlı sistem sesi konuşma tanıma altyazısı"}
+                        </div>
+                      </div>
+                      {status.whisper_model_ready ? (
+                        <span className="ocr-badge ok">{isEn ? "Ready ✓" : "Kurulu ✓"}</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={downloadingWhisper}
+                          onClick={() => {
+                            setDownloadingWhisper(true);
+                            void veloxApi
+                              .downloadWhisperModel()
+                              .then(() => veloxApi.getStatus().then(setStatus))
+                              .catch((err: unknown) =>
+                                setErrorMsg(err instanceof Error ? err.message : String(err)),
+                              )
+                              .finally(() => setDownloadingWhisper(false));
+                          }}
+                        >
+                          <Download size={14} />
+                          <span>{downloadingWhisper ? "..." : isEn ? "Download" : "İndir"}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-header-row">
+                    <h2 className="section-title" style={{ margin: 0 }}>
+                      {isEn
+                        ? `All ${catalog?.languages.length ?? 20} Languages — 1-Click Install`
+                        : `Tüm ${catalog?.languages.length ?? 20} Dil — Tek Tıkla Kurulum & OCR`}
+                    </h2>
+                    <input
+                      type="search"
+                      className="text-input"
+                      style={{ maxWidth: 240 }}
+                      placeholder={isEn ? "Filter languages..." : "Dil filtrele..."}
+                      value={langQuery}
+                      onChange={(e) => setLangQuery(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="lang-table">
+                    {filteredLanguages.map((lang) => (
+                      <div key={lang.code} className="lang-table-row">
+                        <div>
+                          <strong>{isEn ? lang.name_en : lang.name_tr}</strong>{" "}
+                          <span className="hero-desc">
+                            ({lang.native_name}) • <code>{lang.code}</code>
+                          </span>
+                        </div>
+                        <div className="inline-input-row">
+                          <span className={`ocr-badge ${lang.ocr_installed ? "ok" : "missing"}`}>
+                            {lang.ocr_installed
+                              ? isEn
+                                ? "Ready ✓"
+                                : "Kurulu ✓"
+                              : isEn
+                                ? "Not Installed"
+                                : "Kurulu Değil"}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            disabled={installingLang === lang.code}
+                            onClick={() => void handleInstallLanguagePack(lang.code)}
+                          >
+                            <Download size={14} />
+                            <span>
+                              {installingLang === lang.code
+                                ? isEn
+                                  ? "Installing..."
+                                  : "İndiriliyor..."
+                                : lang.ocr_installed
+                                  ? isEn
+                                    ? "Update Pack"
+                                    : "Paketi Güncelle"
+                                  : isEn
+                                    ? "1-Click Install"
+                                    : "Tek Tıkla İndir"}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            onClick={() => void handleCopyOcrCmd(lang.code, lang.ocr_capability)}
+                            title="Add-WindowsCapability"
+                          >
+                            {copiedCode === lang.code ? <Check size={14} /> : <Copy size={14} />}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {tab === "settings" && (
+              <div className="stack">
+                <section className="card">
+                  <div className="card-header-row">
+                    <div>
+                      <h2 className="section-title" style={{ margin: 0 }}>
+                        <Cpu size={16} />{" "}
+                        {isEn ? "Auto-Tune for This PC" : "PC'ye Göre Otomatik Ayarla"}
+                      </h2>
+                      <p className="hero-desc">
+                        {isEn
+                          ? "Detects real monitor Hz, GPU VRAM, CPU cores, and RAM to set zero-lag defaults automatically."
+                          : "Gerçek monitör Hz, GPU VRAM, CPU çekirdek ve RAM'i algılayarak takılmasız en iyi ayarları otomatik uygular."}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={tuningHardware}
+                      onClick={() => void handleAutoTuneHardware()}
+                    >
+                      <Sparkles size={15} />
+                      <span>
+                        {tuningHardware
+                          ? isEn
+                            ? "Optimizing..."
+                            : "Optimize Ediliyor..."
+                          : isEn
+                            ? "Auto-Tune Now"
+                            : "PC'ye Göre Otomatik Ayarla"}
+                      </span>
+                    </button>
+                  </div>
+
+                  {autoTuneNotice && (
+                    <div className="info-banner" style={{ marginBottom: 12 }}>
+                      <Check size={16} />
+                      <span>{autoTuneNotice}</span>
+                    </div>
+                  )}
+
+                  {hardware && (
+                    <div className="metrics-grid">
+                      <div className="metric-card">
+                        <span className="metric-label">{isEn ? "Monitor Refresh" : "Monitör Yenileme"}</span>
+                        <strong className="metric-value">{hardware.monitor_refresh_hz} Hz</strong>
+                        <span className="metric-sub">
+                          {isEn ? `Target FPS: ${hardware.recommended_fps}` : `Önerilen FPS: ${hardware.recommended_fps}`}
+                        </span>
+                      </div>
+                      <div className="metric-card">
+                        <span className="metric-label">GPU / VRAM</span>
+                        <strong className="metric-value" style={{ fontSize: 14 }}>
+                          {hardware.gpu_name}
+                        </strong>
+                        <span className="metric-sub">
+                          {hardware.gpu_vram_mb} MB •{" "}
+                          {hardware.recommended_gpu_flow
+                            ? isEn
+                              ? "HLSL ±176px On"
+                              : "HLSL ±176px Açık"
+                            : isEn
+                              ? "Light DWM Mode"
+                              : "Hafif DWM Modu"}
+                        </span>
+                      </div>
+                      <div className="metric-card">
+                        <span className="metric-label">{isEn ? "CPU Threads" : "CPU İşlemci"}</span>
+                        <strong className="metric-value">{hardware.cpu_logical_cores} Thread</strong>
+                        <span className="metric-sub">
+                          ONNX: {hardware.recommended_nmt_threads} thread
+                        </span>
+                      </div>
+                      <div className="metric-card">
+                        <span className="metric-label">{isEn ? "Memory & Profile" : "RAM ve Profil"}</span>
+                        <strong className="metric-value">{hardware.total_ram_gb} GB</strong>
+                        <span className="metric-sub">
+                          {hardware.tier === "high"
+                            ? isEn
+                              ? "High Performance"
+                              : "Yüksek Performans"
+                            : hardware.tier === "balanced"
+                              ? isEn
+                                ? "Balanced"
+                                : "Dengeli"
+                              : isEn
+                                ? "Lite / Low-Power"
+                                : "Hafif / Düşük Güç"}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                <section className="card">
+                  <h2 className="section-title">
+                    <Monitor size={16} /> {isEn ? "Display, Region & Startup" : "Ekran, Bölge ve Başlangıç"}
+                  </h2>
+                  <div className="settings-grid">
+                    <div className="field">
+                      <label htmlFor="monitor-select">{isEn ? "Target Monitor" : "Hedef Monitör"}</label>
+                      <select
+                        id="monitor-select"
+                        className="select-input"
+                        value={config.monitor_index}
+                        onChange={(e) =>
+                          void persistConfig({ ...config, monitor_index: Number(e.target.value) })
+                        }
+                      >
+                        {monitors.map((m) => (
+                          <option key={m.index} value={m.index}>
+                            #{m.index + 1} — {m.width}×{m.height} ({Math.round(m.dpi_scale * 100)}% DPI)
+                            {m.is_primary ? " ★" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="opacity-range">
+                        {isEn ? "Overlay Backdrop Opacity" : "Katman Arka Plan Opaklığı"}:{" "}
+                        {Math.round(config.mask_opacity * 100)}%
+                      </label>
+                      <input
+                        id="opacity-range"
+                        type="range"
+                        min={0.5}
+                        max={1}
+                        step={0.05}
+                        value={config.mask_opacity}
+                        onChange={(e) =>
+                          void persistConfig({ ...config, mask_opacity: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="min-font">
+                        {isEn ? "Min Font Size (DIP)" : "Min Yazı Boyutu (DIP)"}: {config.min_font_size}
+                      </label>
+                      <input
+                        id="min-font"
+                        type="range"
+                        min={7}
+                        max={20}
+                        step={0.5}
+                        value={config.min_font_size}
+                        onChange={(e) =>
+                          void persistConfig({ ...config, min_font_size: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="max-font">
+                        {isEn ? "Max Font Size (DIP)" : "Maks Yazı Boyutu (DIP)"}: {config.max_font_size}
+                      </label>
+                      <input
+                        id="max-font"
+                        type="range"
+                        min={18}
+                        max={72}
+                        step={1}
+                        value={config.max_font_size}
+                        onChange={(e) =>
+                          void persistConfig({ ...config, max_font_size: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <label className="toggle-row" style={{ marginTop: 14 }}>
+                    <div>
+                      <div className="toggle-title">
+                        {isEn ? "Start with Windows" : "Windows ile Otomatik Başlat"}
+                      </div>
+                      <div className="toggle-desc">
+                        {isEn
+                          ? "Starts minimized in the system tray with minimal RAM."
+                          : "Sistem tepsisinde düşük RAM ile küçültülmüş başlar."}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      disabled={togglingAutostart}
+                      checked={status.autostart_enabled}
+                      onChange={(e) => {
+                        setTogglingAutostart(true);
+                        void veloxApi
+                          .setAutostart(e.target.checked)
+                          .then(() => veloxApi.getStatus().then(setStatus))
+                          .catch((err: unknown) =>
+                            setErrorMsg(err instanceof Error ? err.message : String(err)),
+                          )
+                          .finally(() => setTogglingAutostart(false));
+                      }}
+                    />
+                  </label>
+                </section>
+
+                <section className="card">
+                  <div className="card-header-row">
+                    <h2 className="section-title" style={{ margin: 0 }}>
+                      <Keyboard size={16} /> {isEn ? "Global Hotkeys" : "Global Kısayol Tuşları"}
+                    </h2>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => void persistConfig({ ...config, hotkeys: DEFAULT_HOTKEYS })}
+                    >
+                      <RotateCcw size={14} /> {isEn ? "Reset Defaults" : "Varsayılana Sıfırla"}
+                    </button>
+                  </div>
+                  <div className="hotkey-grid">
+                    {hotkeyRows.map(({ field, label }) => (
+                      <div key={field} className="hotkey-row">
+                        <span>{label}</span>
+                        <button
+                          type="button"
+                          className={`hotkey-pill ${recordingHotkey === field ? "recording" : ""}`}
+                          onClick={() => setRecordingHotkey(field)}
+                        >
+                          {recordingHotkey === field
+                            ? isEn
+                              ? "Press keys..."
+                              : "Tuşlara basın..."
+                            : config.hotkeys[field]}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="card">
+                  <h2 className="section-title">
+                    {isEn ? "Performance & Engine Tuning" : "Performans ve Motor Ayarları"}
+                  </h2>
+                  <div className="settings-grid">
+                    <div className="field">
+                      <label htmlFor="target-fps">{isEn ? "Target FPS" : "Hedef FPS"}</label>
+                      <input
+                        id="target-fps"
+                        type="number"
+                        className="text-input"
+                        min={30}
+                        max={240}
+                        value={config.target_fps}
+                        onChange={(e) =>
+                          void persistConfig({ ...config, target_fps: Number(e.target.value) || 60 })
+                        }
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="settle-ms">{isEn ? "Settle Delay (ms)" : "Yerleşme Gecikmesi (ms)"}</label>
+                      <input
+                        id="settle-ms"
+                        type="number"
+                        className="text-input"
+                        min={30}
+                        max={500}
+                        value={config.settle_delay_ms}
+                        onChange={(e) =>
+                          void persistConfig({
+                            ...config,
+                            settle_delay_ms: Number(e.target.value) || 95,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="idle-rescan">{isEn ? "Idle Rescan (ms)" : "Boşta Tarama (ms)"}</label>
+                      <input
+                        id="idle-rescan"
+                        type="number"
+                        className="text-input"
+                        min={300}
+                        max={10000}
+                        value={config.idle_rescan_ms}
+                        onChange={(e) =>
+                          void persistConfig({
+                            ...config,
+                            idle_rescan_ms: Number(e.target.value) || 2000,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="nmt-threads">
+                        {isEn ? "ONNX CPU Threads" : "ONNX CPU Thread"}: {config.nmt_intra_threads}
+                      </label>
+                      <input
+                        id="nmt-threads"
+                        type="range"
+                        min={1}
+                        max={8}
+                        step={1}
+                        value={config.nmt_intra_threads}
+                        onChange={(e) =>
+                          void persistConfig({
+                            ...config,
+                            nmt_intra_threads: Number(e.target.value),
+                          })
+                        }
+                      />
+                    </div>
+
+                    <label className="toggle-row">
+                      <span>{isEn ? "GPU HLSL Optical Flow" : "GPU HLSL Optik Akış"}</span>
+                      <input
+                        type="checkbox"
+                        checked={config.enable_gpu_optical_flow}
+                        onChange={(e) =>
+                          void persistConfig({
+                            ...config,
+                            enable_gpu_optical_flow: e.target.checked,
+                          })
+                        }
+                      />
+                    </label>
+
+                    <label className="toggle-row">
+                      <div>
+                        <div className="toggle-title">
+                          {isEn ? "Game / Low-Power Mode (EcoQoS)" : "Oyun / Düşük Güç Modu (EcoQoS)"}
+                        </div>
+                        <div className="toggle-desc">
+                          {isEn
+                            ? "Off by default (Normal priority for lowest latency). Enable only when saving battery or gaming."
+                            : "Varsayılan kapalıdır (gecikmesiz Normal öncelik). Yalnızca pil/oyun modunda açın."}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={config.low_impact_scheduling}
+                        onChange={(e) =>
+                          void persistConfig({
+                            ...config,
+                            low_impact_scheduling: e.target.checked,
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
+                </section>
+              </div>
+            )}
+          </>
         )}
       </main>
     </div>

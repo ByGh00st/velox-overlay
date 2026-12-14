@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ndarray::Array4;
-use ort::environment::Environment;
 use ort::ep;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -12,6 +11,7 @@ use parking_lot::Mutex;
 
 use crate::error::OcrError;
 use crate::ocr::OcrBackend;
+use crate::ort_env::shared_ort_environment;
 use crate::translate::downloader::download_verified_atomic;
 use crate::types::{OcrLine, RectF};
 
@@ -91,15 +91,13 @@ pub fn ensure_paddle_ocr_pack(
         }
         let url = format!("{HF_PPOCR_BASE}/{rel}");
         tracing::info!(pack, file = rel, "downloading SHA-256 verified PaddleOCR PP-OCRv5 asset");
-        download_verified_atomic(&url, dest, min_bytes, None)
-            .map_err(|_| OcrError::NoRecognizerAvailable)?;
+        download_verified_atomic(&url, dest, min_bytes, None)?;
     }
 
     Ok(paths)
 }
 
 struct PaddleSessions {
-    _env: Environment,
     det: Session,
     rec: Session,
 }
@@ -131,13 +129,11 @@ impl PaddleOnnxOcrBackend {
         }
         dict.push(" ".to_string());
 
-        let env = ort::init()
-            .build()
-            .map_err(|_| OcrError::NoRecognizerAvailable)?;
+        let env = shared_ort_environment().map_err(|_| OcrError::NoRecognizerAvailable)?;
 
         let build = |file: &Path| -> Result<Session, OcrError> {
             let cpu_ep = ep::CPU::default().with_arena_allocator(false).build();
-            Session::builder(&env)
+            Session::builder(env)
                 .map_err(|_| OcrError::NoRecognizerAvailable)?
                 .with_execution_providers([cpu_ep])
                 .map_err(|_| OcrError::NoRecognizerAvailable)?
@@ -161,11 +157,7 @@ impl PaddleOnnxOcrBackend {
         Ok(Self {
             lang_label: format!("ppocr-v5:{}", paths.pack_name),
             dict,
-            sessions: Mutex::new(PaddleSessions {
-                _env: env,
-                det,
-                rec,
-            }),
+            sessions: Mutex::new(PaddleSessions { det, rec }),
         })
     }
 }

@@ -84,6 +84,70 @@ pub fn logical_dip_to_physical(rect: RectF, dpi_scale: f32) -> RectF {
     RectF::new(rect.x * s, rect.y * s, rect.width * s, rect.height * s)
 }
 
+/// Returns the monitor descriptor matching `monitor_index`, falling back to primary.
+pub fn monitor_descriptor_for_index(monitor_index: u32) -> Option<MonitorDescriptor> {
+    let monitors = list_monitors();
+    monitors
+        .iter()
+        .find(|m| m.index == monitor_index)
+        .or_else(|| monitors.first())
+        .cloned()
+}
+
+/// Returns the monitor-local physical work area (excluding the Windows taskbar) for `monitor_index`.
+pub fn monitor_work_area_local(monitor_index: u32) -> Option<RectF> {
+    let mon = monitor_descriptor_for_index(monitor_index)?;
+    let mut best: Option<RectF> = None;
+    let target_left = mon.left;
+    let target_top = mon.top;
+    let mut found_work: Option<RECT> = None;
+    let mut ctx = (target_left, target_top, &mut found_work);
+    // SAFETY: `EnumDisplayMonitors` invokes `enum_work_proc` synchronously on this thread.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            Some(HDC::default()),
+            None,
+            Some(enum_work_proc),
+            LPARAM((&raw mut ctx) as isize),
+        );
+    }
+    if let Some(work) = found_work {
+        let local = RectF::new(
+            (work.left - mon.left) as f32,
+            (work.top - mon.top) as f32,
+            (work.right - work.left).max(1) as f32,
+            (work.bottom - work.top).max(1) as f32,
+        );
+        best = local.clamp_to_bounds(mon.width as f32, mon.height as f32);
+    }
+    best.or_else(|| Some(RectF::new(0.0, 0.0, mon.width as f32, mon.height as f32)))
+}
+
+unsafe extern "system" fn enum_work_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    if lparam.0 == 0 {
+        return BOOL(0);
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: Valid `MONITORINFOEXW` struct passed to `GetMonitorInfoW`.
+    if unsafe { GetMonitorInfoW(hmon, &raw mut info.monitorInfo) }.as_bool() {
+        let rc = info.monitorInfo.rcMonitor;
+        // SAFETY: `lparam` points to the stack tuple in `monitor_work_area_local`.
+        let (want_l, want_t, out) =
+            unsafe { &mut *(lparam.0 as *mut (i32, i32, &mut Option<RECT>)) };
+        if rc.left == *want_l && rc.top == *want_t {
+            **out = Some(info.monitorInfo.rcWork);
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
 /// Returns the physical desktop rectangle of `monitor_index`, falling back to primary or 1920x1080.
 pub fn monitor_rect_for_index(monitor_index: u32) -> RECT {
     let monitors = list_monitors();
