@@ -48,7 +48,7 @@
   <!-- Theme button & version -->
   <rect x="16" y="536" width="198" height="30" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
   <text x="115" y="555" text-anchor="middle" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="500">Dark Mode</text>
-  <text x="115" y="584" text-anchor="middle" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="10.5">v0.5.4 • Local-First</text>
+  <text x="115" y="584" text-anchor="middle" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="10.5">v1.0.0 • Local-First</text>
 
   <!-- Main Workspace Header -->
   <text x="258" y="42" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="21" font-weight="700">Overview</text>

@@ -575,7 +575,7 @@ export default function App() {
               <span>{uiLang.toUpperCase()}</span>
             </button>
           </div>
-          <div className="sidebar-version">v0.5.4 • Local-First</div>
+          <div className="sidebar-version">v1.0.0 • Local-First</div>
         </div>
       </aside>
 

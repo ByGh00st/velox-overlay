@@ -2,6 +2,20 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [1.0.0] - 2026-12-14
+
+### Added
+- **Universal ≤1-Frame Hardware Scroll Engine (60–240+ Hz):** Dynamic-height 1px full-vertical 8-strip keyframe-anchored HLSL (`cs_5_0`) row-signature correlation with automatic long-scroll re-anchoring and zero-redraw DirectComposition `SetOffsetY` + 2-visual `IDCompositionRectangleClip` viewport clipping.
+- **Fast Low-RAM Local INT8 NMT (`firefox-en-tr-int8`):** Switched default offline `EN → TR` backend to SHA-256 verified Firefox Translations / Bergamot Student INT8 SSRU ONNX (`~34.5 MB` download, `~76 MB` active RAM → `~0.1 MB` after 180s idle unload, `129–168 ms` per 12-block screen) with pure-Rust SentencePiece Unigram tokenizer, progressive `B = 4` streaming waves, and automatic long-paragraph sentence splitting.
+- **Adaptive Small-Text WinRT OCR & Smart Auto-Language Selection:** Foreground client-area cropping, adaptive `1.45×–2.0×` upscaling + `16 px` edge-replicated padding with exact inverse coordinate mapping (`±0.5 px`), and non-target auto-OCR language prioritization.
+- **Universal 19-Language Same-Language Guard (`src/lang_detect.rs`):** Prevents translating text already written in the selected target language across all 19 supported Latin and non-Latin languages while staying resilient to isolated OCR confusables.
+- **Box Stability & Hysteresis Lock:** Wave-invariant precomputed neighbor bounds (`max_expand_w`/`max_expand_h`), `±5 px` OCR micro-jitter freezing on static/dirty scans, and full-paragraph enclosing dirty ROIs.
+- **Automatic Hardware Profiler (`Auto-Tune for PC`):** Detects real monitor Hz (`EnumDisplaySettings`), physical CPU cores, DXGI GPU tier, and PerMonitorV2 DPI scaling automatically.
+- **English Documentation & Wiki:** Complete English `README.md`, refreshed SVG diagrams, and 8-page technical Wiki (`wiki/`).
+
+### Fixed
+- Fixed a transitive dirty-rectangle cluster index bug (`cluster_dirty_rects`) that could panic under rapid partial repaints, added `panic = "unwind"` + `crash.log` diagnostics, and ensured duplicate preview ONNX sessions unload when live translation starts.
+
 ## [0.5.4] - 2026-12-13
 
 ### Added
