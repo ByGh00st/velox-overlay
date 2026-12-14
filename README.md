@@ -9,7 +9,7 @@
   ![Tauri](https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%2019-24C8DB?style=flat-square&logo=tauri)
   ![RAM](https://img.shields.io/badge/RAM%20(Ultra--Lite)-~16%20MB-10B981?style=flat-square)
   ![GPU Idle](https://img.shields.io/badge/Idle%20GPU-0.0%25-2563EB?style=flat-square)
-  ![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)
+  ![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-6366F1?style=flat-square)
 
   <p>
     <strong>Velox Overlay</strong> is a Windows desktop translator. It reads text from a selected monitor, translates it, and draws the result in place. Optional local speech captions use WASAPI and Whisper. A native Rust overlay handles capture and rendering; a Tauri settings window manages languages, engines, regions, and hotkeys.
@@ -47,7 +47,7 @@ There are both paid commercial and open-source screen translators on Windows. He
 
 | Feature | **Velox Overlay** | **Gaminik** *(Paid)* | **Translumo** | **LunaTranslator** | **YomiNinja** | **DeepL Pro** *(Paid)* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **License** | **MIT (Free)** | Paid | MIT | GPL | MIT | Paid |
+| **License** | **Noncommercial (Free)** | Paid | MIT | GPL | MIT | Paid |
 | **Stack** | Rust / Tauri | C++ / Cloud | C# (.NET) | Python / Qt | Electron | Native / Web |
 | **In-Place Overlay** | **✅ Yes** | ✅ Static | ❌ Box | ⚠️ Floating | ⚠️ Boxes | ❌ Popup |
 | **Scroll Tracking** | **✅ 144 Hz** | ❌ No | ❌ No | ❌ No | ❌ No | ❌ No |
@@ -62,7 +62,7 @@ There are both paid commercial and open-source screen translators on Windows. He
 - **Visual Novel Memory Hooking & Japanese Dictionaries:** **LunaTranslator** and **YomiNinja** (with Yomitan) remain unbeatable for Japanese visual novels with direct engine memory hooks and interactive furigana dictionary popups.
 - **Hand-Painted SFX & Heavily Warped Art Text:** Velox ships three selectable local OCR backends (**WinRT OCR**, **PaddleOCR PP-OCRv5 ONNX** with 90° vertical rotation, and dedicated **MangaOCR ViT+BERT ONNX** for Japanese furigana/vertical bubbles), though heavily warped or hand-painted manga sound effects can still challenge any local OCR compared to frontier vision LLMs.
 - **100% Offline Multi-Language NMT:** Velox's built-in local ONNX NMT engine currently ships **English → Turkish**; for 100% offline multi-language prose, use the **1-click Local Ollama presets** (`qwen2.5:3b`, `gemma3:4b`, `llama3.2:3b`) inside BYOK mode.
-- **Where Velox Overlay Wins:** **Native Rust architecture, resource efficiency, live scroll locking, and built-in local audio captions.** Almost no paid or open-source Windows translator combines **in-place background-matched rendering**, **`WDA_EXCLUDEFROMCAPTURE` zero-flicker capture**, **144 Hz HLSL GPU optical-flow scroll locking**, **Cinema & Game Subtitle Mode (`Ctrl+Alt+G`)**, **100% local WASAPI Loopback + Whisper-Tiny ONNX live audio captions (`Ctrl+Alt+A`)**, **Triple Local OCR (WinRT / PP-OCRv5 / MangaOCR)**, **0.0% idle GPU**, and **~16–45 MB RAM** in a single MIT-licensed codebase.
+- **Where Velox Overlay Wins:** **Native Rust architecture, resource efficiency, live scroll locking, and built-in local audio captions.** Almost no paid or open-source Windows translator combines **in-place background-matched rendering**, **`WDA_EXCLUDEFROMCAPTURE` zero-flicker capture**, **144 Hz HLSL GPU optical-flow scroll locking**, **Cinema & Game Subtitle Mode (`Ctrl+Alt+G`)**, **100% local WASAPI Loopback + Whisper-Tiny ONNX live audio captions (`Ctrl+Alt+A`)**, **Triple Local OCR (WinRT / PP-OCRv5 / MangaOCR)**, **0.0% idle GPU**, and **~16–45 MB RAM** in a single source-available, noncommercial codebase.
 
 ---
 
@@ -241,4 +241,4 @@ All defaults use conflict-free **`Ctrl + Alt + Key`** combinations (avoiding NVI
 
 Contributions and PRs are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md) for architecture notes, unsafe FFI safety conventions, and local test commands.
 
-Released under the [MIT License](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for full release history.
+Released under the [PolyForm Noncommercial License 1.0.0](LICENSE) — free for personal and noncommercial use; selling or commercial use is prohibited without separate written permission. See [CHANGELOG.md](CHANGELOG.md) for full release history.

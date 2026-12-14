@@ -3,7 +3,7 @@ name = "velox-desktop"
 version = "0.5.4"
 edition = "2024"
 description = "Modern Tauri v2 desktop control center for Velox Overlay"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
