@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 320" width="1160" height="320" role="img" aria-label="Velox Overlay Live Scenarios: Scroll-Locked Web, Fullscreen Games and Movies, Manga Bubbles">
   <rect width="1160" height="320" rx="18" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
   <text x="28" y="36" fill="#F8FAFC" font-family="'Segoe UI Variable', 'Segoe UI', sans-serif" font-size="16" font-weight="700">Real-World Overlay Modes in Action</text>
-  <text x="28" y="55" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="12">One native DirectComposition engine adapts seamlessly across scrolling pages, fullscreen games/movies, and narrow manga bubbles.</text>
+  <text x="28" y="55" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="12">One native DirectComposition engine adapts seamlessly across scrolling pages, borderless games/movies, and narrow manga bubbles.</text>
 
   <!-- Scenario 1: Scroll-Locked Web & Docs -->
   <g transform="translate(28, 76)">
@@ -9,16 +9,16 @@
     <rect width="352" height="34" rx="14" fill="#0F172A"/>
     <rect y="20" width="352" height="14" fill="#0F172A"/>
     <circle cx="18" cy="17" r="4.5" fill="#3B82F6"/>
-    <text x="32" y="21" fill="#E2E8F0" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">1. Web &amp; Docs (144 Hz Scroll Lock)</text>
+    <text x="32" y="21" fill="#E2E8F0" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">1. Web &amp; Docs (≤1-Frame Scroll Lock)</text>
 
     <rect x="16" y="48" width="320" height="150" rx="10" fill="#F8FAFC"/>
-    <text x="28" y="72" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600">DOCS.EXAMPLE.DEV</text>
+    <text x="28" y="72" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600">DOCS.EXAMPLE.ORG • DE → EN</text>
     <rect x="28" y="84" width="296" height="44" rx="6" fill="#F1F5F9" stroke="#CBD5E1"/>
-    <text x="38" y="102" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">Donanım hızlandırmalı çeviri, kaydırma</text>
-    <text x="38" y="119" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">sırasında metne 144 Hz kilitli kalır.</text>
-    <rect x="28" y="140" width="212" height="24" rx="6" fill="#EFF6FF" stroke="#BFDBFE"/>
-    <text x="38" y="156" fill="#1D4ED8" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600">HLSL BG Match + WCAG 4.5:1</text>
-    <text x="28" y="184" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="10.5">0.0% idle GPU • &lt; 0.01 ms scroll-back cache</text>
+    <text x="38" y="102" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">Hardware-shifted overlays stay locked</text>
+    <text x="38" y="119" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">at 1px accuracy across 60–240+ Hz.</text>
+    <rect x="28" y="140" width="246" height="24" rx="6" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="38" y="156" fill="#1D4ED8" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600">Hysteresis Lock + DComp Clip</text>
+    <text x="28" y="184" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="10.5">0.0% idle GPU • &lt; 0.01 ms L1 scroll-back</text>
   </g>
 
   <!-- Scenario 2: Fullscreen Games & Movies + WASAPI Audio -->
@@ -36,8 +36,8 @@
     <text x="97" y="73" text-anchor="middle" fill="#A7F3D0" font-family="'Segoe UI', sans-serif" font-size="10.5" font-weight="700">HWND_TOPMOST • 200ms</text>
     <!-- Cinema Subtitle Pill -->
     <rect x="28" y="138" width="296" height="48" rx="8" fill="#090D16" fill-opacity="0.95" stroke="#475569"/>
-    <text x="176" y="159" text-anchor="middle" fill="#F8FAFC" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">Bekle! Gün doğmadan önce tahliye</text>
-    <text x="176" y="176" text-anchor="middle" fill="#F8FAFC" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">noktasına ulaşmamız gerekiyor.</text>
+    <text x="176" y="159" text-anchor="middle" fill="#F8FAFC" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">Hold on! We need to reach the</text>
+    <text x="176" y="176" text-anchor="middle" fill="#F8FAFC" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600">extraction point before sunrise.</text>
   </g>
 
   <!-- Scenario 3: Manga & Webtoon Overflow-Free Bubbles -->
@@ -51,10 +51,10 @@
     <rect x="16" y="48" width="320" height="150" rx="10" fill="#111827"/>
     <!-- Panel frame -->
     <rect x="28" y="60" width="128" height="126" rx="6" fill="#FFFFFF" stroke="#0F172A" stroke-width="2"/>
-    <text x="92" y="88" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">Işık zerresi sessizlik</text>
-    <text x="92" y="106" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">içinde yükseldi ve</text>
-    <text x="92" y="124" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">karanlık girdabı</text>
-    <text x="92" y="142" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">delip geçti!</text>
+    <text x="92" y="88" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">A spark of light</text>
+    <text x="92" y="106" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">rose through the</text>
+    <text x="92" y="124" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">silence and pierced</text>
+    <text x="92" y="142" text-anchor="middle" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">the dark vortex!</text>
     <text x="92" y="172" text-anchor="middle" fill="#2563EB" font-family="'Segoe UI', sans-serif" font-size="10" font-weight="700">fits=true (0 clipping)</text>
 
     <rect x="172" y="60" width="152" height="126" rx="8" fill="#1E293B" stroke="#475569"/>
