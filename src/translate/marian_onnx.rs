@@ -615,9 +615,14 @@ impl MarianOnnxTranslator {
                     .map_err(|e| TranslateError::Ort(e.to_string()))?
                     .into(),
             ));
-            for l in 0..self.decoder_layers {
+            for key in self
+                .bergamot_names
+                .past_keys
+                .iter()
+                .take(self.decoder_layers)
+            {
                 feed.push((
-                    Cow::Borrowed(self.bergamot_names.past_keys[l].as_str()),
+                    Cow::Borrowed(key.as_str()),
                     TensorRef::from_array_view(empty_ssru.view())
                         .map_err(|e| TranslateError::Ort(e.to_string()))?
                         .into(),
