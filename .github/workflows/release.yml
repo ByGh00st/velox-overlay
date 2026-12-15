@@ -129,19 +129,18 @@ jobs:
           } else {
             $section = "Release ${{ steps.meta.outputs.tag }} — see [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for full details."
           }
-          $notesBody = @"
-$section
-
----
-
-### Downloads & Verification
-- **Windows Installer (Recommended):** `Velox-Overlay_${tagVersion}_x64-setup.exe` (NSIS) or `Velox-Overlay_${tagVersion}_x64_en-US.msi` (MSI)
-- **Portable Desktop Control Center:** `velox-desktop-windows-x64.exe`
-- **Portable CLI / Tray Overlay:** `velox-overlay-cli-windows-x64.exe`
-- **Complete Portable Bundle (with OCR helper scripts):** `velox-overlay-windows-x64.zip`
-- **Integrity:** Verify all downloads against `SHA256SUMS.txt`.
-"@
-          $notesBody | Out-File -FilePath release-notes.md -Encoding utf8
+          $footerLines = @(
+            '',
+            '---',
+            '',
+            '### Downloads & Verification',
+            ('- **Windows Installer (Recommended):** `Velox-Overlay_' + $tagVersion + '_x64-setup.exe` (NSIS) or `Velox-Overlay_' + $tagVersion + '_x64_en-US.msi` (MSI)'),
+            '- **Portable Desktop Control Center:** `velox-desktop-windows-x64.exe`',
+            '- **Portable CLI / Tray Overlay:** `velox-overlay-cli-windows-x64.exe`',
+            '- **Complete Portable Bundle (with OCR helper scripts):** `velox-overlay-windows-x64.zip`',
+            '- **Integrity:** Verify all downloads against `SHA256SUMS.txt`.'
+          )
+          ($section + "`n" + ($footerLines -join "`n")) | Out-File -FilePath release-notes.md -Encoding utf8
           Get-ChildItem dist-release | Format-Table Name, Length -AutoSize
 
       - name: Publish GitHub Release
