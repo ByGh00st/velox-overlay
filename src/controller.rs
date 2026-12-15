@@ -21,8 +21,12 @@ use crate::ocr::winrt::WinRtOcrBackend;
 use crate::overlay::region_selector::select_screen_region;
 use crate::translate::Translator;
 use crate::translate::byok::{ByokKeyStatus, ByokSecretStore, ContextAwareByokTranslator};
-use crate::translate::downloader::{ModelPaths, ensure_en_tr_model};
-use crate::translate::marian_onnx::{MarianOnnxTranslator, current_working_set_mb};
+use crate::translate::downloader::{
+    DownloadProgressEvent, ModelFormat, OfflinePairInfo, OfflineRoute, delete_firefox_pair_model,
+    ensure_en_tr_model, ensure_firefox_pair_model, find_firefox_pair, is_firefox_pair_installed,
+    is_offline_route_ready, list_firefox_pair_statuses, models_root_dir, resolve_offline_route,
+};
+use crate::translate::marian_onnx::{MultiPairOfflineTranslator, current_working_set_mb};
 use crate::translate::ultra_lite::UltraLiteTranslator;
 use crate::types::{RectF, TelemetryCounters};
 
@@ -45,6 +49,9 @@ pub struct EngineStatusDto {
     pub active_engine: String,
     pub offline_model_ready: bool,
     pub offline_pair_supported: bool,
+    pub offline_route_kind: String,
+    pub offline_route_label: String,
+    pub offline_missing_pairs: Vec<String>,
     pub paddle_ocr_ready: bool,
     pub paddle_ocr_pack: String,
     pub manga_ocr_ready: bool,
@@ -82,7 +89,8 @@ pub struct OverlayController {
     last_error: Arc<RwLock<Option<String>>>,
     engine_thread: Mutex<Option<JoinHandle<()>>>,
     model_download_lock: Mutex<()>,
-    preview_offline_cache: Mutex<Option<Arc<MarianOnnxTranslator>>>,
+    /// Bounded preview cache holding at most 1 active route (max 1 pair for Direct, 2 for Pivot).
+    preview_offline_cache: Mutex<Option<(String, Arc<MultiPairOfflineTranslator>)>>,
 }
 
 impl OverlayController {
@@ -148,7 +156,7 @@ impl OverlayController {
         self.audio_caption_mode
             .store(next.audio_caption_mode, Ordering::Release);
         *self.config.write() = next.clone();
-        if let Some(prev) = self.preview_offline_cache.lock().take() {
+        if let Some((_, prev)) = self.preview_offline_cache.lock().take() {
             prev.unload_now();
         }
 
@@ -175,7 +183,7 @@ impl OverlayController {
 
         // Reclaim any cached preview ONNX sessions before starting the live overlay so we
         // never hold duplicate encoder/decoder sessions in RAM simultaneously.
-        if let Some(prev_preview) = self.preview_offline_cache.lock().take() {
+        if let Some((_, prev_preview)) = self.preview_offline_cache.lock().take() {
             prev_preview.unload_now();
         }
 
@@ -268,8 +276,59 @@ impl OverlayController {
     pub fn status(&self) -> EngineStatusDto {
         let cfg = self.config.read().clone();
         let snap = self.telemetry.snapshot();
-        let offline_ready = ModelPaths::from_dir(&cfg.model_dir).all_present();
+        let route = resolve_offline_route(&cfg.source_lang, &cfg.target_lang);
         let offline_pair = is_offline_pair_supported(&cfg.source_lang, &cfg.target_lang);
+        let offline_ready =
+            is_offline_route_ready(&cfg.model_dir, &cfg.source_lang, &cfg.target_lang);
+        let root = models_root_dir(&cfg.model_dir);
+        let (offline_route_kind, offline_route_label, offline_missing_pairs) = match &route {
+            OfflineRoute::Direct { pair } => {
+                let mut parts = pair.split('-');
+                let s = parts.next().unwrap_or("en");
+                let d = parts.next().unwrap_or("tr");
+                let missing = if offline_ready {
+                    Vec::new()
+                } else {
+                    vec![pair.clone()]
+                };
+                let prefix = match find_firefox_pair(pair).map(|p| p.format) {
+                    Some(ModelFormat::OpusMtInt8) => "Opus-MT INT8",
+                    _ => "Firefox INT8",
+                };
+                ("direct".to_string(), format!("{prefix} ({s} → {d})"), missing)
+            }
+            OfflineRoute::Pivot { hop1, hop2 } => {
+                let s = hop1.split('-').next().unwrap_or(&cfg.source_lang);
+                let d = hop2.split('-').nth(1).unwrap_or(&cfg.target_lang);
+                let mut missing = Vec::new();
+                if !is_firefox_pair_installed(&root, hop1) {
+                    missing.push(hop1.clone());
+                }
+                if !is_firefox_pair_installed(&root, hop2) {
+                    missing.push(hop2.clone());
+                }
+                let both_firefox = find_firefox_pair(hop1).is_some_and(|p| {
+                    p.format == ModelFormat::FirefoxBergamotInt8
+                }) && find_firefox_pair(hop2).is_some_and(|p| {
+                    p.format == ModelFormat::FirefoxBergamotInt8
+                });
+                let prefix = if both_firefox {
+                    "Firefox INT8 Pivot"
+                } else {
+                    "Local INT8 Pivot"
+                };
+                (
+                    "pivot".to_string(),
+                    format!("{prefix} ({s} → en → {d})"),
+                    missing,
+                )
+            }
+            OfflineRoute::Unsupported => (
+                "unsupported".to_string(),
+                "Online Fallback".to_string(),
+                Vec::new(),
+            ),
+        };
         let paddle_pack = paddle_pack_for_lang(&cfg.source_lang);
         let paddle_ready = PaddlePackPaths::for_pack(&cfg.ocr_model_dir, paddle_pack).is_ready();
         let manga_ready = MangaOcrPaths::from_dir(&cfg.ocr_model_dir).is_ready();
@@ -296,6 +355,9 @@ impl OverlayController {
             active_engine: self.active_engine.read().clone(),
             offline_model_ready: offline_ready,
             offline_pair_supported: offline_pair,
+            offline_route_kind,
+            offline_route_label,
+            offline_missing_pairs,
             paddle_ocr_ready: paddle_ready,
             paddle_ocr_pack: paddle_pack.to_string(),
             manga_ocr_ready: manga_ready,
@@ -320,24 +382,43 @@ impl OverlayController {
         let t0 = Instant::now();
         let (translated, engine) = match cfg.translator_mode {
             TranslatorMode::Offline => {
-                if !is_offline_pair_supported(src, dst) {
-                    // Non-local pair: gracefully fall back to UltraLite so translation still works.
+                let route = resolve_offline_route(src, dst);
+                let ready = is_offline_route_ready(&cfg.model_dir, src, dst);
+                if !route.is_supported() || !ready {
                     let lite = UltraLiteTranslator::new(src, dst);
                     let out = lite.translate_one(text)?;
-                    (out, format!("{} (yerel çift dışı yedek)", lite.model_name()))
+                    let suffix = if route.is_supported() {
+                        "offline pack available"
+                    } else {
+                        "online fallback"
+                    };
+                    (out, format!("{} ({suffix})", lite.model_name()))
                 } else {
+                    let cache_key = format!(
+                        "{}->{}:{}",
+                        src.to_ascii_lowercase(),
+                        dst.to_ascii_lowercase(),
+                        cfg.model_dir.display()
+                    );
                     let local = {
                         let mut guard = self.preview_offline_cache.lock();
-                        if let Some(existing) = guard.as_ref() {
+                        if let Some((k, existing)) = guard.as_ref()
+                            && k == &cache_key
+                        {
                             Arc::clone(existing)
                         } else {
-                            let loaded = Arc::new(MarianOnnxTranslator::load(
+                            if let Some((_, old)) = guard.take() {
+                                old.unload_now();
+                            }
+                            let loaded = Arc::new(MultiPairOfflineTranslator::load_for_pair(
                                 &cfg.model_dir,
-                                cfg.auto_download_model,
+                                src,
+                                dst,
+                                false,
                                 cfg.nmt_intra_threads,
                                 cfg.max_decode_tokens,
                             )?);
-                            *guard = Some(Arc::clone(&loaded));
+                            *guard = Some((cache_key, Arc::clone(&loaded)));
                             loaded
                         }
                     };
@@ -377,16 +458,101 @@ impl OverlayController {
         })
     }
 
-    pub fn download_offline_model(&self) -> Result<String, AppError> {
+    pub fn list_offline_pairs(&self) -> Vec<OfflinePairInfo> {
+        let cfg = self.config.read().clone();
+        list_firefox_pair_statuses(&cfg.model_dir)
+    }
+
+    pub fn download_offline_pair(
+        &self,
+        pair_id: &str,
+        on_progress: Option<&(dyn Fn(DownloadProgressEvent) + Send + Sync)>,
+    ) -> Result<OfflinePairInfo, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
-        let paths = ensure_en_tr_model(&cfg.model_dir, true)?;
-        Ok(paths
-            .encoder
-            .parent()
-            .unwrap_or(&cfg.model_dir)
-            .display()
-            .to_string())
+        ensure_firefox_pair_model(&cfg.model_dir, pair_id, true, on_progress)?;
+        if let Some((_, prev)) = self.preview_offline_cache.lock().take() {
+            prev.unload_now();
+        }
+        // If the overlay is currently running on online fallback for this newly installed pair,
+        // restart seamlessly so it immediately upgrades to 100% local INT8 inference.
+        let was_running = self.running.load(Ordering::Acquire);
+        let was_visible = self.visible.load(Ordering::Acquire);
+        let was_paused = self.paused.load(Ordering::Acquire);
+        if was_running
+            && cfg.translator_mode == TranslatorMode::Offline
+            && is_offline_route_ready(&cfg.model_dir, &cfg.source_lang, &cfg.target_lang)
+        {
+            self.stop();
+            let _ = self.start_with_state(was_visible, was_paused);
+        }
+        list_firefox_pair_statuses(&cfg.model_dir)
+            .into_iter()
+            .find(|p| p.pair_id.eq_ignore_ascii_case(pair_id))
+            .ok_or_else(|| AppError::Config(format!("unknown offline pair: {pair_id}")))
+    }
+
+    pub fn download_active_offline_route(
+        &self,
+        on_progress: Option<&(dyn Fn(DownloadProgressEvent) + Send + Sync)>,
+    ) -> Result<Vec<String>, AppError> {
+        let _download_guard = self.model_download_lock.lock();
+        let cfg = self.config.read().clone();
+        let route = resolve_offline_route(&cfg.source_lang, &cfg.target_lang);
+        let required: Vec<String> = route
+            .required_pairs()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        if required.is_empty() {
+            ensure_en_tr_model(&cfg.model_dir, true)?;
+            return Ok(vec!["en-tr".to_string()]);
+        }
+        for pair_id in &required {
+            ensure_firefox_pair_model(&cfg.model_dir, pair_id, true, on_progress)?;
+        }
+        if let Some((_, prev)) = self.preview_offline_cache.lock().take() {
+            prev.unload_now();
+        }
+        let was_running = self.running.load(Ordering::Acquire);
+        let was_visible = self.visible.load(Ordering::Acquire);
+        let was_paused = self.paused.load(Ordering::Acquire);
+        if was_running && cfg.translator_mode == TranslatorMode::Offline {
+            self.stop();
+            let _ = self.start_with_state(was_visible, was_paused);
+        }
+        Ok(required)
+    }
+
+    pub fn delete_offline_pair(&self, pair_id: &str) -> Result<bool, AppError> {
+        let _download_guard = self.model_download_lock.lock();
+        let cfg = self.config.read().clone();
+        if let Some((_, prev)) = self.preview_offline_cache.lock().take() {
+            prev.unload_now();
+        }
+        let was_running = self.running.load(Ordering::Acquire);
+        let was_visible = self.visible.load(Ordering::Acquire);
+        let was_paused = self.paused.load(Ordering::Acquire);
+        let route = resolve_offline_route(&cfg.source_lang, &cfg.target_lang);
+        let active_uses_pair = was_running
+            && cfg.translator_mode == TranslatorMode::Offline
+            && route
+                .required_pairs()
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(pair_id));
+        if active_uses_pair {
+            self.stop();
+        }
+        let deleted = delete_firefox_pair_model(&cfg.model_dir, pair_id)?;
+        if active_uses_pair {
+            let _ = self.start_with_state(was_visible, was_paused);
+        }
+        Ok(deleted)
+    }
+
+    pub fn download_offline_model(&self) -> Result<String, AppError> {
+        let downloaded = self.download_active_offline_route(None)?;
+        Ok(downloaded.join(", "))
     }
 
     pub fn download_paddle_ocr_pack(&self) -> Result<String, AppError> {

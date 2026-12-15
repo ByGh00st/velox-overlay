@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder};
 use tracing_subscriber::EnvFilter;
 
 use velox_overlay::capture::monitors::MonitorDescriptor;
@@ -18,6 +18,7 @@ use velox_overlay::lang::{
 };
 use velox_overlay::ocr::winrt::{InstalledOcrLanguage, list_installed_ocr_languages};
 use velox_overlay::translate::byok::ByokKeyStatus;
+use velox_overlay::translate::downloader::{DownloadProgressEvent, OfflinePairInfo};
 
 #[derive(Debug, Clone, Serialize)]
 struct LanguageCatalogEntry {
@@ -184,13 +185,58 @@ async fn translate_preview(
 }
 
 #[tauri::command]
-async fn download_offline_model(state: State<'_, ManagedController>) -> Result<String, String> {
+async fn download_offline_model(
+    app: AppHandle,
+    state: State<'_, ManagedController>,
+) -> Result<String, String> {
     let ctrl = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        ctrl.download_offline_model().map_err(|e| e.to_string())
+        let emitter = move |ev: DownloadProgressEvent| {
+            let _ = app.emit("offline-pack-progress", &ev);
+        };
+        ctrl.download_active_offline_route(Some(&emitter))
+            .map(|pairs| pairs.join(", "))
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("download worker join error: {e}"))?
+}
+
+#[tauri::command]
+fn list_offline_pairs(state: State<'_, ManagedController>) -> Vec<OfflinePairInfo> {
+    state.0.list_offline_pairs()
+}
+
+#[tauri::command]
+async fn download_offline_pair(
+    app: AppHandle,
+    state: State<'_, ManagedController>,
+    pair_id: String,
+) -> Result<OfflinePairInfo, String> {
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let emitter = move |ev: DownloadProgressEvent| {
+            let _ = app.emit("offline-pack-progress", &ev);
+        };
+        ctrl.download_offline_pair(&pair_id, Some(&emitter))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("offline pair download join error: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_offline_pair(
+    state: State<'_, ManagedController>,
+    pair_id: String,
+) -> Result<bool, String> {
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.delete_offline_pair(&pair_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("offline pair delete join error: {e}"))?
 }
 
 #[tauri::command]
@@ -500,6 +546,9 @@ fn main() {
             get_languages,
             translate_preview,
             download_offline_model,
+            list_offline_pairs,
+            download_offline_pair,
+            delete_offline_pair,
             setup_local_english_to_turkish,
             download_paddle_ocr,
             install_language_pack,
@@ -526,6 +575,8 @@ fn main() {
             && ctrl_run.status().running
         {
             api.prevent_exit();
+            ctrl_run.set_excluded_host_hwnd(0);
+            velox_overlay::translate::marian_onnx::trim_process_working_set();
         }
     });
 }

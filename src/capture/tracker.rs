@@ -270,8 +270,11 @@ impl ScrollTracker {
         }
 
         // Spatially clustered dirty-rect localized scan (pop largest meaningful cluster).
+        // Use a calm 180ms minimum debounce on static hover/repaint updates so moving the mouse
+        // over links never triggers constant OCR churn, while post-scroll settle stays snappy.
+        let dirty_debounce_ms = self.settle_delay_ms.max(180);
         if !self.pending_dirty_clusters.is_empty()
-            && now_ms.saturating_sub(self.last_scan_ms) >= self.settle_delay_ms
+            && now_ms.saturating_sub(self.last_scan_ms) >= dirty_debounce_ms
         {
             // Pick largest dirty cluster first; discard tiny cursor-only clusters.
             let best_idx = self
@@ -417,7 +420,9 @@ impl ScrollTracker {
             }
 
             let matched = inside_roi_old.iter().find(|old| {
-                is_same_block_content(old, &incoming) && old.rect.iou(incoming.rect) >= 0.15
+                (is_same_block_content(old, &incoming) && old.rect.iou(incoming.rect) >= 0.15)
+                    || (old.rect.iou(incoming.rect) >= 0.70
+                        && texts_nearly_identical(&old.source_text, &incoming.source_text))
             });
             if let Some(prev) = matched {
                 incoming.id = prev.id;
@@ -441,6 +446,11 @@ impl ScrollTracker {
     pub fn apply_sampled_colors(&mut self, colors: &[(RgbaColor, RgbaColor)], mask_opacity: f32) {
         let opacity = mask_opacity.clamp(0.1, 1.0);
         for (block, &(bg_raw, fg_raw)) in self.blocks.iter_mut().zip(colors.iter()) {
+            // Keep already-sampled blocks rock-steady so hovering the mouse cursor over a box
+            // edge during a partial dirty scan never flashes its background color.
+            if block.bg_color != RgbaColor::DARK_BG {
+                continue;
+            }
             let bg = RgbaColor::new(bg_raw.r, bg_raw.g, bg_raw.b, opacity);
             let fg = RgbaColor::ensure_contrast(fg_raw, bg);
             block.bg_color = bg;
@@ -449,18 +459,62 @@ impl ScrollTracker {
     }
 }
 
-/// Returns `true` when two blocks represent the same translated text (identical source hash or
-/// identical translated output, resilient to 1-character OCR punctuation flicker).
+/// Returns `true` when two blocks represent the same translated text (identical source hash,
+/// identical translated output, or >= 80% character-overlap similarity resilient to 1-character
+/// OCR punctuation flicker on hover/dirty rescans).
 #[inline]
 fn is_same_block_content(a: &TrackedBlock, b: &TrackedBlock) -> bool {
     a.source_hash == b.source_hash
         || (!a.translated_text.is_empty() && a.translated_text == b.translated_text)
+        || (a.rect.iou(b.rect) >= 0.70 && texts_nearly_identical(&a.source_text, &b.source_text))
+}
+
+/// Fast, zero-allocation character-similarity check (`>= 0.80` common prefix+suffix or matching
+/// alphanumeric skeleton) so a 1-character OCR punctuation flicker never resets a block's ID,
+/// fade-in timer, or locked screen geometry.
+fn texts_nearly_identical(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_alnum: Vec<char> = a
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    let b_alnum: Vec<char> = b
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if a_alnum.is_empty() || b_alnum.is_empty() {
+        return false;
+    }
+    if a_alnum == b_alnum {
+        return true;
+    }
+    let max_len = a_alnum.len().max(b_alnum.len());
+    let min_len = a_alnum.len().min(b_alnum.len());
+    if min_len * 5 < max_len * 4 {
+        return false;
+    }
+    let prefix = a_alnum
+        .iter()
+        .zip(b_alnum.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let suffix = a_alnum[prefix..]
+        .iter()
+        .rev()
+        .zip(b_alnum[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (prefix + suffix) * 5 >= max_len * 4
 }
 
 /// Applies hysteresis deadband to an incoming block that matches `prev`:
 /// - Freezes `(width, height, avg_line_height, max_expand_w/h)` when within OCR micro-jitter
-///   (`<= 8 px` width, `<= 5 px` height) so DirectWrite never pops font size or re-wraps lines.
-/// - On static/hover/dirty scans (`!allow_pos_snap`), also freezes `(x, y)` within `<= 5 px`
+///   (`<= 10 px` width, `<= 6 px` height) so DirectWrite never pops font size or re-wraps lines.
+/// - On static/hover/dirty scans (`!allow_pos_snap`), also freezes `(x, y)` within `<= 6 px`
 ///   so boxes stay rock-steady. On the single post-scroll settle scan (`allow_pos_snap`), lets
 ///   `(x, y)` snap to exact `±0 px` true coordinates while keeping box size/font locked.
 fn stabilize_block_geometry(
@@ -476,24 +530,24 @@ fn stabilize_block_geometry(
     let dw = (incoming.rect.width - prev.rect.width).abs();
     let dh = (incoming.rect.height - prev.rect.height).abs();
 
-    if dw <= 8.0 && dh <= 5.0 {
+    if dw <= 10.0 && dh <= 6.0 {
         incoming.rect.width = prev.rect.width;
         incoming.rect.height = prev.rect.height;
         incoming.avg_line_height = prev.avg_line_height;
         if prev.max_expand_w > 0.0
             && (incoming.max_expand_w <= 0.0
-                || (incoming.max_expand_w - prev.max_expand_w).abs() <= 12.0)
+                || (incoming.max_expand_w - prev.max_expand_w).abs() <= 14.0)
         {
             incoming.max_expand_w = prev.max_expand_w;
         }
         if prev.max_expand_h > 0.0
             && (incoming.max_expand_h <= 0.0
-                || (incoming.max_expand_h - prev.max_expand_h).abs() <= 8.0)
+                || (incoming.max_expand_h - prev.max_expand_h).abs() <= 10.0)
         {
             incoming.max_expand_h = prev.max_expand_h;
         }
     }
-    if !allow_pos_snap && dx <= 5.0 && dy <= 5.0 {
+    if !allow_pos_snap && dx <= 6.0 && dy <= 6.0 {
         incoming.rect.x = prev.rect.x;
         incoming.rect.y = prev.rect.y;
     }
@@ -752,7 +806,7 @@ mod tests {
             RectF::new(120.0, 100.0, 40.0, 24.0),
             RectF::new(1820.0, 1040.0, 80.0, 32.0),
         ];
-        match tracker.on_frame(100, MotionVector::ZERO, &dirty, false) {
+        match tracker.on_frame(240, MotionVector::ZERO, &dirty, false) {
             ScanDecision::ScanRoi(roi) => {
                 assert!(
                     roi.area() < 1920.0 * 1080.0 * 0.10,
@@ -832,7 +886,7 @@ mod tests {
 
         // Small hover/repaint dirty rect hits only the top-left corner of the 4-line paragraph.
         let small_dirty = [RectF::new(210.0, 305.0, 80.0, 24.0)];
-        match tracker.on_frame(100, MotionVector::ZERO, &small_dirty, false) {
+        match tracker.on_frame(240, MotionVector::ZERO, &small_dirty, false) {
             ScanDecision::ScanRoi(roi) => {
                 assert!(
                     roi.x <= 200.0

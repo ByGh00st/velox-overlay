@@ -1466,3 +1466,280 @@ fn live_gutenberg_long_text_subtitles_and_dense_scroll() {
         "Gutenberg dense-text scroll drifted: true={true_y} tracked={tracked_y:.2} drift={drift:.2}px"
     );
 }
+
+#[test]
+#[ignore = "downloads multi-pair INT8 ONNX models; run with --ignored --nocapture"]
+fn live_multi_pair_and_2hop_pivot_offline_nmt() {
+    use velox_overlay::config::AppConfig;
+    use velox_overlay::translate::Translator;
+    use velox_overlay::translate::downloader::{
+        OfflineRoute, ensure_firefox_pair_model, is_offline_route_ready, resolve_offline_route,
+    };
+    use velox_overlay::translate::marian_onnx::{
+        MultiPairOfflineTranslator, current_working_set_mb,
+    };
+
+    let cfg = AppConfig::default();
+    let threads = cfg.nmt_intra_threads;
+
+    // 1. Existing `en -> tr` 12-block speed & low active RAM verification.
+    let en_tr = MultiPairOfflineTranslator::load_for_pair(
+        &cfg.model_dir,
+        "en",
+        "tr",
+        true,
+        threads,
+        128,
+    )
+    .expect("en-tr pack load failed");
+    en_tr.warmup();
+    let twelve_blocks: Vec<String> = vec![
+        "Settings".into(),
+        "Download complete".into(),
+        "Scroll down to continue reading this document.".into(),
+        "The weather is cold today.".into(),
+        "Press Start to enable real-time screen translation.".into(),
+        "Open the configuration file in your editor.".into(),
+        "Hardware acceleration is enabled on this display.".into(),
+        "Please wait while the model finishes loading.".into(),
+        "Check your network connection and try again.".into(),
+        "New updates are ready to install.".into(),
+        "Save changes before closing the window.".into(),
+        "Thank you for testing Velox Overlay.".into(),
+    ];
+    let t_entr = Instant::now();
+    let en_tr_out = en_tr.translate_batch(&twelve_blocks).expect("en->tr batch failed");
+    let entr_ms = t_entr.elapsed().as_millis();
+    let entr_ram = current_working_set_mb();
+    assert_eq!(en_tr_out.len(), 12);
+    assert!(en_tr_out.iter().all(|s| !s.trim().is_empty()));
+    assert_eq!(en_tr.active_pair_count(), 1);
+    eprintln!(
+        "[MULTI-PAIR 1] {} | 12 blocks in {}ms | RAM={:.1} MB | sample='{}'",
+        en_tr.model_name(),
+        entr_ms,
+        entr_ram,
+        en_tr_out[2]
+    );
+    en_tr.unload_now();
+
+    // 2. Download & verify two newly added direct pairs (`de -> en` and `en -> es`) with pinned SHA-256.
+    ensure_firefox_pair_model(&cfg.model_dir, "de-en", true, None)
+        .expect("de-en SHA-256 verified download failed");
+    ensure_firefox_pair_model(&cfg.model_dir, "en-es", true, None)
+        .expect("en-es SHA-256 verified download failed");
+    assert!(is_offline_route_ready(&cfg.model_dir, "de", "en"));
+    assert!(is_offline_route_ready(&cfg.model_dir, "en", "es"));
+
+    let de_en = MultiPairOfflineTranslator::load_for_pair(
+        &cfg.model_dir,
+        "de",
+        "en",
+        false,
+        threads,
+        128,
+    )
+    .expect("de-en load failed");
+    let de_tr = de_en
+        .translate_one("Bitte speichern Sie Ihre Einstellungen vor dem Schließen.")
+        .expect("de->en translate failed");
+    let de_ram = current_working_set_mb();
+    eprintln!(
+        "[MULTI-PAIR 2A] {} | RAM={:.1} MB | out='{}'",
+        de_en.model_name(),
+        de_ram,
+        de_tr
+    );
+    let de_low = de_tr.to_ascii_lowercase();
+    assert!(
+        de_low.contains("save") || de_low.contains("settings") || de_low.contains("close"),
+        "unexpected de->en translation: '{de_tr}'"
+    );
+    de_en.unload_now();
+
+    let en_es = MultiPairOfflineTranslator::load_for_pair(
+        &cfg.model_dir,
+        "en",
+        "es",
+        false,
+        threads,
+        128,
+    )
+    .expect("en-es load failed");
+    let es_tr = en_es
+        .translate_one("Scroll down to continue reading this document.")
+        .expect("en->es translate failed");
+    let es_ram = current_working_set_mb();
+    eprintln!(
+        "[MULTI-PAIR 2B] {} | RAM={:.1} MB | out='{}'",
+        en_es.model_name(),
+        es_ram,
+        es_tr
+    );
+    let es_low = es_tr.to_lowercase();
+    assert!(
+        es_low.contains("documento") || es_low.contains("leyendo") || es_low.contains("continuar"),
+        "unexpected en->es translation: '{es_tr}'"
+    );
+    en_es.unload_now();
+
+    // 3. Verify 2-hop automatic English pivot (`de -> en -> tr`) 100% offline with bounded RAM (<= 2 pairs).
+    assert_eq!(
+        resolve_offline_route("de", "tr"),
+        OfflineRoute::Pivot {
+            hop1: "de-en".to_string(),
+            hop2: "en-tr".to_string(),
+        }
+    );
+    assert!(is_offline_route_ready(&cfg.model_dir, "de", "tr"));
+    let de_tr_pivot = MultiPairOfflineTranslator::load_for_pair(
+        &cfg.model_dir,
+        "de",
+        "tr",
+        false,
+        threads,
+        128,
+    )
+    .expect("de->en->tr pivot load failed");
+    let t_piv = Instant::now();
+    let piv_batch = de_tr_pivot
+        .translate_batch(&[
+            "Guten Morgen, wie geht es dir heute?".to_string(),
+            "Bitte speichern Sie Ihre Einstellungen vor dem Schließen.".to_string(),
+        ])
+        .expect("de->en->tr pivot batch failed");
+    let piv_ms = t_piv.elapsed().as_millis();
+    let piv_ram = current_working_set_mb();
+    assert_eq!(de_tr_pivot.active_pair_count(), 2);
+    eprintln!(
+        "[MULTI-PAIR 3 PIVOT] {} | 2 blocks in {}ms | RAM={:.1} MB | out={:?}",
+        de_tr_pivot.model_name(),
+        piv_ms,
+        piv_ram,
+        piv_batch
+    );
+    assert!(
+        piv_batch.iter().all(|s| !s.trim().is_empty()),
+        "pivot produced empty translation: {piv_batch:?}"
+    );
+    let p0 = piv_batch[0].to_lowercase();
+    let p1 = piv_batch[1].to_lowercase();
+    assert!(
+        p0.contains("günaydın") || p0.contains("nasıl") || p0.contains("bugün"),
+        "unexpected de->en->tr[0]: '{}'",
+        piv_batch[0]
+    );
+    assert!(
+        p1.contains("ayar") || p1.contains("kayde") || p1.contains("kapat"),
+        "unexpected de->en->tr[1]: '{}'",
+        piv_batch[1]
+    );
+    de_tr_pivot.unload_now();
+    assert_eq!(de_tr_pivot.active_pair_count(), 0);
+}
+
+#[test]
+#[ignore = "downloads Xenova Opus-MT INT8 tr-en & ja-en packs (~106 MB each); run with --ignored --nocapture"]
+fn live_opus_int8_and_mixed_ja_tr_pivot() {
+    use velox_overlay::config::AppConfig;
+    use velox_overlay::translate::Translator;
+    use velox_overlay::translate::downloader::{
+        OfflineRoute, ensure_firefox_pair_model, is_offline_route_ready, resolve_offline_route,
+    };
+    use velox_overlay::translate::marian_onnx::{
+        MultiPairOfflineTranslator, current_working_set_mb,
+    };
+
+    let cfg = AppConfig::default();
+    let threads = cfg.nmt_intra_threads;
+
+    // 1. Direct Opus-MT INT8 (`tr -> en`) with pinned SHA-256 verification.
+    ensure_firefox_pair_model(&cfg.model_dir, "tr-en", true, None)
+        .expect("tr-en SHA-256 verified download failed");
+    assert!(is_offline_route_ready(&cfg.model_dir, "tr", "en"));
+
+    let tr_en = MultiPairOfflineTranslator::load_for_pair(
+        &cfg.model_dir,
+        "tr",
+        "en",
+        false,
+        threads,
+        128,
+    )
+    .expect("tr-en load failed");
+    let t0 = Instant::now();
+    let en_out = tr_en
+        .translate_one("Lütfen pencereyi kapatmadan önce değişiklikleri kaydedin.")
+        .expect("tr->en translate failed");
+    let tr_ms = t0.elapsed().as_millis();
+    let tr_ram = current_working_set_mb();
+    eprintln!(
+        "[OPUS-INT8 1] {} | {}ms | RAM={:.1} MB | out='{}'",
+        tr_en.model_name(),
+        tr_ms,
+        tr_ram,
+        en_out
+    );
+    let en_low = en_out.to_ascii_lowercase();
+    assert!(
+        en_low.contains("save") || en_low.contains("change") || en_low.contains("close"),
+        "unexpected tr->en translation: '{en_out}'"
+    );
+    tr_en.unload_now();
+
+    // 2. Mixed 2-hop pivot (`ja -> en -> tr`): Opus-MT INT8 (`ja-en`) + Firefox INT8 (`en-tr`).
+    assert_eq!(
+        resolve_offline_route("ja", "tr"),
+        OfflineRoute::Pivot {
+            hop1: "ja-en".to_string(),
+            hop2: "en-tr".to_string(),
+        }
+    );
+    ensure_firefox_pair_model(&cfg.model_dir, "ja-en", true, None)
+        .expect("ja-en SHA-256 verified download failed");
+    ensure_firefox_pair_model(&cfg.model_dir, "en-tr", true, None)
+        .expect("en-tr pack missing");
+    assert!(is_offline_route_ready(&cfg.model_dir, "ja", "tr"));
+
+    let ja_tr = MultiPairOfflineTranslator::load_for_pair(
+        &cfg.model_dir,
+        "ja",
+        "tr",
+        false,
+        threads,
+        128,
+    )
+    .expect("ja->en->tr pivot load failed");
+    let t1 = Instant::now();
+    let ja_out = ja_tr
+        .translate_batch(&[
+            "おはようございます、今日はいい天気ですね。".to_string(),
+            "設定を保存してから閉じてください。".to_string(),
+        ])
+        .expect("ja->en->tr pivot translate failed");
+    let ja_ms = t1.elapsed().as_millis();
+    let ja_ram = current_working_set_mb();
+    assert_eq!(ja_tr.active_pair_count(), 2);
+    eprintln!(
+        "[MIXED PIVOT JA->EN->TR] {} | 2 blocks in {}ms | RAM={:.1} MB | out={:?}",
+        ja_tr.model_name(),
+        ja_ms,
+        ja_ram,
+        ja_out
+    );
+    assert!(ja_out.iter().all(|s| !s.trim().is_empty()));
+    let j0 = ja_out[0].to_lowercase();
+    let j1 = ja_out[1].to_lowercase();
+    assert!(
+        j0.contains("günaydın") || j0.contains("hava") || j0.contains("bugün") || j0.contains("güzel"),
+        "unexpected ja->en->tr[0]: '{}'",
+        ja_out[0]
+    );
+    assert!(
+        j1.contains("ayar") || j1.contains("kayde") || j1.contains("kapat"),
+        "unexpected ja->en->tr[1]: '{}'",
+        ja_out[1]
+    );
+    ja_tr.unload_now();
+    assert_eq!(ja_tr.active_pair_count(), 0);
+}

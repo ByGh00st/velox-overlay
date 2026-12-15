@@ -82,6 +82,7 @@ export interface AppConfig {
   idle_unload_secs: number;
   enable_gpu_optical_flow: boolean;
   low_impact_scheduling: boolean;
+  visible_in_capture: boolean;
   min_font_size: number;
   max_font_size: number;
   mask_opacity: number;
@@ -112,6 +113,9 @@ export interface EngineStatus {
   active_engine: string;
   offline_model_ready: boolean;
   offline_pair_supported: boolean;
+  offline_route_kind: "direct" | "pivot" | "unsupported" | string;
+  offline_route_label: string;
+  offline_missing_pairs: string[];
   paddle_ocr_ready: boolean;
   paddle_ocr_pack: string;
   manga_ocr_ready: boolean;
@@ -173,4 +177,24 @@ export interface HardwareProfile {
 export interface AutoTuneResult {
   config: AppConfig;
   profile: HardwareProfile;
+}
+
+export interface OfflinePairInfo {
+  pair_id: string;
+  src: string;
+  dst: string;
+  engine: "firefox_int8" | "opus_int8" | string;
+  approx_mb: number;
+  installed: boolean;
+  disk_bytes: number;
+}
+
+export interface DownloadProgressEvent {
+  pair_id: string;
+  file_name: string;
+  file_index: number;
+  total_files: number;
+  bytes_downloaded: number;
+  total_bytes: number;
+  percent: number;
 }

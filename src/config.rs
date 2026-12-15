@@ -137,6 +137,10 @@ pub struct AppConfig {
     pub enable_gpu_optical_flow: bool,
     /// Enable Windows EcoQoS + BELOW_NORMAL priority on background worker threads.
     pub low_impact_scheduling: bool,
+    /// When `true`, sets `WDA_NONE` so Discord screen share, OBS, and screenshots can capture
+    /// the translated overlay (briefly cloaking capture for ~1 frame during fresh OCR snapshots).
+    #[serde(default)]
+    pub visible_in_capture: bool,
     /// Minimum auto-fit font size in DIPs.
     pub min_font_size: f32,
     /// Maximum auto-fit font size in DIPs.
@@ -192,9 +196,10 @@ impl Default for AppConfig {
             cache_capacity: 4_096,
             max_decode_tokens: 128,
             nmt_intra_threads: nmt_threads,
-            idle_unload_secs: 180,
+            idle_unload_secs: 45,
             enable_gpu_optical_flow: true,
             low_impact_scheduling: false,
+            visible_in_capture: false,
             min_font_size: 9.5,
             max_font_size: 42.0,
             mask_opacity: 0.95,

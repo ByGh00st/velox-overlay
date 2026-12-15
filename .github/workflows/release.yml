@@ -119,6 +119,29 @@ jobs:
             "$h  $($_.Name)"
           }
           $hashes | Out-File -FilePath dist-release\SHA256SUMS.txt -Encoding ascii
+
+          # Extract exact release notes section for this tag from CHANGELOG.md
+          $tagVersion = ("${{ steps.meta.outputs.tag }}").TrimStart('v')
+          $changelog = Get-Content -Raw CHANGELOG.md
+          $pattern = "(?ms)^## \[$([regex]::Escape($tagVersion))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          if ($changelog -match $pattern) {
+            $section = $Matches[1].Trim()
+          } else {
+            $section = "Release ${{ steps.meta.outputs.tag }} — see [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for full details."
+          }
+          $notesBody = @"
+$section
+
+---
+
+### Downloads & Verification
+- **Windows Installer (Recommended):** `Velox-Overlay_${tagVersion}_x64-setup.exe` (NSIS) or `Velox-Overlay_${tagVersion}_x64_en-US.msi` (MSI)
+- **Portable Desktop Control Center:** `velox-desktop-windows-x64.exe`
+- **Portable CLI / Tray Overlay:** `velox-overlay-cli-windows-x64.exe`
+- **Complete Portable Bundle (with OCR helper scripts):** `velox-overlay-windows-x64.zip`
+- **Integrity:** Verify all downloads against `SHA256SUMS.txt`.
+"@
+          $notesBody | Out-File -FilePath release-notes.md -Encoding utf8
           Get-ChildItem dist-release | Format-Table Name, Length -AutoSize
 
       - name: Publish GitHub Release
@@ -126,7 +149,8 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Velox Overlay ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
           make_latest: true
           files: |
             dist-release/*

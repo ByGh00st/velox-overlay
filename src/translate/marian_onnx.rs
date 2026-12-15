@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ndarray::{Array1, Array2, Array4};
@@ -15,7 +16,10 @@ use tokenizers::pipeline::{EncodeOptions, Tokenizer};
 use crate::error::TranslateError;
 use crate::ort_env::shared_ort_environment;
 use crate::translate::Translator;
-use crate::translate::downloader::{ModelFormat, ModelPaths, ensure_en_tr_model};
+use crate::translate::downloader::{
+    ModelFormat, ModelPaths, OfflineRoute, ensure_en_tr_model, ensure_firefox_pair_model,
+    find_firefox_pair, resolve_offline_route,
+};
 
 #[derive(Debug, Deserialize)]
 struct ModelConfigJson {
@@ -91,6 +95,7 @@ impl SpmUnigramTokenizer {
             }
         }
 
+        pieces.shrink_to_fit();
         Ok(Self {
             pieces,
             byte_ids,
@@ -269,6 +274,7 @@ impl BergamotStateNames {
 pub struct MarianOnnxTranslator {
     format: ModelFormat,
     model_name: String,
+    target_lang: String,
     paths: ModelPaths,
     intra_threads: usize,
     source_tokenizer: SourceTokenizer,
@@ -299,8 +305,52 @@ impl MarianOnnxTranslator {
         let paths = ensure_en_tr_model(model_dir, allow_download)?;
         match paths.format {
             ModelFormat::FirefoxBergamotInt8 => {
-                Self::load_firefox_bergamot(paths, intra_threads, max_decode_tokens)
+                Self::load_firefox_bergamot(paths, "en", "tr", intra_threads, max_decode_tokens)
             }
+            ModelFormat::OpusMtInt8 => {
+                Self::load_opus_mt_int8(paths, "en", "tr", intra_threads, max_decode_tokens)
+            }
+            ModelFormat::LegacyOpusMtQ4 => {
+                Self::load_legacy_opus(paths, intra_threads, max_decode_tokens)
+            }
+        }
+    }
+
+    /// Loads any registered offline INT8 pair (`Firefox INT8 SSRU` or `Opus-MT INT8`) from
+    /// `<models_root>/firefox-<pair_id>-int8/` or `<models_root>/opus-<pair_id>-int8/`.
+    pub fn load_pair(
+        model_dir: &Path,
+        pair_id: &str,
+        allow_download: bool,
+        intra_threads: usize,
+        max_decode_tokens: usize,
+    ) -> Result<Self, TranslateError> {
+        let spec = find_firefox_pair(pair_id).ok_or_else(|| {
+            TranslateError::ModelMissing(format!("unsupported offline pair: {pair_id}"))
+        })?;
+        // Preserve explicit legacy `opus-mt-tc-big-en-tr` directory support for `en-tr`.
+        if spec.pair_id == "en-tr" {
+            let legacy_probe = ModelPaths::from_dir(model_dir);
+            if legacy_probe.format == ModelFormat::LegacyOpusMtQ4 && legacy_probe.all_present() {
+                return Self::load_legacy_opus(legacy_probe, intra_threads, max_decode_tokens);
+            }
+        }
+        let paths = ensure_firefox_pair_model(model_dir, spec.pair_id, allow_download, None)?;
+        match paths.format {
+            ModelFormat::FirefoxBergamotInt8 => Self::load_firefox_bergamot(
+                paths,
+                spec.src,
+                spec.dst,
+                intra_threads,
+                max_decode_tokens,
+            ),
+            ModelFormat::OpusMtInt8 => Self::load_opus_mt_int8(
+                paths,
+                spec.src,
+                spec.dst,
+                intra_threads,
+                max_decode_tokens,
+            ),
             ModelFormat::LegacyOpusMtQ4 => {
                 Self::load_legacy_opus(paths, intra_threads, max_decode_tokens)
             }
@@ -309,6 +359,8 @@ impl MarianOnnxTranslator {
 
     fn load_firefox_bergamot(
         paths: ModelPaths,
+        src_lang: &str,
+        dst_lang: &str,
         intra_threads: usize,
         max_decode_tokens: usize,
     ) -> Result<Self, TranslateError> {
@@ -320,38 +372,36 @@ impl MarianOnnxTranslator {
             .max(1);
         let head_dim = (d_model / num_heads).max(1);
 
-        let src_vocab = load_vocab_maps(&paths.vocab)?;
-        let trg_vocab = load_vocab_maps(&paths.target_vocab)?;
-
-        let eos_token_id = trg_vocab.piece_to_model_id.get("</s>").copied().unwrap_or(0);
-        let pad_token_id = trg_vocab
-            .piece_to_model_id
-            .get("<pad>")
-            .copied()
-            .unwrap_or(32000);
-        let unk_token_id = src_vocab.piece_to_model_id.get("<unk>").copied().unwrap_or(1);
+        let (src_piece_to_id, unk_token_id) = load_piece_to_id(&paths.vocab)?;
+        let (mut trg_id_to_piece, eos_token_id, pad_token_id) =
+            load_target_vocab_compact(&paths.target_vocab)?;
+        trg_id_to_piece.shrink_to_fit();
 
         let spm = SpmUnigramTokenizer::from_spm_and_vocab(
             &paths.tokenizer,
-            &src_vocab.piece_to_model_id,
+            &src_piece_to_id,
             unk_token_id,
         )?;
+        drop(src_piece_to_id);
 
         tracing::info!(
             dir = %paths.encoder.parent().unwrap_or(Path::new(".")).display(),
+            src = src_lang,
+            dst = dst_lang,
             decoder_layers,
             d_model,
             threads = intra_threads,
-            "EN->TR translator initialized (Firefox Translations / Bergamot Student INT8 SSRU)"
+            "local Firefox Translations / Bergamot Student INT8 SSRU initialized"
         );
 
         Ok(Self {
             format: ModelFormat::FirefoxBergamotInt8,
-            model_name: "firefox-translations-en-tr (ONNX INT8 SSRU)".to_string(),
+            model_name: format!("Firefox INT8 ({src_lang} → {dst_lang})"),
+            target_lang: dst_lang.to_ascii_lowercase(),
             paths,
             intra_threads,
             source_tokenizer: SourceTokenizer::SpmUnigram(Box::new(spm)),
-            model_id_to_piece: trg_vocab.model_id_to_piece,
+            model_id_to_piece: trg_id_to_piece,
             sessions: Mutex::new(None),
             decoder_layers,
             d_model,
@@ -362,6 +412,65 @@ impl MarianOnnxTranslator {
             pad_token_id,
             eos_token_id,
             decoder_start_token_id: pad_token_id,
+            max_decode_tokens,
+        })
+    }
+
+    fn load_opus_mt_int8(
+        paths: ModelPaths,
+        src_lang: &str,
+        dst_lang: &str,
+        intra_threads: usize,
+        max_decode_tokens: usize,
+    ) -> Result<Self, TranslateError> {
+        let cfg_raw = std::fs::read_to_string(&paths.config)?;
+        let cfg: ModelConfigJson = serde_json::from_str(&cfg_raw)
+            .map_err(|e| TranslateError::Tokenizer(format!("invalid config.json: {e}")))?;
+
+        let mut vocab_maps = load_vocab_maps(&paths.vocab)?;
+        let spm = SpmUnigramTokenizer::from_spm_and_vocab(
+            &paths.tokenizer,
+            &vocab_maps.piece_to_model_id,
+            vocab_maps.unk_token_id,
+        )?;
+        // Drop the temporary forward map immediately to keep resident RAM minimal.
+        drop(vocab_maps.piece_to_model_id);
+        vocab_maps.model_id_to_piece.shrink_to_fit();
+
+        let head_dim = (cfg.d_model / cfg.decoder_attention_heads.max(1)).max(1);
+        let kv_names = KvLayerNames::for_layers(cfg.decoder_layers);
+
+        tracing::info!(
+            dir = %paths.encoder.parent().unwrap_or(Path::new(".")).display(),
+            src = src_lang,
+            dst = dst_lang,
+            decoder_layers = cfg.decoder_layers,
+            d_model = cfg.d_model,
+            threads = intra_threads,
+            "local Opus-MT INT8 (batched KV-cache) initialized"
+        );
+
+        Ok(Self {
+            format: ModelFormat::OpusMtInt8,
+            model_name: format!("Opus-MT INT8 ({src_lang} → {dst_lang})"),
+            target_lang: dst_lang.to_ascii_lowercase(),
+            paths,
+            intra_threads,
+            source_tokenizer: SourceTokenizer::SpmUnigram(Box::new(spm)),
+            model_id_to_piece: vocab_maps.model_id_to_piece,
+            sessions: Mutex::new(None),
+            decoder_layers: cfg.decoder_layers,
+            d_model: cfg.d_model,
+            kv_names,
+            bergamot_names: BergamotStateNames {
+                past_keys: Vec::new(),
+                present_keys: Vec::new(),
+            },
+            num_heads: cfg.decoder_attention_heads,
+            head_dim,
+            pad_token_id: cfg.pad_token_id,
+            eos_token_id: cfg.eos_token_id,
+            decoder_start_token_id: cfg.decoder_start_token_id,
             max_decode_tokens,
         })
     }
@@ -390,6 +499,7 @@ impl MarianOnnxTranslator {
         Ok(Self {
             format: ModelFormat::LegacyOpusMtQ4,
             model_name: "opus-mt-tc-big-en-tr (ONNX INT8+Q4 Batched)".to_string(),
+            target_lang: "tr".to_string(),
             paths,
             intra_threads,
             source_tokenizer: SourceTokenizer::HfTokenizer {
@@ -466,8 +576,9 @@ impl MarianOnnxTranslator {
     fn build_low_ram_sessions(&self) -> Result<ActiveSessions, TranslateError> {
         let env = shared_ort_environment().map_err(TranslateError::Ort)?;
 
-        // Strictly disable CPU BFC arena & memory pattern so Windows working set stays
-        // compact (~90-180 MB for Firefox INT8 instead of ballooning to 1.2+ GB).
+        // Strictly disable CPU BFC arena, memory pattern, weight prepacking duplication, and
+        // thread spinning, while sharing environment allocators so Windows working set stays
+        // minimal across all hardware configurations.
         let build_one = |file: &Path| -> Result<Session, TranslateError> {
             let cpu_ep = ep::CPU::default().with_arena_allocator(false).build();
             Session::builder(env)
@@ -477,6 +588,12 @@ impl MarianOnnxTranslator {
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| TranslateError::Ort(e.to_string()))?
                 .with_memory_pattern(false)
+                .map_err(|e| TranslateError::Ort(e.to_string()))?
+                .with_config_entry("session.use_env_allocators", "1")
+                .map_err(|e| TranslateError::Ort(e.to_string()))?
+                .with_config_entry("session.disable_prepacking", "1")
+                .map_err(|e| TranslateError::Ort(e.to_string()))?
+                .with_config_entry("session.set_denormal_as_zero", "1")
                 .map_err(|e| TranslateError::Ort(e.to_string()))?
                 .with_config_entry("session.intra_op.allow_spinning", "0")
                 .map_err(|e| TranslateError::Ort(e.to_string()))?
@@ -491,10 +608,12 @@ impl MarianOnnxTranslator {
         tracing::debug!(
             format = ?self.format,
             threads = self.intra_threads,
-            "loading low-RAM ONNX encoder + merged decoder"
+            "loading ultra-low-RAM ONNX encoder + merged decoder"
         );
         let encoder = build_one(&self.paths.encoder)?;
         let decoder_merged = build_one(&self.paths.decoder_merged)?;
+        // Immediately return temporary protobuf-parsing & graph-optimization heap pages to OS.
+        trim_process_working_set();
 
         Ok(ActiveSessions {
             encoder,
@@ -1084,8 +1203,224 @@ impl MarianOnnxTranslator {
             }
         }
         flush_bytes(&mut byte_buf, &mut out);
-        out.trim().to_string()
+        postprocess_decoded_text(&out, &self.target_lang)
     }
+}
+
+/// Bounded-RAM multi-pair offline translator supporting:
+/// - **1-hop Direct** (`en -> tr`, `de -> en`, `en -> ja`, `en -> ar`, etc.): max 1 active ONNX pair.
+/// - **2-hop Automatic English Pivot** (`src -> en -> dst`, e.g. `de -> en -> tr`, `ru -> en -> tr`):
+///   max 2 active ONNX pairs (`hop1` + `hop2`), running batched hop-1 followed by batched hop-2
+///   100% locally with `enable_cpu_mem_arena(false)` and idle session unloading.
+pub struct MultiPairOfflineTranslator {
+    route: OfflineRoute,
+    model_name: String,
+    hop1: Arc<MarianOnnxTranslator>,
+    hop2: Option<Arc<MarianOnnxTranslator>>,
+}
+
+impl MultiPairOfflineTranslator {
+    pub fn load_for_pair(
+        model_dir: &Path,
+        source_lang: &str,
+        target_lang: &str,
+        allow_download: bool,
+        intra_threads: usize,
+        max_decode_tokens: usize,
+    ) -> Result<Self, TranslateError> {
+        let route = resolve_offline_route(source_lang, target_lang);
+        match &route {
+            OfflineRoute::Direct { pair } => {
+                let hop1 = Arc::new(MarianOnnxTranslator::load_pair(
+                    model_dir,
+                    pair,
+                    allow_download,
+                    intra_threads,
+                    max_decode_tokens,
+                )?);
+                let model_name = hop1.model_name().to_string();
+                Ok(Self {
+                    route,
+                    model_name,
+                    hop1,
+                    hop2: None,
+                })
+            }
+            OfflineRoute::Pivot { hop1, hop2 } => {
+                let t1 = Arc::new(MarianOnnxTranslator::load_pair(
+                    model_dir,
+                    hop1,
+                    allow_download,
+                    intra_threads,
+                    max_decode_tokens,
+                )?);
+                let t2 = Arc::new(MarianOnnxTranslator::load_pair(
+                    model_dir,
+                    hop2,
+                    allow_download,
+                    intra_threads,
+                    max_decode_tokens,
+                )?);
+                let src = hop1.split('-').next().unwrap_or(source_lang);
+                let dst = hop2.split('-').nth(1).unwrap_or(target_lang);
+                let both_firefox = t1.format() == ModelFormat::FirefoxBergamotInt8
+                    && t2.format() == ModelFormat::FirefoxBergamotInt8;
+                let model_name = if both_firefox {
+                    format!("Firefox INT8 Pivot ({src} → en → {dst})")
+                } else {
+                    format!("Local INT8 Pivot ({src} → en → {dst})")
+                };
+                Ok(Self {
+                    route,
+                    model_name,
+                    hop1: t1,
+                    hop2: Some(t2),
+                })
+            }
+            OfflineRoute::Unsupported => Err(TranslateError::ModelMissing(format!(
+                "offline INT8 route unavailable for {source_lang} -> {target_lang}"
+            ))),
+        }
+    }
+
+    pub fn route(&self) -> &OfflineRoute {
+        &self.route
+    }
+
+    pub fn active_pair_count(&self) -> usize {
+        let mut n = usize::from(self.hop1.is_loaded());
+        if let Some(ref h2) = self.hop2
+            && h2.is_loaded()
+        {
+            n += 1;
+        }
+        n
+    }
+
+    pub fn warmup(&self) {
+        self.hop1.warmup();
+        if let Some(ref h2) = self.hop2 {
+            h2.warmup();
+        }
+    }
+
+    pub fn maybe_unload_if_idle(&self, idle_limit: Duration) -> bool {
+        let u1 = self.hop1.maybe_unload_if_idle(idle_limit);
+        let u2 = self
+            .hop2
+            .as_ref()
+            .is_some_and(|h| h.maybe_unload_if_idle(idle_limit));
+        u1 || u2
+    }
+
+    pub fn unload_now(&self) {
+        self.hop1.unload_now();
+        if let Some(ref h2) = self.hop2 {
+            h2.unload_now();
+        }
+    }
+}
+
+impl Translator for MultiPairOfflineTranslator {
+    fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    fn translate_one(&self, text: &str) -> Result<String, TranslateError> {
+        let first = self.hop1.translate_one(text)?;
+        if let Some(ref hop2) = self.hop2 {
+            if first.trim().is_empty() {
+                return Ok(String::new());
+            }
+            hop2.translate_one(&first)
+        } else {
+            Ok(first)
+        }
+    }
+
+    fn translate_batch(&self, texts: &[String]) -> Result<Vec<String>, TranslateError> {
+        let first = self.hop1.translate_batch(texts)?;
+        if let Some(ref hop2) = self.hop2 {
+            hop2.translate_batch(&first)
+        } else {
+            Ok(first)
+        }
+    }
+}
+
+/// Cleans SentencePiece detokenization artifacts cleanly per target script:
+/// - For Chinese (`zh`) and Japanese (`ja`), removes spurious ASCII spaces between CJK/Kana
+///   characters and before fullwidth punctuation while preserving spaces between embedded Latin words.
+/// - For Korean (`ko`), Arabic (`ar`), and Latin/Cyrillic/Indic targets, collapses double spaces
+///   without disturbing RTL bidi characters or word spacing.
+fn postprocess_decoded_text(raw: &str, target_lang: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if target_lang == "zh" || target_lang == "ja" {
+        return clean_cjk_spacing(trimmed);
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_space = false;
+    for ch in trimmed.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+#[inline]
+fn is_cjk_or_kana_or_fw_punct(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x3000..=0x303F // CJK symbols and punctuation
+            | 0x3040..=0x30FF // Hiragana + Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ext A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xFF01..=0xFF60 // Fullwidth punctuation/forms
+    )
+}
+
+fn clean_cjk_spacing(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if ch == ' ' {
+            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+            let next = chars.get(i + 1).copied();
+            if let (Some(p), Some(n)) = (prev, next)
+                && (is_cjk_or_kana_or_fw_punct(p) || is_cjk_or_kana_or_fw_punct(n))
+            {
+                // Preserve a single space when separating an ASCII/Latin word from CJK?
+                // In standard Chinese/Japanese prose, no space is inserted around CJK punctuation
+                // or between adjacent CJK/Kana characters.
+                if is_cjk_or_kana_or_fw_punct(p) && is_cjk_or_kana_or_fw_punct(n) {
+                    continue;
+                }
+                if matches!(n, '。' | '、' | '，' | '！' | '？' | '：' | '；' | '」' | '』' | '）') {
+                    continue;
+                }
+                if matches!(p, '「' | '『' | '（') {
+                    continue;
+                }
+            }
+            if out.ends_with(' ') {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
 }
 
 impl Translator for MarianOnnxTranslator {
@@ -1189,35 +1524,41 @@ pub fn split_text_for_nmt(text: &str, max_chars: usize) -> Vec<String> {
         return vec![trimmed.to_string()];
     }
 
-    // Step 1: Split into individual sentences on `. `, `! `, `? `, `; ` (preserving abbreviations).
+    // Step 1: Split into individual sentences on ASCII (`. `, `! `, `? `, `; `) and Unicode
+    // CJK/Arabic terminators (`。`, `！`, `？`, `؟`), preserving common abbreviations.
     let mut sentences: Vec<&str> = Vec::new();
-    let bytes = trimmed.as_bytes();
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let is_term = b == b'.' || b == b'!' || b == b'?' || b == b';';
-        if is_term {
-            let mut end = i + 1;
-            while end < bytes.len() && matches!(bytes[end], b'"' | b'\'' | b')' | b']') {
-                end += 1;
+    let mut iter = trimmed.char_indices().peekable();
+    while let Some((i, ch)) = iter.next() {
+        let is_ascii_term = matches!(ch, '.' | '!' | '?' | ';');
+        let is_unicode_term = matches!(ch, '。' | '！' | '？' | '؟');
+        if is_ascii_term || is_unicode_term {
+            let mut end = i + ch.len_utf8();
+            while let Some(&(ni, nch)) = iter.peek() {
+                if matches!(nch, '"' | '\'' | ')' | ']' | '」' | '』' | '）') {
+                    end = ni + nch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
             }
-            let next_is_ws = end < bytes.len() && bytes[end].is_ascii_whitespace();
-            let is_abbrev = b == b'.' && ends_with_common_abbrev(&trimmed[start..=i]);
-            if next_is_ws && !is_abbrev {
+            let next_is_ws = iter.peek().is_some_and(|&(_, c)| c.is_whitespace());
+            let is_abbrev = ch == '.' && ends_with_common_abbrev(&trimmed[start..=i]);
+            if (is_unicode_term || next_is_ws) && !is_abbrev {
                 let seg = trimmed[start..end].trim();
                 if !seg.is_empty() {
                     sentences.push(seg);
                 }
-                start = end;
-                while start < bytes.len() && bytes[start].is_ascii_whitespace() {
-                    start += 1;
+                while let Some(&(_, c)) = iter.peek() {
+                    if c.is_whitespace() {
+                        iter.next();
+                    } else {
+                        break;
+                    }
                 }
-                i = start;
-                continue;
+                start = iter.peek().map_or(trimmed.len(), |&(ni, _)| ni);
             }
         }
-        i += 1;
     }
     if start < trimmed.len() {
         let tail = trimmed[start..].trim();
@@ -1513,6 +1854,42 @@ pub fn current_working_set_mb() -> f64 {
     }
 }
 
+/// Loads `vocab.json` into a compact `piece -> model_id` map without cloning an unused reverse table.
+fn load_piece_to_id(path: &Path) -> Result<(HashMap<String, i64>, i64), TranslateError> {
+    let raw = std::fs::read_to_string(path)?;
+    let parsed: HashMap<String, usize> = serde_json::from_str(&raw)
+        .map_err(|e| TranslateError::Tokenizer(format!("invalid vocab.json: {e}")))?;
+    let mut piece_to_id = HashMap::with_capacity(parsed.len());
+    for (piece, id) in parsed {
+        piece_to_id.insert(piece, id as i64);
+    }
+    let unk_id = piece_to_id.get("<unk>").copied().unwrap_or(1);
+    Ok((piece_to_id, unk_id))
+}
+
+/// Loads `target_vocab.json` into a single `id -> piece` table plus `(eos_id, pad_id)` without
+/// keeping a duplicate forward HashMap in RAM.
+fn load_target_vocab_compact(path: &Path) -> Result<(Vec<String>, i64, i64), TranslateError> {
+    let raw = std::fs::read_to_string(path)?;
+    let parsed: HashMap<String, usize> = serde_json::from_str(&raw)
+        .map_err(|e| TranslateError::Tokenizer(format!("invalid target_vocab.json: {e}")))?;
+    let max_id = parsed.values().copied().max().unwrap_or(0);
+    let mut id_to_piece = vec![String::new(); max_id + 1];
+    let mut eos_id = 0i64;
+    let mut pad_id = 32_000i64;
+    for (piece, id) in parsed {
+        if piece == "</s>" {
+            eos_id = id as i64;
+        } else if piece == "<pad>" {
+            pad_id = id as i64;
+        }
+        if id < id_to_piece.len() {
+            id_to_piece[id] = piece;
+        }
+    }
+    Ok((id_to_piece, eos_id, pad_id))
+}
+
 /// Loads `vocab.json` or `target_vocab.json` (`piece -> true ONNX model ID`) into O(1) lookup tables.
 fn load_vocab_maps(path: &Path) -> Result<VocabMaps, TranslateError> {
     let raw = std::fs::read_to_string(path)?;
@@ -1660,5 +2037,25 @@ mod tests {
             chunks[0]
         );
         assert!(chunks.iter().all(|c| c.len() <= 180));
+    }
+
+    #[test]
+    fn postprocesses_cjk_spacing_and_preserves_arabic_and_latin() {
+        assert_eq!(
+            postprocess_decoded_text("これ は テスト です 。", "ja"),
+            "これはテストです。"
+        );
+        assert_eq!(
+            postprocess_decoded_text("在 Windows 11 上 运行 良好 。", "zh"),
+            "在 Windows 11 上运行良好。"
+        );
+        assert_eq!(
+            postprocess_decoded_text("مرحبا  بكم  في  العالم", "ar"),
+            "مرحبا بكم في العالم"
+        );
+        assert_eq!(
+            postprocess_decoded_text("한국어  번역  테스트", "ko"),
+            "한국어 번역 테스트"
+        );
     }
 }

@@ -287,11 +287,10 @@ pub fn recommended_ocr_tag(source_lang: &str, preferred_fallback: &str) -> Strin
         .unwrap_or_else(|| preferred_fallback.to_string())
 }
 
-/// Returns whether the local offline ONNX `opus-mt-tc-big-en-tr` model directly supports
-/// this language pair (`en -> tr` and `auto -> tr` default to local inference).
+/// Returns whether the local offline Firefox INT8 SSRU registry supports this language pair
+/// either directly (1-hop) or via automatic 2-hop English pivot (`src -> en -> dst`).
 pub fn is_offline_pair_supported(source_lang: &str, target_lang: &str) -> bool {
-    target_lang.eq_ignore_ascii_case("tr")
-        && (source_lang.eq_ignore_ascii_case("en") || source_lang.eq_ignore_ascii_case("auto"))
+    crate::translate::downloader::resolve_offline_route(source_lang, target_lang).is_supported()
 }
 
 /// Classifies the dominant script of a character for multi-language text filtering.
@@ -325,8 +324,18 @@ mod tests {
 
         assert!(is_offline_pair_supported("en", "tr"));
         assert!(is_offline_pair_supported("auto", "tr"));
-        assert!(!is_offline_pair_supported("ja", "tr"));
-        assert!(!is_offline_pair_supported("tr", "en"));
+        assert!(is_offline_pair_supported("de", "en"));
+        assert!(is_offline_pair_supported("de", "tr"));
+        assert!(is_offline_pair_supported("ru", "tr"));
+        assert!(is_offline_pair_supported("en", "zh-CN"));
+        assert!(is_offline_pair_supported("ja", "tr"));
+        assert!(is_offline_pair_supported("ko", "tr"));
+        assert!(is_offline_pair_supported("zh-CN", "tr"));
+        assert!(is_offline_pair_supported("tr", "en"));
+        assert!(is_offline_pair_supported("tr", "de"));
+        assert!(is_offline_pair_supported("sv", "tr"));
+        assert!(!is_offline_pair_supported("el", "en"));
+        assert!(!is_offline_pair_supported("el", "tr"));
     }
 
     #[test]

@@ -28,6 +28,7 @@ import {
   Sparkles,
   Square,
   Sun,
+  Trash2,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LanguagePicker } from "./components/LanguagePicker";
@@ -36,12 +37,14 @@ import { isTauriRuntime, veloxApi } from "./lib/ipc";
 import type {
   AppConfig,
   ByokProvider,
+  DownloadProgressEvent,
   EngineStatus,
   HardwareProfile,
   HotkeyConfig,
   LanguageCatalog,
   MonitorDescriptor,
   OcrEngineMode,
+  OfflinePairInfo,
   PreviewTranslation,
   TranslatorMode,
 } from "./types/ipc";
@@ -79,6 +82,9 @@ const INITIAL_STATUS: EngineStatus = {
   active_engine: "Beklemede",
   offline_model_ready: false,
   offline_pair_supported: true,
+  offline_route_kind: "direct",
+  offline_route_label: "Firefox INT8 (en → tr)",
+  offline_missing_pairs: [],
   paddle_ocr_ready: false,
   paddle_ocr_pack: "english",
   manga_ocr_ready: false,
@@ -154,6 +160,14 @@ export default function App() {
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [installingLang, setInstallingLang] = useState<string | null>(null);
   const [downloadingModel, setDownloadingModel] = useState(false);
+  const [downloadingPairId, setDownloadingPairId] = useState<string | null>(null);
+  const [deletingPairId, setDeletingPairId] = useState<string | null>(null);
+  const [offlinePairs, setOfflinePairs] = useState<OfflinePairInfo[]>([]);
+  const [packFilter, setPackFilter] = useState<
+    "all" | "installed" | "firefox" | "opus" | "from_en" | "to_en"
+  >("all");
+  const [packSearch, setPackSearch] = useState("");
+  const [packProgress, setPackProgress] = useState<DownloadProgressEvent | null>(null);
   const [downloadingLocalSetup, setDownloadingLocalSetup] = useState(false);
   const [downloadingOcr, setDownloadingOcr] = useState(false);
   const [downloadingWhisper, setDownloadingWhisper] = useState(false);
@@ -183,8 +197,9 @@ export default function App() {
       veloxApi.getLanguages(),
       veloxApi.getMonitors(),
       veloxApi.getHardwareProfile(),
+      veloxApi.listOfflinePairs(),
     ])
-      .then(([cfg, st, langs, mons, hw]) => {
+      .then(([cfg, st, langs, mons, hw, pairs]) => {
         if (!active) return;
         setConfig(cfg);
         setLocalUiLang(cfg.ui_lang === "en" ? "en" : "tr");
@@ -192,13 +207,23 @@ export default function App() {
         setCatalog(langs);
         setMonitors(mons);
         setHardware(hw);
+        setOfflinePairs(pairs);
       })
       .catch((err: unknown) => {
         if (!active) return;
         setErrorMsg(err instanceof Error ? err.message : String(err));
       });
+    let unlisten: (() => void) | null = null;
+    void veloxApi
+      .onOfflinePackProgress((ev) => {
+        if (active) setPackProgress(ev);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
     return () => {
       active = false;
+      if (unlisten) unlisten();
     };
   }, []);
 
@@ -410,12 +435,46 @@ export default function App() {
     setErrorMsg(null);
     try {
       const nextStatus = await veloxApi.setupLocalEnglishToTurkish();
-      setConfig(await veloxApi.getConfig());
+      const [cfg, pairs] = await Promise.all([veloxApi.getConfig(), veloxApi.listOfflinePairs()]);
+      setConfig(cfg);
+      setOfflinePairs(pairs);
       setStatus(nextStatus);
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setDownloadingLocalSetup(false);
+    }
+  }, []);
+
+  const handleDownloadOfflinePair = useCallback(async (pairId: string) => {
+    setDownloadingPairId(pairId);
+    setPackProgress(null);
+    setErrorMsg(null);
+    try {
+      await veloxApi.downloadOfflinePair(pairId);
+      const [pairs, st] = await Promise.all([veloxApi.listOfflinePairs(), veloxApi.getStatus()]);
+      setOfflinePairs(pairs);
+      setStatus(st);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingPairId(null);
+      setPackProgress(null);
+    }
+  }, []);
+
+  const handleDeleteOfflinePair = useCallback(async (pairId: string) => {
+    setDeletingPairId(pairId);
+    setErrorMsg(null);
+    try {
+      await veloxApi.deleteOfflinePair(pairId);
+      const [pairs, st] = await Promise.all([veloxApi.listOfflinePairs(), veloxApi.getStatus()]);
+      setOfflinePairs(pairs);
+      setStatus(st);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingPairId(null);
     }
   }, []);
 
@@ -575,7 +634,7 @@ export default function App() {
               <span>{uiLang.toUpperCase()}</span>
             </button>
           </div>
-          <div className="sidebar-version">v1.0.0 • Local-First</div>
+          <div className="sidebar-version">v1.1.0 • Local-First</div>
         </div>
       </aside>
 
@@ -622,9 +681,27 @@ export default function App() {
                       <p className="hero-desc">
                         {status.running
                           ? `${status.active_engine} • OCR: ${status.active_ocr_lang}`
-                          : isEn
-                            ? "Local ONNX is prioritized by default. Pick your languages and press Start."
-                            : "Varsayılan olarak yerel ONNX motoru önceliklidir. Dilleri seçip Başlat'a basın."}
+                          : config.translator_mode === "offline"
+                            ? status.offline_model_ready
+                              ? `${status.offline_route_label} • ${
+                                  status.offline_route_kind === "pivot"
+                                    ? isEn
+                                      ? "2-Hop Offline (via EN)"
+                                      : "2 Adımlı Çevrimdışı (EN üzerinden)"
+                                    : isEn
+                                      ? "1-Hop Offline"
+                                      : "Doğrudan Çevrimdışı"
+                                }`
+                              : status.offline_pair_supported
+                                ? isEn
+                                  ? `${status.offline_route_label} available to download (Online fallback active until downloaded).`
+                                  : `${status.offline_route_label} indirilebilir (indirilene kadar çevrimiçi yedek kullanılır).`
+                                : isEn
+                                  ? "Online fallback active for this language pair."
+                                  : "Bu dil çifti için çevrimiçi yedek aktif."
+                            : isEn
+                              ? "Pick your languages and press Start."
+                              : "Dilleri seçip Başlat'a basın."}
                       </p>
                     </div>
 
@@ -699,7 +776,7 @@ export default function App() {
                         <button
                           type="button"
                           className="btn-ghost-sm"
-                          onClick={() => void getCurrentWindow().hide()}
+                          onClick={() => void getCurrentWindow().close()}
                         >
                           {isEn ? "Hide to Tray" : "Tepsiye Al"}
                         </button>
@@ -868,12 +945,22 @@ export default function App() {
                           id: "offline" as TranslatorMode,
                           title: isEn ? "Local-First (ONNX)" : "Yerel Öncelikli (ONNX)",
                           desc: status.offline_model_ready
-                            ? isEn
-                              ? "Firefox INT8 (~34 MB) • ~100–160 MB active RAM"
-                              : "Firefox INT8 (~34 MB) • ~100–160 MB aktif RAM"
-                            : isEn
-                              ? "Downloads ~34 MB once • 100% offline EN→TR"
-                              : "Tek sefer ~34 MB indir • %100 çevrimdışı EN→TR",
+                            ? `${status.offline_route_label} • ${
+                                status.offline_route_kind === "pivot"
+                                  ? isEn
+                                    ? "2-Hop Local"
+                                    : "2 Adımlı Yerel"
+                                  : isEn
+                                    ? "1-Hop Local"
+                                    : "Doğrudan Yerel"
+                              }`
+                            : status.offline_pair_supported
+                              ? isEn
+                                ? `${status.offline_route_label} • pack available (~34–110 MB)`
+                                : `${status.offline_route_label} • paket indirilebilir (~34–110 MB)`
+                              : isEn
+                                ? "32 INT8 packs + 240 EN-pivot pairs • online fallback"
+                                : "32 INT8 paket + 240 EN köprü çifti • çevrimiçi yedek",
                         },
                         {
                           id: "ultra_lite" as TranslatorMode,
@@ -903,49 +990,63 @@ export default function App() {
                     ))}
                   </div>
 
-                  {config.translator_mode === "offline" && !status.offline_model_ready && (
-                    <div className="inline-callout" style={{ marginTop: 12 }}>
-                      <span>
-                        {isEn
-                          ? "Local EN → TR ONNX model is not downloaded yet."
-                          : "Yerel EN → TR ONNX modeli henüz indirilmedi."}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        disabled={downloadingModel}
-                        onClick={() => {
-                          setDownloadingModel(true);
-                          void veloxApi
-                            .downloadOfflineModel()
-                            .then(() => veloxApi.getStatus().then(setStatus))
-                            .catch((err: unknown) =>
-                              setErrorMsg(err instanceof Error ? err.message : String(err)),
-                            )
-                            .finally(() => setDownloadingModel(false));
-                        }}
-                      >
-                        <Download size={15} />
+                  {config.translator_mode === "offline" &&
+                    status.offline_pair_supported &&
+                    !status.offline_model_ready && (
+                      <div className="inline-callout" style={{ marginTop: 12 }}>
                         <span>
-                          {downloadingModel
-                            ? isEn
-                              ? "Downloading..."
-                              : "İndiriliyor..."
+                          {packProgress
+                            ? `${packProgress.pair_id}: ${packProgress.file_name} (${Math.round(packProgress.percent)}%)`
                             : isEn
-                              ? "Download Model"
-                              : "Modeli İndir"}
+                              ? `Offline pack available (${status.offline_missing_pairs.join(" + ")}). Online fallback is used until downloaded.`
+                              : `Çevrimdışı paket indirilebilir (${status.offline_missing_pairs.join(" + ")}). İndirilene kadar çevrimiçi yedek kullanılır.`}
                         </span>
-                      </button>
-                    </div>
-                  )}
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={downloadingModel || downloadingPairId !== null}
+                          onClick={() => {
+                            setDownloadingModel(true);
+                            setPackProgress(null);
+                            void veloxApi
+                              .downloadOfflineModel()
+                              .then(() =>
+                                Promise.all([veloxApi.listOfflinePairs(), veloxApi.getStatus()]),
+                              )
+                              .then(([pairs, st]) => {
+                                setOfflinePairs(pairs);
+                                setStatus(st);
+                              })
+                              .catch((err: unknown) =>
+                                setErrorMsg(err instanceof Error ? err.message : String(err)),
+                              )
+                              .finally(() => {
+                                setDownloadingModel(false);
+                                setPackProgress(null);
+                              });
+                          }}
+                        >
+                          <Download size={15} />
+                          <span>
+                            {downloadingModel
+                              ? isEn
+                                ? "Downloading..."
+                                : "İndiriliyor..."
+                              : isEn
+                                ? `Download ${status.offline_missing_pairs.join(" + ")}`
+                                : `İndir (${status.offline_missing_pairs.join(" + ")})`}
+                          </span>
+                        </button>
+                      </div>
+                    )}
 
                   {config.translator_mode === "offline" && !status.offline_pair_supported && (
                     <div className="info-banner" style={{ marginTop: 12 }}>
                       <Info size={16} />
                       <span>
                         {isEn
-                          ? `Local ONNX handles EN/Auto → TR. For ${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()}, Ultra-Lite fallback will be used automatically.`
-                          : `Yerel ONNX modeli EN/Auto → TR içindir. ${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()} çiftinde otomatik çevrimiçi yedek kullanılır.`}
+                          ? `Online fallback active for ${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()} (outside the 32 direct + 240 EN-pivot offline INT8 pairs).`
+                          : `${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()} çifti çevrimdışı INT8 paketi dışında; otomatik çevrimiçi yedek aktif.`}
                       </span>
                     </div>
                   )}
@@ -1339,34 +1440,74 @@ export default function App() {
                       <div>
                         <strong>
                           {isEn
-                            ? "Local NMT Model (Firefox Translations INT8, ~34 MB)"
-                            : "Yerel Çeviri Modeli (Firefox INT8, ~34 MB)"}
+                            ? `Active Offline Route: ${status.offline_route_label}`
+                            : `Aktif Çevrimdışı Rota: ${status.offline_route_label}`}
                         </strong>
                         <div className="hero-desc">
-                          {isEn ? "100% offline neural translation (~430 MB)" : "%100 internetsiz yapay zeka çevirisi (~430 MB)"}
+                          {status.offline_route_kind === "direct"
+                            ? isEn
+                              ? "1-Hop Offline (Firefox INT8 SSRU • max 1 loaded session)"
+                              : "1 Adımlı Çevrimdışı (Firefox INT8 SSRU • tek aktif oturum)"
+                            : status.offline_route_kind === "pivot"
+                              ? isEn
+                                ? "2-Hop Offline via English (bounded max 2 loaded sessions)"
+                                : "İngilizce Üzerinden 2 Adımlı Çevrimdışı (en fazla 2 oturum)"
+                              : isEn
+                                ? "Online Fallback (pair not covered by local INT8 packs)"
+                                : "Çevrimiçi Yedek (bu çift yerel INT8 paketleri dışında)"}
                         </div>
                       </div>
                       {status.offline_model_ready ? (
-                        <span className="ocr-badge ok">{isEn ? "Ready ✓" : "Kurulu ✓"}</span>
-                      ) : (
+                        <span className="ocr-badge ok">
+                          {status.offline_route_kind === "pivot"
+                            ? isEn
+                              ? "2-Hop Ready ✓"
+                              : "2 Adımlı Hazır ✓"
+                            : isEn
+                              ? "1-Hop Ready ✓"
+                              : "Doğrudan Hazır ✓"}
+                        </span>
+                      ) : status.offline_pair_supported ? (
                         <button
                           type="button"
                           className="btn-secondary"
-                          disabled={downloadingModel}
+                          disabled={downloadingModel || downloadingPairId !== null}
                           onClick={() => {
                             setDownloadingModel(true);
+                            setPackProgress(null);
                             void veloxApi
                               .downloadOfflineModel()
-                              .then(() => veloxApi.getStatus().then(setStatus))
+                              .then(() =>
+                                Promise.all([veloxApi.listOfflinePairs(), veloxApi.getStatus()]),
+                              )
+                              .then(([pairs, st]) => {
+                                setOfflinePairs(pairs);
+                                setStatus(st);
+                              })
                               .catch((err: unknown) =>
                                 setErrorMsg(err instanceof Error ? err.message : String(err)),
                               )
-                              .finally(() => setDownloadingModel(false));
+                              .finally(() => {
+                                setDownloadingModel(false);
+                                setPackProgress(null);
+                              });
                           }}
                         >
                           <Download size={14} />
-                          <span>{downloadingModel ? "..." : isEn ? "Download" : "İndir"}</span>
+                          <span>
+                            {downloadingModel
+                              ? packProgress
+                                ? `${Math.round(packProgress.percent)}%`
+                                : "..."
+                              : isEn
+                                ? `Download (${status.offline_missing_pairs.join(" + ")})`
+                                : `İndir (${status.offline_missing_pairs.join(" + ")})`}
+                          </span>
                         </button>
+                      ) : (
+                        <span className="ocr-badge missing">
+                          {isEn ? "Online Fallback" : "Çevrimiçi Yedek"}
+                        </span>
                       )}
                     </div>
 
@@ -1462,6 +1603,170 @@ export default function App() {
                         </button>
                       )}
                     </div>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-header-row" style={{ flexWrap: "wrap", gap: 10 }}>
+                    <div>
+                      <h2 className="section-title" style={{ margin: 0 }}>
+                        {isEn
+                          ? `Offline Language Packs (${offlinePairs.filter((p) => p.installed).length}/${offlinePairs.length} installed)`
+                          : `Çevrimdışı Dil Paketleri (${offlinePairs.filter((p) => p.installed).length}/${offlinePairs.length} kurulu)`}
+                      </h2>
+                      <div className="hero-desc" style={{ marginTop: 4 }}>
+                        {isEn
+                          ? "24 Firefox INT8 (~34–56 MB) + 8 Opus-MT INT8 (~101–110 MB) SHA-256 verified packs = 272 offline pairs via automatic 2-hop EN pivot (e.g. JA→EN→TR, KO→EN→TR, TR→EN→DE)."
+                          : "24 Firefox INT8 (~34–56 MB) + 8 Opus-MT INT8 (~101–110 MB) SHA-256 doğrulamalı paket = otomatik 2 adımlı EN köprüsüyle 272 çevrimdışı çift (ör. JA→EN→TR, KO→EN→TR, TR→EN→DE)."}
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      className="text-input"
+                      style={{ maxWidth: 210 }}
+                      value={packSearch}
+                      onChange={(e) => setPackSearch(e.target.value)}
+                      placeholder={
+                        isEn ? "Filter (ja, tr, firefox...)" : "Ara (ja, tr, Japonca, firefox...)"
+                      }
+                    />
+                  </div>
+
+                  <div className="quick-pills" style={{ marginBottom: 12 }}>
+                    {(
+                      [
+                        { id: "all", en: `All (${offlinePairs.length})`, tr: `Tümü (${offlinePairs.length})` },
+                        {
+                          id: "installed",
+                          en: `Installed (${offlinePairs.filter((p) => p.installed).length})`,
+                          tr: `Kurulu (${offlinePairs.filter((p) => p.installed).length})`,
+                        },
+                        {
+                          id: "firefox",
+                          en: `Firefox INT8 (${offlinePairs.filter((p) => p.engine === "firefox_int8").length})`,
+                          tr: `Firefox INT8 (${offlinePairs.filter((p) => p.engine === "firefox_int8").length})`,
+                        },
+                        {
+                          id: "opus",
+                          en: `Opus-MT INT8 (${offlinePairs.filter((p) => p.engine === "opus_int8").length})`,
+                          tr: `Opus-MT INT8 (${offlinePairs.filter((p) => p.engine === "opus_int8").length})`,
+                        },
+                        { id: "from_en", en: "EN → Target", tr: "EN → Hedef" },
+                        { id: "to_en", en: "Source → EN", tr: "Kaynak → EN" },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        className={`pill-btn ${packFilter === f.id ? "active" : ""}`}
+                        onClick={() => setPackFilter(f.id)}
+                      >
+                        {isEn ? f.en : f.tr}
+                      </button>
+                    ))}
+                  </div>
+
+                  {packProgress && (
+                    <div className="info-banner" style={{ marginBottom: 12 }}>
+                      <Download size={15} />
+                      <span>
+                        {packProgress.pair_id.toUpperCase()} • {packProgress.file_name} (
+                        {packProgress.file_index}/{packProgress.total_files}) —{" "}
+                        {Math.round(packProgress.percent)}%
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="lang-table" style={{ maxHeight: 380, overflowY: "auto" }}>
+                    {offlinePairs
+                      .filter((p) => {
+                        if (packFilter === "installed" && !p.installed) return false;
+                        if (packFilter === "firefox" && p.engine !== "firefox_int8") return false;
+                        if (packFilter === "opus" && p.engine !== "opus_int8") return false;
+                        if (packFilter === "from_en" && p.src !== "en") return false;
+                        if (packFilter === "to_en" && p.dst !== "en") return false;
+                        const q = packSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        const langName = (code: string): string => {
+                          const found = catalog?.languages.find(
+                            (l) =>
+                              l.code.toLowerCase() === code ||
+                              (code === "zh" && l.code.toLowerCase() === "zh-cn"),
+                          );
+                          return found ? `${found.name_tr} ${found.name_en} ${found.native_name}` : code;
+                        };
+                        const haystack =
+                          `${p.pair_id} ${p.src} ${p.dst} ${p.engine} ${langName(p.src)} ${langName(p.dst)}`.toLowerCase();
+                        return haystack.includes(q);
+                      })
+                      .map((p) => {
+                        const isBusy =
+                          downloadingPairId === p.pair_id || deletingPairId === p.pair_id;
+                        const sizeLabel =
+                          p.installed && p.disk_bytes > 0
+                            ? `${(p.disk_bytes / (1024 * 1024)).toFixed(1)} MB`
+                            : `~${p.approx_mb.toFixed(1)} MB`;
+                        const langLabel = (code: string): string => {
+                          const found = catalog?.languages.find(
+                            (l) =>
+                              l.code.toLowerCase() === code ||
+                              (code === "zh" && l.code.toLowerCase() === "zh-cn"),
+                          );
+                          if (!found) return code.toUpperCase();
+                          return isEn ? found.name_en.replace(" (Simplified)", "") : found.name_tr.replace(" (Basitleştirilmiş)", "");
+                        };
+                        const isFirefox = p.engine === "firefox_int8";
+                        return (
+                          <div key={p.pair_id} className="lang-table-row">
+                            <div>
+                              <strong>
+                                {p.src.toUpperCase()} → {p.dst.toUpperCase()}
+                              </strong>{" "}
+                              <span className="hero-desc">
+                                {langLabel(p.src)} → {langLabel(p.dst)} •{" "}
+                                <code>{isFirefox ? "Firefox INT8" : "Opus-MT INT8"}</code> • {sizeLabel}
+                              </span>
+                            </div>
+                            <div className="inline-input-row">
+                              {p.installed ? (
+                                <>
+                                  <span className="ocr-badge ok">
+                                    {isEn ? "Installed ✓" : "Kurulu ✓"}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost-sm"
+                                    disabled={isBusy || downloadingPairId !== null}
+                                    onClick={() => void handleDeleteOfflinePair(p.pair_id)}
+                                    title={isEn ? "Remove pack" : "Paketi sil"}
+                                  >
+                                    <Trash2 size={14} />
+                                    <span>{isEn ? "Remove" : "Sil"}</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn-secondary"
+                                  disabled={downloadingPairId !== null || downloadingModel}
+                                  onClick={() => void handleDownloadOfflinePair(p.pair_id)}
+                                >
+                                  <Download size={14} />
+                                  <span>
+                                    {downloadingPairId === p.pair_id
+                                      ? packProgress && packProgress.pair_id === p.pair_id
+                                        ? `${Math.round(packProgress.percent)}%`
+                                        : "..."
+                                      : isEn
+                                        ? "Download"
+                                        : "İndir"}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                   </div>
                 </section>
 
@@ -1734,6 +2039,31 @@ export default function App() {
                           )
                           .finally(() => setTogglingAutostart(false));
                       }}
+                    />
+                  </label>
+
+                  <label className="toggle-row" style={{ marginTop: 10 }}>
+                    <div>
+                      <div className="toggle-title">
+                        {isEn
+                          ? "Show Overlay in Discord / OBS / Screen Share"
+                          : "Discord / OBS / Ekran Paylaşımında Göster"}
+                      </div>
+                      <div className="toggle-desc">
+                        {isEn
+                          ? "Allows translated boxes to appear on Discord streams, OBS, and screenshots (off = visible only on your monitor)."
+                          : "Çeviri kutularının Discord yayınında, OBS'te ve ekran görüntülerinde görünmesini sağlar (kapalıyken sadece kendi ekranında görünür)."}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.visible_in_capture)}
+                      onChange={(e) =>
+                        void persistConfig({
+                          ...config,
+                          visible_in_capture: e.target.checked,
+                        })
+                      }
                     />
                   </label>
                 </section>

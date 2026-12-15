@@ -2,6 +2,40 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [1.1.0] - 2026-12-15
+
+### Added
+- **Universal Multi-Language Offline INT8 NMT (32 On-Demand Packs + 240 EN-Pivot Pairs = 272 Offline Pairs):**
+  - Expanded offline ONNX translation from single-pair `en-tr` to **all 24 verified Firefox Translations / Bergamot Student INT8 SSRU packs** (`~34–56 MB` each: 15 `en → target` + 9 `src → en`) plus **8 compact Xenova Opus-MT INT8 packs** (`~101–110 MB` each: `tr-en`, `ja-en`, `ko-en`, `zh-en`, `ar-en`, `hi-en`, `sv-en`, `en-sv`), all verified against pinned **SHA-256** digests with pure-Rust `SpmUnigramTokenizer` (zero `tokenizer.json` RAM overhead).
+  - **Automatic 2-Hop English Pivot (`src → en → dst`):** Automatically chains `X → EN` + `EN → Y` completely locally (e.g. `ja → en → tr` for offline manga, `ko → en → tr` for webtoons, `zh → en → tr`, `de → en → tr`, `ru → en → tr`, `tr → en → de/fr/es/ja/...`) with strictly bounded RAM (**max 1 active ONNX session** for direct 1-hop, **max 2** for 2-hop pivot) and CJK/RTL detokenization hygiene.
+  - **1-Click Offline Pack Manager (`Languages & OCR`):** Browse, search (by ISO code, language name, or engine), filter (`All`, `Installed`, `Firefox INT8`, `Opus-MT INT8`, `EN → Target`, `Source → EN`), download with live byte/percentage progress, and remove individual packs on demand.
+- **Discord & OBS Screen-Share Visibility Toggle (`visible_in_capture`):**
+  - Added an optional toggle in *Settings & Hotkeys* (**Show Overlay on Screen Share (Discord / OBS)**) that switches the overlay window between `WDA_EXCLUDEFROMCAPTURE` (default, private) and `WDA_NONE` (visible to Discord/OBS viewers).
+  - Uses an automatic 1-frame OCR cloak handshake (`160 ms` self-dirty suppression) when visible in capture so live OCR never self-captures its own rendered translation overlays.
+
+### Improved
+- **3.4×–5.6× Lower Active RAM Footprint:**
+  - Enabled `session.use_env_allocators=1`, `session.disable_prepacking=1`, `session.set_denormal_as_zero=1`, zero-copy compact target vocabulary loading, post-load `K32EmptyWorkingSet`, early `ScanJob` frame buffer drop before NMT, and `45s` default `idle_unload_secs` (reclaiming working set to `~0.1 MB` when idle).
+  - *Hide to Tray* now closes the Control Center window cleanly (`close()` instead of `hide()`), terminating `msedgewebview2.exe` immediately (~180–260 MB saved) while keeping the native Rust overlay active in the system tray.
+  - Measured `--release` active working set dropped from **76.1 MB → 25.2 MB** on `en → tr` (12 blocks in `169 ms`), **21.9–36.5 MB** on multi-pair & 2-hop pivot (`de → en → tr`, `ja → en → tr`), and **114.6 MB** on direct `Opus-MT INT8 (tr → en)`.
+- **Pixel-Flush Alignment & Zero-Jitter Box Locking:**
+  - Aligned multi-line paragraphs flush to the top (`DWRITE_PARAGRAPH_ALIGNMENT_NEAR`) and single-line blocks centered (`CENTER`), tightened box padding to `(2.0–2.5, 1.0)`, and switched to borderless `0.99`-opaque color-matched fills so overlays blend cleanly over source text.
+  - Added fuzzy geometry lock (`IoU >= 0.70` + `>= 80%` text similarity), background/foreground color preservation across rescans, and `180 ms` static dirty-rect debouncing to eliminate flicker and position drift on hover/cursor blinks.
+- **Zero-Copy SWAR Bilinear WinRT OCR Upscaling:**
+  - Replaced the 18 MB intermediate RGBA upscaling buffer with a direct packed-`u32` SWAR bilinear upscaler writing straight into the locked WinRT `SoftwareBitmap` buffer (`4/4` small 10–12 px lines detected in **27.1 ms**, `±0.5 px` accuracy).
+- **License Clarity:**
+  - Replaced the boilerplate `Yoyodyne, Inc. (http://example.com)` example notice line in `LICENSE` with the project's canonical `Required Notice`.
+
+### Verified Benchmarks (`--release`, 6-core x86-64 + D3D11 GPU, Windows 11)
+| Benchmark | Result |
+| :--- | :--- |
+| `Firefox INT8 (en → tr)` — 12 blocks | **169 ms** • **25.2 MB** active RAM |
+| `Local INT8 Pivot (de → en → tr)` — 2 blocks | **528 ms** • **21.9 MB** active RAM |
+| `Opus-MT INT8 (tr → en)` — direct | **114.6 MB** active RAM (SHA-256 verified) |
+| `Local INT8 Pivot (ja → en → tr)` — mixed 2-hop | **22.1 MB** active RAM (Opus-MT + Firefox INT8) |
+| SWAR Zero-Copy Small-Text OCR (`10–12 px`) | **4/4 lines** in **27.1 ms** (`±0.5 px`) |
+| Workspace Quality Gate | **0 clippy warnings**, **66/66 unit + 9/9 live HW tests**, `LEAK_HITS=0` |
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

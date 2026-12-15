@@ -8,7 +8,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DESTROY, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WM_QUIT,
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
@@ -121,6 +122,29 @@ impl OverlayWindow {
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Toggles Windows display affinity between `WDA_NONE` (visible in Discord, OBS, and
+    /// screenshots) and `WDA_EXCLUDEFROMCAPTURE` (hidden from capture, visible only on monitor).
+    pub fn set_capture_visible(&self, visible_in_capture: bool) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let affinity = if visible_in_capture {
+            WDA_NONE
+        } else {
+            WDA_EXCLUDEFROMCAPTURE
+        };
+        // SAFETY: `self.hwnd` is a valid top-level window owned by the calling UI thread.
+        unsafe {
+            if let Err(err) = SetWindowDisplayAffinity(self.hwnd, affinity) {
+                tracing::warn!(
+                    visible_in_capture,
+                    error = %err,
+                    "SetWindowDisplayAffinity update failed"
+                );
+            }
+        }
     }
 
     /// Re-asserts `HWND_TOPMOST` z-order without stealing focus so borderless fullscreen

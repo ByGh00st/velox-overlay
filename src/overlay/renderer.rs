@@ -26,7 +26,7 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
     IDWriteTextLayout,
@@ -107,7 +107,7 @@ pub struct DirectCompositionRenderer {
     target_locale_utf16: Vec<u16>,
     is_rtl: bool,
     paused_label: String,
-    format_cache: RefCell<HashMap<(u32, bool), IDWriteTextFormat>>,
+    format_cache: RefCell<HashMap<(u32, bool, bool), IDWriteTextFormat>>,
     layout_cache: RefCell<LruCache<LayoutCacheKey, CachedBlockLayout>>,
 }
 
@@ -411,8 +411,9 @@ impl DirectCompositionRenderer {
         let (rendered_box, font_size, layout) =
             self.fit_text_and_box(text, rect, avg_line_height, screen_w, screen_h)?;
         let (text_w, text_h) = measure_layout_extents(&layout);
-        let avail_w = (rendered_box.width - 8.0).max(16.0);
-        let avail_h = (rendered_box.height - 4.0).max(12.0);
+        let (pad_x, pad_y) = box_padding_for_height(rect.height);
+        let avail_w = (rendered_box.width - pad_x * 2.0).max(16.0);
+        let avail_h = (rendered_box.height - pad_y * 2.0).max(12.0);
         Ok(FittedBlockMetrics {
             rendered_box,
             font_size,
@@ -459,27 +460,41 @@ impl DirectCompositionRenderer {
         let (pad_x, pad_y) = box_padding_for_height(block.rect.height);
         let rounded = D2D1_ROUNDED_RECT {
             rect: bg_rect,
-            radiusX: 3.5,
-            radiusY: 3.5,
+            radiusX: 2.0,
+            radiusY: 2.0,
         };
 
-        // 1. Background inpaint fill matching sampled perimeter color (or cinema backdrop).
-        let bg = to_d2d_color(block.bg_color, fade);
+        // 1. Seamless opaque background inpaint matching sampled perimeter color so underlying
+        // source glyphs never bleed through and create blurry double-vision behind translated text.
+        let effective_bg = if block.bg_color.a >= 0.90 {
+            RgbaColor::new(
+                block.bg_color.r,
+                block.bg_color.g,
+                block.bg_color.b,
+                block.bg_color.a.max(0.99),
+            )
+        } else {
+            block.bg_color
+        };
+        let bg = to_d2d_color(effective_bg, fade);
         // SAFETY: Caller guarantees active `BeginDraw` / `EndDraw` block on UI thread.
         unsafe {
             self.brush.SetColor(&bg);
             self.d2d_ctx.FillRoundedRectangle(&rounded, &self.brush);
 
-            // Subtle hairline border improves readability on noisy video/game/manga frames.
-            let border_color = D2D1_COLOR_F {
-                r: block.fg_color.r,
-                g: block.fg_color.g,
-                b: block.fg_color.b,
-                a: 0.14 * fade,
-            };
-            self.brush.SetColor(&border_color);
-            self.d2d_ctx
-                .DrawRoundedRectangle(&rounded, &self.brush, 1.0, None);
+            // Ultra-subtle hairline only on semi-transparent video/game backdrops; keep solid web
+            // and document masks borderless so translations sit flush like native page text.
+            if block.bg_color.a < 0.92 {
+                let border_color = D2D1_COLOR_F {
+                    r: block.fg_color.r,
+                    g: block.fg_color.g,
+                    b: block.fg_color.b,
+                    a: 0.10 * fade,
+                };
+                self.brush.SetColor(&border_color);
+                self.d2d_ctx
+                    .DrawRoundedRectangle(&rounded, &self.brush, 1.0, None);
+            }
 
             // 2. Render overflow-free auto-fitted DirectWrite text centered inside the bubble box.
             let fg = to_d2d_color(block.fg_color, fade);
@@ -521,7 +536,7 @@ impl DirectCompositionRenderer {
             });
             self.d2d_ctx.FillRoundedRectangle(&rounded, &self.brush);
 
-            if let Ok(layout) = self.create_text_layout(label, pill_w - 12.0, pill_h, 12.0, true) {
+            if let Ok(layout) = self.create_text_layout(label, pill_w - 12.0, pill_h, 12.0, true, false) {
                 self.brush.SetColor(&D2D1_COLOR_F {
                     r: 0.98,
                     g: 0.78,
@@ -648,13 +663,22 @@ impl DirectCompositionRenderer {
         }
         let box_w = (base_box.width - pad_x * 2.0).max(16.0);
         let box_h = (base_box.height - pad_y * 2.0).max(10.0);
-        // For small 10-14px web/UI text, allow fitting cleanly down to 7.0px so dense paragraphs
-        // stay inside their own non-overlapping rectangle without colliding with neighbors.
+        // Align multi-line paragraphs to the top of line 1 (`NEAR`) so line 1 sits flush over the
+        // original paragraph's first line; keep single-line UI labels vertically centered (`CENTER`).
+        let is_multiline = raw_rect.height > avg_line_height * 1.55;
+        // Match the browser/app's native glyph height (`0.90 * ocr_line_height`), shrinking down to
+        // `effective_min` inside the exact original rect BEFORE ever expanding box dimensions.
         let effective_min = (avg_line_height * 0.68).clamp(7.0, self.min_font_size);
-        let initial_size = (avg_line_height * 0.86).clamp(effective_min, self.max_font_size);
+        let initial_size = (avg_line_height * 0.90).clamp(effective_min, self.max_font_size);
 
-        let (font_size, layout) =
-            self.fit_text_layout_with_min(text, box_w, box_h, effective_min, initial_size)?;
+        let (font_size, layout) = self.fit_text_layout_with_min(
+            text,
+            box_w,
+            box_h,
+            effective_min,
+            initial_size,
+            is_multiline,
+        )?;
         if layout_fits(&layout, box_w, box_h) {
             return Ok((base_box, font_size, layout));
         }
@@ -664,15 +688,25 @@ impl DirectCompositionRenderer {
             // Horizontal web/UI line or paragraph: anchor strictly to `(base_box.x, base_box.y)`,
             // bound rightward expansion by `max_right` and downward expansion by `max_bottom` so
             // adjacent paragraphs & side-by-side columns NEVER overlap!
-            let max_avail_w = (max_right - base_box.x).min(screen_w - base_box.x - 4.0).max(base_box.width);
-            let max_avail_h = (max_bottom - base_box.y).min(screen_h - base_box.y - 4.0).max(base_box.height);
+            let max_avail_w = (max_right - base_box.x)
+                .min(screen_w - base_box.x - 4.0)
+                .max(base_box.width);
+            let max_avail_h = (max_bottom - base_box.y)
+                .min(screen_h - base_box.y - 4.0)
+                .max(base_box.height);
             let target_w = (base_box.width * 1.35).min(max_avail_w).max(base_box.width);
             let probe_w = (target_w - pad_x * 2.0).max(16.0);
             let probe_h = (max_avail_h - pad_y * 2.0).max(box_h);
-            let (fit_sz, probe_layout) =
-                self.fit_text_layout_with_min(text, probe_w, probe_h, 6.8, effective_min)?;
+            let (fit_sz, probe_layout) = self.fit_text_layout_with_min(
+                text,
+                probe_w,
+                probe_h,
+                6.8,
+                effective_min,
+                is_multiline,
+            )?;
             let (measured_w, measured_h) = measure_layout_extents(&probe_layout);
-            let final_w = (measured_w + pad_x * 2.0 + 4.0)
+            let final_w = (measured_w + pad_x * 2.0 + 3.0)
                 .max(base_box.width)
                 .min(target_w);
             let final_h = (measured_h + pad_y * 2.0 + 2.0)
@@ -686,6 +720,7 @@ impl DirectCompositionRenderer {
                 (expanded_box.height - pad_y * 2.0).max(10.0),
                 fit_sz,
                 false,
+                is_multiline,
             )?;
             return Ok((expanded_box, fit_sz, final_layout));
         }
@@ -701,6 +736,7 @@ impl DirectCompositionRenderer {
             probe_text_w,
             (screen_h - 16.0).max(box_h),
             self.min_font_size,
+            false,
             false,
         )?;
         let (measured_w, measured_h) = measure_layout_extents(&probe_layout);
@@ -719,6 +755,7 @@ impl DirectCompositionRenderer {
             (expanded_box.height - pad_y * 2.0).max(10.0),
             self.min_font_size,
             false,
+            false,
         )?;
         Ok((expanded_box, self.min_font_size, final_layout))
     }
@@ -732,8 +769,10 @@ impl DirectCompositionRenderer {
         max_h: f32,
         min_size: f32,
         initial_size: f32,
+        is_multiline: bool,
     ) -> Result<(f32, IDWriteTextLayout), RenderError> {
-        let layout = self.create_text_layout(text, max_w, max_h, initial_size, false)?;
+        let layout =
+            self.create_text_layout(text, max_w, max_h, initial_size, false, is_multiline)?;
         if layout_fits(&layout, max_w, max_h) {
             return Ok((initial_size, layout));
         }
@@ -745,7 +784,8 @@ impl DirectCompositionRenderer {
         // 6 binary-search iterations give ~0.2pt precision in < 40 microseconds.
         for _ in 0..6 {
             let mid = 0.5 * (lo + hi);
-            let candidate = self.create_text_layout(text, max_w, max_h, mid, false)?;
+            let candidate =
+                self.create_text_layout(text, max_w, max_h, mid, false, is_multiline)?;
             if layout_fits(&candidate, max_w, max_h) {
                 best_size = mid;
                 lo = mid;
@@ -754,7 +794,8 @@ impl DirectCompositionRenderer {
             }
         }
 
-        let final_layout = self.create_text_layout(text, max_w, max_h, best_size, false)?;
+        let final_layout =
+            self.create_text_layout(text, max_w, max_h, best_size, false, is_multiline)?;
         Ok((best_size, final_layout))
     }
 
@@ -765,10 +806,11 @@ impl DirectCompositionRenderer {
         max_h: f32,
         font_size: f32,
         semi_bold: bool,
+        is_multiline: bool,
     ) -> Result<IDWriteTextLayout, RenderError> {
         let quantized_size_x2 = (font_size * 2.0).round().max(1.0) as u32;
         let actual_size = (quantized_size_x2 as f32) * 0.5;
-        let fmt_key = (quantized_size_x2, semi_bold);
+        let fmt_key = (quantized_size_x2, semi_bold, is_multiline);
 
         let format = if let Some(cached) = self.format_cache.borrow().get(&fmt_key).cloned() {
             cached
@@ -802,7 +844,11 @@ impl DirectCompositionRenderer {
                     format.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT)?;
                     format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
                 }
-                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                if is_multiline {
+                    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+                } else {
+                    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                }
                 format
             };
             self.format_cache.borrow_mut().insert(fmt_key, created.clone());
@@ -916,9 +962,9 @@ pub(crate) fn compute_neighbor_bounds(
 #[inline]
 fn box_padding_for_height(raw_h: f32) -> (f32, f32) {
     if raw_h < 20.0 {
-        (3.0, 1.5)
+        (2.0, 1.0)
     } else {
-        (4.0, 2.0)
+        (2.5, 1.0)
     }
 }
 

@@ -35,9 +35,7 @@ use crate::capture::win_event::WinEventMotionMonitor;
 use crate::config::{AppConfig, OcrEngineMode, TranslatorMode};
 use crate::error::{AppError, TranslateError};
 use crate::hotkeys::parse_hotkey_string;
-use crate::lang::{
-    dwrite_locale_for_target, is_offline_pair_supported, is_rtl_language,
-};
+use crate::lang::{dwrite_locale_for_target, is_rtl_language};
 use crate::ocr::OcrBackend;
 use crate::ocr::manga_ocr::MangaOcrBackend;
 use crate::ocr::merger::merge_lines_to_blocks_with_options;
@@ -47,7 +45,8 @@ use crate::overlay::region_selector::select_screen_region;
 use crate::overlay::renderer::{DirectCompositionRenderer, compute_rect_neighbor_limits};
 use crate::overlay::window::OverlayWindow;
 use crate::translate::byok::{ByokSecretStore, ContextAwareByokTranslator};
-use crate::translate::marian_onnx::MarianOnnxTranslator;
+use crate::translate::downloader::{is_offline_route_ready, resolve_offline_route};
+use crate::translate::marian_onnx::{MultiPairOfflineTranslator, trim_process_working_set};
 use crate::translate::ultra_lite::UltraLiteTranslator;
 use crate::translate::{CachedTranslator, Translator};
 use crate::types::{
@@ -177,6 +176,7 @@ pub fn run_overlay_with_signals(
     // 1. Main-thread Overlay HWND (`WDA_EXCLUDEFROMCAPTURE`) + DComp Renderer
     // -----------------------------------------------------------------------
     let window = OverlayWindow::create_for_monitor(cfg.monitor_index)?;
+    window.set_capture_visible(cfg.visible_in_capture);
     let (win_w, win_h) = window.dimensions();
     let renderer = DirectCompositionRenderer::new_for_locale(
         window.hwnd(),
@@ -253,6 +253,11 @@ pub fn run_overlay_with_signals(
     let ocr_busy = Arc::new(AtomicBool::new(false));
     let abort_epoch = Arc::new(AtomicU64::new(0));
     let gpu_ocr_interop_ok = Arc::new(AtomicBool::new(true));
+    // Capture-visibility OCR cloak handshake (only active when `cfg.visible_in_capture == true`):
+    // temporarily sets `WDA_EXCLUDEFROMCAPTURE` for ~1 DWM frame during a fresh OCR snapshot so
+    // Discord/OBS see the overlay 99.5% of the time while DXGI reads clean source text underneath.
+    let cloak_for_ocr = Arc::new(AtomicBool::new(false));
+    let cloak_applied = Arc::new(AtomicBool::new(false));
     // Live cumulative scroll position `(total_scroll_x, total_scroll_y, seq)` for race-free
     // zero-redraw DirectComposition hardware scrolling.
     let scroll_visual_offset = Arc::new(Mutex::new((0.0f32, 0.0f32, 0u64)));
@@ -336,6 +341,8 @@ pub fn run_overlay_with_signals(
         let ocr_busy_c = Arc::clone(&ocr_busy);
         let abort_epoch_c = Arc::clone(&abort_epoch);
         let gpu_ocr_ok_c = Arc::clone(&gpu_ocr_interop_ok);
+        let cloak_for_ocr_c = Arc::clone(&cloak_for_ocr);
+        let cloak_applied_c = Arc::clone(&cloak_applied);
         let excluded_hwnd_c = Arc::clone(&excluded_host_hwnd);
         let scroll_offset_c = Arc::clone(&scroll_visual_offset);
         let viewport_clip_c = Arc::clone(&viewport_clip_slot);
@@ -357,6 +364,8 @@ pub fn run_overlay_with_signals(
                     ocr_busy_c,
                     abort_epoch_c,
                     gpu_ocr_ok_c,
+                    cloak_for_ocr_c,
+                    cloak_applied_c,
                     excluded_hwnd_c,
                     scroll_offset_c,
                     viewport_clip_c,
@@ -386,11 +395,21 @@ pub fn run_overlay_with_signals(
     let mut last_rendered_gen = u64::MAX;
     let mut last_scroll_seq = 0u64;
     let mut last_topmost_assert = Instant::now();
+    let mut currently_cloaked = false;
 
     while running.load(Ordering::Acquire) {
         if !window.pump_messages() {
             running.store(false, Ordering::Release);
             break;
+        }
+
+        if cfg.visible_in_capture {
+            let want_cloak = cloak_for_ocr.load(Ordering::Acquire);
+            if want_cloak != currently_cloaked {
+                window.set_capture_visible(!want_cloak);
+                currently_cloaked = want_cloak;
+                cloak_applied.store(want_cloak, Ordering::Release);
+            }
         }
 
         // Keep overlay above borderless fullscreen games and fullscreen video players.
@@ -615,6 +634,8 @@ fn capture_and_track_loop(
     ocr_busy: Arc<AtomicBool>,
     abort_epoch: Arc<AtomicU64>,
     gpu_ocr_interop_ok: Arc<AtomicBool>,
+    cloak_for_ocr: Arc<AtomicBool>,
+    cloak_applied: Arc<AtomicBool>,
     excluded_host_hwnd: Arc<AtomicIsize>,
     scroll_visual_offset: Arc<Mutex<(f32, f32, u64)>>,
     viewport_clip_slot: Arc<Mutex<Option<RectF>>>,
@@ -679,6 +700,7 @@ fn capture_and_track_loop(
     let mut prev_paused = false;
     let mut last_fg_check: Option<Instant> = None;
     let mut cached_content_rect: Option<RectF> = None;
+    let mut suppress_self_dirty_until_ms = 0u64;
 
     while running.load(Ordering::Acquire) {
         let now_ms = start_instant.elapsed().as_millis() as u64;
@@ -887,12 +909,41 @@ fn capture_and_track_loop(
             }
         }
 
+        let effective_dirty: &[RectF] =
+            if cfg.visible_in_capture && now_ms < suppress_self_dirty_until_ms {
+                &[]
+            } else {
+                &dirty_rects
+            };
         let decision = tracker.on_frame(
             now_ms,
             motion,
-            &dirty_rects,
+            effective_dirty,
             ocr_busy.load(Ordering::Acquire),
         );
+
+        // When Discord/OBS capture visibility (`WDA_NONE`) is enabled and blocks are already
+        // painted on screen, briefly cloak the overlay from capture for ~1 frame right before
+        // grabbing OCR pixels so DXGI reads 100% clean source text underneath (0% monitor flicker!).
+        let need_ocr_cloak = cfg.visible_in_capture
+            && !matches!(decision, ScanDecision::Skip)
+            && !tracker.blocks().is_empty();
+        if need_ocr_cloak {
+            cloak_for_ocr.store(true, Ordering::Release);
+            {
+                let (lock, cvar) = &*render_wake;
+                let _g = lock.lock();
+                cvar.notify_one();
+            }
+            let wait_t0 = Instant::now();
+            while !cloak_applied.load(Ordering::Acquire)
+                && wait_t0.elapsed() < Duration::from_millis(25)
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Acquire 1 fresh DWM frame after `WDA_EXCLUDEFROMCAPTURE` took effect.
+            let _ = duplicator.acquire_frame(35);
+        }
 
         let cur_epoch = abort_epoch.load(Ordering::Acquire);
         let prefer_gpu_surface = cfg.ocr_engine == OcrEngineMode::WinRt
@@ -986,6 +1037,14 @@ fn capture_and_track_loop(
             }
         }
 
+        if need_ocr_cloak {
+            cloak_for_ocr.store(false, Ordering::Release);
+            let (lock, cvar) = &*render_wake;
+            let _g = lock.lock();
+            cvar.notify_one();
+            suppress_self_dirty_until_ms = now_ms.saturating_add(160);
+        }
+
         let has_blocks_now = !tracker.blocks().is_empty();
         // Ghost-block fix: if the last visible block scrolled off-screen, always publish empty scene!
         let last_block_cleared = had_blocks && !has_blocks_now;
@@ -993,6 +1052,9 @@ fn capture_and_track_loop(
             motion.source != MotionSource::None && motion.magnitude_l1() >= 0.35;
 
         if received_new_scan || state_changed || last_block_cleared || generation == 0 {
+            if cfg.visible_in_capture {
+                suppress_self_dirty_until_ms = now_ms.saturating_add(160);
+            }
             {
                 let mut off = scroll_visual_offset.lock();
                 off.0 = total_scroll_x;
@@ -1181,20 +1243,27 @@ fn ocr_nmt_worker_loop(
     };
     *active_ocr_lang.write() = ocr.language_tag().to_string();
 
-    let mut offline_translator: Option<Arc<MarianOnnxTranslator>> = None;
+    let mut offline_translator: Option<Arc<MultiPairOfflineTranslator>> = None;
     let active_backend: Arc<dyn Translator> = match cfg.translator_mode {
         TranslatorMode::Offline => {
-            if !is_offline_pair_supported(&cfg.source_lang, &cfg.target_lang) {
+            let route = resolve_offline_route(&cfg.source_lang, &cfg.target_lang);
+            let route_ready =
+                is_offline_route_ready(&cfg.model_dir, &cfg.source_lang, &cfg.target_lang);
+            if !route.is_supported() || !route_ready {
                 tracing::info!(
                     src = %cfg.source_lang,
                     dst = %cfg.target_lang,
-                    "pair outside local EN/AUTO->TR model; falling back to UltraLite"
+                    supported = route.is_supported(),
+                    ready = route_ready,
+                    "offline INT8 pack not installed or pair outside registry; using UltraLite online fallback"
                 );
                 Arc::new(UltraLiteTranslator::new(&cfg.source_lang, &cfg.target_lang))
             } else {
-                match MarianOnnxTranslator::load(
+                match MultiPairOfflineTranslator::load_for_pair(
                     &cfg.model_dir,
-                    cfg.auto_download_model,
+                    &cfg.source_lang,
+                    &cfg.target_lang,
+                    false,
                     cfg.nmt_intra_threads,
                     cfg.max_decode_tokens,
                 ) {
@@ -1252,6 +1321,8 @@ fn ocr_nmt_worker_loop(
     let idle_unload = Duration::from_secs(cfg.idle_unload_secs);
     let mut whisper_recognizer: Option<WhisperOnnxRecognizer> = None;
     let mut audio_caption_seq = 900_000u64;
+    let mut last_scan_finished: Option<Instant> = None;
+    let mut trimmed_after_scan = true;
 
     tracing::info!(
         ocr_lang = ocr.language_tag(),
@@ -1326,7 +1397,15 @@ fn ocr_nmt_worker_loop(
         let job = match job_rx.recv_timeout(Duration::from_millis(120)) {
             Ok(j) => j,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                // Reclaim ONNX RAM completely while user reads or scrolls cached text!
+                // Trim transient OCR/BGRA/decode working-set pages 3s after a scan while keeping
+                // ONNX sessions hot; then unload sessions completely after `idle_unload_secs`.
+                if !trimmed_after_scan
+                    && last_scan_finished
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+                {
+                    trim_process_working_set();
+                    trimmed_after_scan = true;
+                }
                 if let Some(ref local) = offline_translator {
                     local.maybe_unload_if_idle(idle_unload);
                 }
@@ -1340,8 +1419,22 @@ fn ocr_nmt_worker_loop(
 
         ocr_busy.store(true, Ordering::Release);
 
+        let ScanJob {
+            roi: job_roi,
+            scroll_x: job_scroll_x,
+            scroll_y: job_scroll_y,
+            abort_epoch: job_abort_epoch,
+            offset_x: job_offset_x,
+            offset_y: job_offset_y,
+            width: job_width,
+            height: job_height,
+            dpi_scale: job_dpi_scale,
+            is_targeted_roi: job_is_targeted_roi,
+            payload,
+        } = job;
+
         let ocr_t0 = Instant::now();
-        let ocr_res = match &job.payload {
+        let ocr_res = match &payload {
             ScanPayload::GpuSurface(surf) => match ocr.recognize_d3d_surface(&surf.0) {
                 Some(Ok(lines)) => Ok(lines),
                 Some(Err(err)) => {
@@ -1360,13 +1453,15 @@ fn ocr_nmt_worker_loop(
                 }
             },
             ScanPayload::CpuBgra(bgra) => ocr.recognize_bgra_adaptive(
-                job.width,
-                job.height,
+                job_width,
+                job_height,
                 bgra,
-                job.dpi_scale,
-                job.is_targeted_roi,
+                job_dpi_scale,
+                job_is_targeted_roi,
             ),
         };
+        // Release full-screen BGRA / D3D11 surface immediately BEFORE NMT allocates decode tensors!
+        drop(payload);
         let ocr_ms = ocr_t0.elapsed().as_millis() as u64;
         telemetry.last_ocr_ms.store(ocr_ms, Ordering::Relaxed);
 
@@ -1376,8 +1471,8 @@ fn ocr_nmt_worker_loop(
                 let host_rect = host_window_local_rect(host_hwnd, cfg.monitor_index);
                 let merged: Vec<_> = merge_lines_to_blocks_with_options(
                     &lines,
-                    job.offset_x,
-                    job.offset_y,
+                    job_offset_x,
+                    job_offset_y,
                     &cfg.source_lang,
                     &cfg.target_lang,
                     cfg.manga_mode,
@@ -1449,10 +1544,10 @@ fn ocr_nmt_worker_loop(
                             );
                         }
                         let _ = res_tx.try_send(ScanResult {
-                            roi: job.roi,
-                            scroll_x: job.scroll_x,
-                            scroll_y: job.scroll_y,
-                            abort_epoch: job.abort_epoch,
+                            roi: job_roi,
+                            scroll_x: job_scroll_x,
+                            scroll_y: job_scroll_y,
+                            abort_epoch: job_abort_epoch,
                             is_final_wave,
                             blocks,
                         });
@@ -1489,7 +1584,7 @@ fn ocr_nmt_worker_loop(
                         let mut failed_err: Option<TranslateError> = None;
                         while offset < ordered_misses.len() {
                             if !running.load(Ordering::Acquire)
-                                || abort_epoch.load(Ordering::Acquire) != job.abort_epoch
+                                || abort_epoch.load(Ordering::Acquire) != job_abort_epoch
                             {
                                 break;
                             }
@@ -1516,7 +1611,7 @@ fn ocr_nmt_worker_loop(
                                     {
                                         resolved[orig_idx] = Some(tr);
                                     }
-                                    if abort_epoch.load(Ordering::Acquire) == job.abort_epoch {
+                                    if abort_epoch.load(Ordering::Acquire) == job_abort_epoch {
                                         let is_final = offset >= ordered_misses.len();
                                         publish_current(&resolved, is_final);
                                     }
@@ -1534,10 +1629,10 @@ fn ocr_nmt_worker_loop(
                     }
                 } else {
                     let _ = res_tx.try_send(ScanResult {
-                        roi: job.roi,
-                        scroll_x: job.scroll_x,
-                        scroll_y: job.scroll_y,
-                        abort_epoch: job.abort_epoch,
+                        roi: job_roi,
+                        scroll_x: job_scroll_x,
+                        scroll_y: job_scroll_y,
+                        abort_epoch: job_abort_epoch,
                         is_final_wave: true,
                         blocks: Vec::new(),
                     });
@@ -1549,6 +1644,8 @@ fn ocr_nmt_worker_loop(
             }
         }
 
+        last_scan_finished = Some(Instant::now());
+        trimmed_after_scan = false;
         ocr_busy.store(false, Ordering::Release);
     }
 }

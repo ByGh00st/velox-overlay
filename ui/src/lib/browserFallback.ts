@@ -9,6 +9,7 @@ import type {
   LanguageCatalog,
   LanguageEntry,
   MonitorDescriptor,
+  OfflinePairInfo,
   PreviewTranslation,
 } from "../types/ipc";
 
@@ -74,6 +75,7 @@ function defaultBrowserConfig(): AppConfig {
     idle_unload_secs: 20,
     enable_gpu_optical_flow: true,
     low_impact_scheduling: true,
+    visible_in_capture: false,
     min_font_size: 9.5,
     max_font_size: 42,
     mask_opacity: 0.95,
@@ -143,7 +145,59 @@ function byokStatusFor(provider: ByokProvider): ByokKeyStatus {
   };
 }
 
+const browserOfflinePairs: OfflinePairInfo[] = [
+  { pair_id: "en-tr", src: "en", dst: "tr", engine: "firefox_int8", approx_mb: 34.0, installed: true, disk_bytes: 35_651_584 },
+  { pair_id: "en-es", src: "en", dst: "es", engine: "firefox_int8", approx_mb: 55.7, installed: false, disk_bytes: 0 },
+  { pair_id: "en-de", src: "en", dst: "de", engine: "firefox_int8", approx_mb: 55.6, installed: false, disk_bytes: 0 },
+  { pair_id: "en-fr", src: "en", dst: "fr", engine: "firefox_int8", approx_mb: 55.7, installed: false, disk_bytes: 0 },
+  { pair_id: "en-it", src: "en", dst: "it", engine: "firefox_int8", approx_mb: 55.6, installed: false, disk_bytes: 0 },
+  { pair_id: "en-pt", src: "en", dst: "pt", engine: "firefox_int8", approx_mb: 55.7, installed: false, disk_bytes: 0 },
+  { pair_id: "en-ru", src: "en", dst: "ru", engine: "firefox_int8", approx_mb: 55.9, installed: false, disk_bytes: 0 },
+  { pair_id: "en-uk", src: "en", dst: "uk", engine: "firefox_int8", approx_mb: 56.0, installed: false, disk_bytes: 0 },
+  { pair_id: "en-ar", src: "en", dst: "ar", engine: "firefox_int8", approx_mb: 55.8, installed: false, disk_bytes: 0 },
+  { pair_id: "en-zh", src: "en", dst: "zh", engine: "firefox_int8", approx_mb: 55.6, installed: false, disk_bytes: 0 },
+  { pair_id: "en-ja", src: "en", dst: "ja", engine: "firefox_int8", approx_mb: 55.6, installed: false, disk_bytes: 0 },
+  { pair_id: "en-ko", src: "en", dst: "ko", engine: "firefox_int8", approx_mb: 55.6, installed: false, disk_bytes: 0 },
+  { pair_id: "en-hi", src: "en", dst: "hi", engine: "firefox_int8", approx_mb: 34.4, installed: false, disk_bytes: 0 },
+  { pair_id: "en-nl", src: "en", dst: "nl", engine: "firefox_int8", approx_mb: 55.6, installed: false, disk_bytes: 0 },
+  { pair_id: "en-pl", src: "en", dst: "pl", engine: "firefox_int8", approx_mb: 55.7, installed: false, disk_bytes: 0 },
+  { pair_id: "en-sv", src: "en", dst: "sv", engine: "opus_int8", approx_mb: 101.2, installed: false, disk_bytes: 0 },
+  { pair_id: "de-en", src: "de", dst: "en", engine: "firefox_int8", approx_mb: 55.6, installed: false, disk_bytes: 0 },
+  { pair_id: "fr-en", src: "fr", dst: "en", engine: "firefox_int8", approx_mb: 55.7, installed: false, disk_bytes: 0 },
+  { pair_id: "es-en", src: "es", dst: "en", engine: "firefox_int8", approx_mb: 55.7, installed: false, disk_bytes: 0 },
+  { pair_id: "it-en", src: "it", dst: "en", engine: "firefox_int8", approx_mb: 55.6, installed: false, disk_bytes: 0 },
+  { pair_id: "pt-en", src: "pt", dst: "en", engine: "firefox_int8", approx_mb: 55.7, installed: false, disk_bytes: 0 },
+  { pair_id: "ru-en", src: "ru", dst: "en", engine: "firefox_int8", approx_mb: 56.0, installed: false, disk_bytes: 0 },
+  { pair_id: "uk-en", src: "uk", dst: "en", engine: "firefox_int8", approx_mb: 34.3, installed: false, disk_bytes: 0 },
+  { pair_id: "nl-en", src: "nl", dst: "en", engine: "firefox_int8", approx_mb: 55.6, installed: false, disk_bytes: 0 },
+  { pair_id: "pl-en", src: "pl", dst: "en", engine: "firefox_int8", approx_mb: 55.7, installed: false, disk_bytes: 0 },
+  { pair_id: "tr-en", src: "tr", dst: "en", engine: "opus_int8", approx_mb: 107.4, installed: false, disk_bytes: 0 },
+  { pair_id: "ja-en", src: "ja", dst: "en", engine: "opus_int8", approx_mb: 105.6, installed: false, disk_bytes: 0 },
+  { pair_id: "ko-en", src: "ko", dst: "en", engine: "opus_int8", approx_mb: 110.1, installed: false, disk_bytes: 0 },
+  { pair_id: "zh-en", src: "zh", dst: "en", engine: "opus_int8", approx_mb: 110.0, installed: false, disk_bytes: 0 },
+  { pair_id: "ar-en", src: "ar", dst: "en", engine: "opus_int8", approx_mb: 108.4, installed: false, disk_bytes: 0 },
+  { pair_id: "hi-en", src: "hi", dst: "en", engine: "opus_int8", approx_mb: 106.8, installed: false, disk_bytes: 0 },
+  { pair_id: "sv-en", src: "sv", dst: "en", engine: "opus_int8", approx_mb: 101.2, installed: false, disk_bytes: 0 },
+];
+
 function buildStatus(cfg: AppConfig): EngineStatus {
+  const src = cfg.source_lang === "auto" ? "en" : cfg.source_lang.toLowerCase();
+  const dst = cfg.target_lang.toLowerCase().startsWith("zh") ? "zh" : cfg.target_lang.toLowerCase();
+  const direct = browserOfflinePairs.find((p) => p.pair_id === `${src}-${dst}`);
+  const hop1 = src !== "en" && dst !== "en" ? browserOfflinePairs.find((p) => p.pair_id === `${src}-en`) : undefined;
+  const hop2 = src !== "en" && dst !== "en" ? browserOfflinePairs.find((p) => p.pair_id === `en-${dst}`) : undefined;
+  const routeKind = direct ? "direct" : hop1 && hop2 ? "pivot" : "unsupported";
+  const missing = direct
+    ? direct.installed ? [] : [direct.pair_id]
+    : hop1 && hop2
+      ? [hop1, hop2].filter((h) => !h.installed).map((h) => h.pair_id)
+      : [];
+  const routeReady = routeKind !== "unsupported" && missing.length === 0;
+  const routeLabel = direct
+    ? `Firefox INT8 (${src} → ${dst})`
+    : hop1 && hop2
+      ? `Firefox INT8 Pivot (${src} → en → ${dst})`
+      : "Online Fallback";
   return {
     running: runtimeState.running,
     visible: runtimeState.visible,
@@ -163,12 +217,16 @@ function buildStatus(cfg: AppConfig): EngineStatus {
       ? cfg.translator_mode === "ultra_lite"
         ? `ultra-lite (${cfg.source_lang}->${cfg.target_lang})`
         : cfg.translator_mode === "offline"
-          ? "opus-mt-tc-big-en-tr (ONNX)"
+          ? routeReady
+            ? routeLabel
+            : `ultra-lite (${cfg.source_lang}->${cfg.target_lang})`
           : `BYOK (${cfg.byok_provider})`
       : "Beklemede",
-    offline_model_ready: runtimeState.offlineReady,
-    offline_pair_supported:
-      (cfg.source_lang === "en" || cfg.source_lang === "auto") && cfg.target_lang === "tr",
+    offline_model_ready: routeReady,
+    offline_pair_supported: routeKind !== "unsupported",
+    offline_route_kind: routeKind,
+    offline_route_label: routeLabel,
+    offline_missing_pairs: missing,
     paddle_ocr_ready: runtimeState.paddleReady,
     paddle_ocr_pack: cfg.source_lang === "ja" ? "japanese" : "english",
     manga_ocr_ready: runtimeState.mangaReady,
@@ -281,7 +339,28 @@ export const browserFallbackApi = {
   },
   downloadOfflineModel: async (): Promise<string> => {
     runtimeState.offlineReady = true;
-    return "models/opus-mt-tc-big-en-tr";
+    const enTr = browserOfflinePairs.find((p) => p.pair_id === "en-tr");
+    if (enTr) {
+      enTr.installed = true;
+      enTr.disk_bytes = Math.round(enTr.approx_mb * 1024 * 1024);
+    }
+    return "en-tr";
+  },
+  listOfflinePairs: async (): Promise<OfflinePairInfo[]> =>
+    browserOfflinePairs.map((p) => ({ ...p })),
+  downloadOfflinePair: async (pairId: string): Promise<OfflinePairInfo> => {
+    const found = browserOfflinePairs.find((p) => p.pair_id === pairId);
+    if (!found) throw new Error(`Unknown pair: ${pairId}`);
+    found.installed = true;
+    found.disk_bytes = Math.round(found.approx_mb * 1024 * 1024);
+    return { ...found };
+  },
+  deleteOfflinePair: async (pairId: string): Promise<boolean> => {
+    const found = browserOfflinePairs.find((p) => p.pair_id === pairId);
+    if (!found) return false;
+    found.installed = false;
+    found.disk_bytes = 0;
+    return true;
   },
   setupLocalEnglishToTurkish: async (): Promise<EngineStatus> => {
     runtimeState.offlineReady = true;

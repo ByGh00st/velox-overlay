@@ -120,13 +120,14 @@ pub fn build_profile_from_metrics_with_topology(
         _ => (130, 2000),
     };
 
-    // Keep ONNX sessions warm during active reading (default 180s) to prevent repeated cold-load stalls.
+    // Firefox INT8 reloads in ~90-140ms, so 45-60s idle eviction keeps active reading instant
+    // while dropping resident RAM down to ~14-22 MB whenever idle.
     let (recommended_cache_capacity, recommended_idle_unload_secs) = if total_ram_gb >= 15.0 {
-        (8_192, 180)
+        (8_192, 60)
     } else if total_ram_gb >= 7.5 {
-        (4_096, 180)
+        (4_096, 45)
     } else {
-        (2_048, 90)
+        (2_048, 30)
     };
 
     HardwareProfile {

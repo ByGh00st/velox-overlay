@@ -39,10 +39,11 @@ Click **Auto-Tune for PC** inside Overview (or *Settings & Hotkeys*) to inspect 
   },
   "target_fps": 60,
   "settle_delay_ms": 110,
-  "idle_unload_secs": 180,
+  "idle_unload_secs": 45,
   "nmt_intra_threads": 4,
   "enable_gpu_optical_flow": true,
   "low_impact_scheduling": false,
+  "visible_in_capture": false,
   "mask_opacity": 0.95
 }
 ```
@@ -51,8 +52,9 @@ Click **Auto-Tune for PC** inside Overview (or *Settings & Hotkeys*) to inspect 
 - `translator_mode`: `"offline"` (Local ONNX), `"ultra_lite"` (Fast Online), or `"byok"` (DeepL / Gemini / OpenAI / Local Ollama).
 - `ocr_engine`: `"winrt"`, `"paddle_onnx"`, or `"manga_ocr"`.
 - `settle_delay_ms`: Delay after scroll stops before running the L1-cached `±0 px` alignment re-snap (default `110 ms`).
-- `idle_unload_secs`: Seconds of inactivity before unloading local ONNX sessions (`MarianMT` / `Whisper`) to reclaim working-set RAM (default `180 s`).
+- `idle_unload_secs`: Seconds of inactivity before unloading local ONNX sessions (`MarianMT` / `Whisper`) to reclaim working-set RAM (default `45 s`).
 - `low_impact_scheduling`: Enables Windows EcoQoS + `THREAD_PRIORITY_BELOW_NORMAL` for background workers when prioritizing competitive game FPS.
+- `visible_in_capture`: When `false` (default), sets `WDA_EXCLUDEFROMCAPTURE` so overlays stay private; set `true` to show translated overlays on Discord/OBS screen share (uses an automatic 1-frame OCR cloak handshake).
 
 ## 3. Global Hotkeys
 

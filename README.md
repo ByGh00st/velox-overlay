@@ -7,7 +7,8 @@
   ![Platform](https://img.shields.io/badge/Platform-Windows%2010%202004%2B%20%2F%2011-0078D4?style=flat-square&logo=windows)
   ![Rust](https://img.shields.io/badge/Rust-2024%20Edition-DEA584?style=flat-square&logo=rust)
   ![Tauri](https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%2019-24C8DB?style=flat-square&logo=tauri)
-  ![Local RAM](https://img.shields.io/badge/Local%20INT8%20RAM-~76%20MB-10B981?style=flat-square)
+  ![Local RAM](https://img.shields.io/badge/Local%20INT8%20RAM-~22--36%20MB-10B981?style=flat-square)
+  ![Offline Pairs](https://img.shields.io/badge/Offline%20INT8-32%20Packs%20%2F%20272%20Pairs-2563EB?style=flat-square)
   ![Lite RAM](https://img.shields.io/badge/Ultra--Lite%20RAM-~16%20MB-059669?style=flat-square)
   ![GPU Idle](https://img.shields.io/badge/Idle%20GPU-0.0%25-2563EB?style=flat-square)
   ![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-6366F1?style=flat-square)
@@ -33,7 +34,7 @@
 Full deep-dive guides, hardware tuning references, engine setup walkthroughs, and troubleshooting live in the **[Velox Overlay Wiki](wiki/Home.md)** (also published on the [GitHub Wiki](https://github.com/ByGh00st/velox-overlay/wiki)):
 
 - **[Architecture & Scroll Pipeline](wiki/Architecture-and-Pipeline.md)** — `WDA_EXCLUDEFROMCAPTURE`, 1px 8-strip keyframe HLSL flow, zero-redraw `IDCompositionVisual::SetOffsetY`, viewport clipping, and hysteresis box locking
-- **[Translation Engines & Models](wiki/Translation-Engines-and-Models.md)** — Local-First Firefox/Bergamot INT8 ONNX (`~76 MB` RAM), Ultra-Lite Online, Context-Aware BYOK / Ollama, and universal 19-language same-language guard
+- **[Translation Engines & Models](wiki/Translation-Engines-and-Models.md)** — **32 on-demand INT8 ONNX packs** (`24 Firefox INT8` + `8 Opus-MT INT8`) + **240 automatic 2-hop EN pivot pairs = 272 offline pairs** (`~22–36 MB` active RAM on Firefox INT8), Ultra-Lite Online, Context-Aware BYOK / Ollama, and universal 19-language same-language guard
 - **[OCR & Language Support](wiki/OCR-and-Language-Support.md)** — Adaptive small-text WinRT OCR upscaling, PaddleOCR PP-OCRv5 ONNX, MangaOCR ViT+BERT ONNX, and 20-language CJK/RTL support
 - **[Games, Movies & Live Audio](wiki/Games-Movies-and-Audio.md)** — Borderless fullscreen `HWND_TOPMOST`, Cinema/Game Subtitle Mode (`Ctrl+Alt+G`), 100% local WASAPI + Whisper-Tiny captions (`Ctrl+Alt+A`), and Manga/Webtoon mode
 - **[Configuration & Hotkeys](wiki/Configuration-and-Hotkeys.md)** — Automatic Hardware Profile tuning, full `config.json` schema, multi-monitor PerMonitorV2 DPI, and custom hotkey bindings
@@ -65,18 +66,18 @@ A clean 4-tab Windows 11 desktop interface built with **Tauri v2 + React 19 + st
 | **Stack** | Rust / Tauri v2 | C++ / Cloud | C# (.NET) | Python / Qt | Electron | Native / Web |
 | **In-Place Overlay** | **✅ Yes** | ✅ Static | ❌ Box | ⚠️ Floating | ⚠️ Boxes | ❌ Popup |
 | **Hardware Scroll Lock** | **✅ ≤1-Frame (60–240+ Hz)** | ❌ No | ❌ No | ❌ No | ❌ No | ❌ No |
-| **No Self-Capture** | **✅ `WDA_EXCLUDEFROMCAPTURE`** | ⚠️ Partial | — | — | ⚠️ Partial | — |
-| **Active RAM** | **~16 MB Lite / ~76 MB Local INT8** | 150–400 MB | 250–900 MB | 200–700 MB | 450–950 MB | 180–350 MB |
+| **No Self-Capture** | **✅ `WDA_EXCLUDEFROMCAPTURE` (+ OBS/Discord Toggle)** | ⚠️ Partial | — | — | ⚠️ Partial | — |
+| **Active RAM** | **~16 MB Lite / ~22–36 MB Firefox INT8** | 150–400 MB | 250–900 MB | 200–700 MB | 450–950 MB | 180–350 MB |
 | **Idle GPU / Static CPU** | **0.0% / 0%** | Low–Med | Low–Med | Low–Med | Medium | 0.0% |
-| **Offline Translation** | **INT8 ONNX (EN→TR) / Ollama** | ❌ Cloud | OCR Only | ✅ Plugins | OCR + Local | ❌ Cloud |
+| **Offline Translation** | **✅ 32 INT8 Packs (272 Pairs) / Ollama** | ❌ Cloud | OCR Only | ✅ Plugins | OCR + Local | ❌ Cloud |
 | **Games & Live Audio** | **✅ Sub + Local WASAPI** | ⚠️ Manual Box | ✅ Box Mode | ✅ Hook + Box | ⚠️ Manual Box | ❌ No |
 | **Same-Language Guard** | **✅ Universal (19 Languages)** | ⚠️ Basic | ❌ No | ⚠️ Partial | ❌ No | ✅ Yes |
 
 ### Where Competitors Still Win (100% Transparent)
 - **Visual Novel Memory Hooking & Japanese Dictionaries:** **LunaTranslator** and **YomiNinja** (with Yomitan) remain the best choice for Japanese visual novels requiring direct process memory hooks and interactive furigana dictionary popups.
 - **Heavily Warped Hand-Painted SFX:** Velox includes three local OCR engines (**WinRT OCR**, **PaddleOCR PP-OCRv5 ONNX**, and **MangaOCR ViT+BERT ONNX**), though heavily stylized hand-lettered comic SFX can still challenge any local OCR compared to large cloud vision models.
-- **Built-In Offline Language Coverage:** The bundled 34.5 MB local ONNX INT8 model currently targets **English → Turkish**; for 100% offline multi-language prose across all 20 languages, use the **1-click Local Ollama presets** (`qwen2.5:3b`, `gemma3:4b`, `llama3.2:3b`) in BYOK mode.
-- **Where Velox Overlay Leads:** Native Rust performance, hardware-agnostic **≤1-frame zero-redraw scroll locking across 60–240+ Hz**, **~76 MB local INT8 NMT** (`~16 MB` in Ultra-Lite), **0.0% idle GPU & 0% static-page CPU**, **adaptive small-text OCR**, **universal 19-language same-language suppression**, **jitter-free hysteresis box locking**, and **100% local WASAPI + Whisper-Tiny audio captions**.
+- **Greek (`el`) Offline Pack:** 17 of 18 supported languages (`18/19` codes including `zh-CN`/`zh-TW`) now translate **100% offline in every direction (`272 pairs`)** via 32 on-demand SHA-256 verified INT8 ONNX packs; only Greek (`el`) currently uses Online Fallback or Local Ollama because no compact INT8 ONNX export exists yet.
+- **Where Velox Overlay Leads:** Native Rust performance, hardware-agnostic **≤1-frame zero-redraw scroll locking across 60–240+ Hz**, **32 on-demand INT8 packs / 272 offline pairs** at **`~22–36 MB` active RAM** (`~16 MB` in Ultra-Lite), **0.0% idle GPU & 0% static-page CPU**, **zero-copy SWAR small-text OCR**, **universal 19-language same-language suppression**, **pixel-flush jitter-free hysteresis box locking**, optional **Discord/OBS stream visibility**, and **100% local WASAPI + Whisper-Tiny audio captions**.
 
 ---
 
@@ -87,20 +88,22 @@ A clean 4-tab Windows 11 desktop interface built with **Tauri v2 + React 19 + st
 </div>
 
 ### Core Engineering Architecture
-1. **Zero Self-Capture Feedback Loop:** The click-through overlay HWND sets `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`. You see the translated overlays on screen while DXGI Desktop Duplication captures clean underlying source pixels with zero hide-capture-show flicker.
+1. **Zero Self-Capture Feedback Loop (+ Optional Discord/OBS Visibility):** By default, the click-through overlay HWND sets `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` so DXGI Desktop Duplication captures clean underlying source pixels with zero flicker while keeping overlays private. Enabling **Show Overlay on Screen Share (Discord / OBS)** switches to `WDA_NONE` and uses an automatic 1-frame OCR cloak handshake (`160 ms` self-dirty suppression) so viewers see your live translations without self-capture loops.
 2. **Universal ≤1-Frame Hardware Scroll Engine (60–240+ Hz, Any GPU/Resolution):**
    - **1px Full-Vertical 8-Strip Keyframe Correlation (`cs_5_0` HLSL):** Dynamically scales to any monitor height (720p–4K, ultrawide, portrait), excludes static browser chrome/taskbar margins, uses contrast-aware 12-tap row signatures anchored to a keyframe (with automatic long-scroll re-anchoring), and requires trimmed-median consensus so smooth-scroll tails never accumulate quantization drift.
    - **Zero-Redraw DirectComposition Scroll:** Active scrolling shifts rendered overlays purely via `IDCompositionVisual::SetOffsetY` + `Commit()` (`< 0.05 ms`, zero Direct2D redraws, zero `Present()` calls) inside a static 2-visual `IDCompositionRectangleClip` matching the foreground scrollable viewport so boxes never bleed over browser tabs or the taskbar.
    - **Coordinate-Compensated Waves & Instant Cancel:** Minor scroll tails shift completed scan coordinates seamlessly; large page jumps (`> 35%` viewport) immediately cancel stale in-flight NMT jobs via an `AtomicU64` generation epoch.
-3. **Rock-Solid Box Stability (Zero Popping or Grow/Shrink Jitter):**
+3. **Pixel-Flush Alignment & Rock-Solid Box Stability (Zero Popping or Jitter):**
    - **Wave-Invariant Precomputed Bounds:** Before streaming Wave 1 (`B = 4` micro-batches) publishes, neighbor expansion limits (`max_expand_w`, `max_expand_h`) are computed against *all* detected OCR blocks so early waves never grow and later shrink when neighboring waves arrive.
-   - **Hysteresis Deadband & Enclosing Dirty ROIs:** On static/hover/dirty scans, OCR micro-jitter (`<= 5 px` position or `<= 8×5 px` size) is frozen in place, and partial dirty rectangles automatically expand to enclose any intersected multi-line paragraph so paragraphs are never sliced in half. After scrolling stops, a single post-scroll settle pass snaps `(x, y)` to `±0 px` via L1 cache hits (`< 0.01 ms`, zero redundant NMT) while keeping box dimensions and font size locked.
-4. **Adaptive Small-Text OCR & Universal 19-Language Guard:**
-   - **Never Downscales:** Crops tightly to the foreground client viewport, applies adaptive bilinear upscaling (`1.45×` full viewport on standard DPI, `2.0×` targeted ROIs, `1.0×` native 4K high-DPI) + `16 px` edge-replicated border padding, and inverse-maps bounding boxes back to exact physical pixels (`±0.5 px`).
+   - **Fuzzy Geometry Lock & Enclosing Dirty ROIs:** On static/hover/dirty scans (`180 ms` debounce), OCR micro-jitter (`IoU >= 0.70` + `>= 80%` text similarity, `<= 5 px` shift) stays completely frozen with preserved background/foreground colors, and partial dirty rectangles expand to enclose intersected multi-line paragraphs. Multi-line paragraphs align flush top (`DWRITE_PARAGRAPH_ALIGNMENT_NEAR`) inside borderless `0.99`-opaque color-matched fills with tight `(2.0–2.5, 1.0)` padding.
+4. **Zero-Copy SWAR Small-Text OCR & Universal 19-Language Guard:**
+   - **Direct SWAR Upscaling into Locked `SoftwareBitmap`:** Never downscales frames; crops tightly to the foreground client viewport, runs packed-`u32` SWAR bilinear upscaling (`1.45×–2.0×` + `16 px` border pad, `1.0×` on native 4K) directly into the WinRT `SoftwareBitmap` buffer without intermediate 18 MB heap copies, and inverse-maps bounding boxes back to exact physical pixels (`±0.5 px`).
    - **Smart Auto-OCR Selection:** For `Auto → Target`, WinRT OCR never blindly defaults to `target_lang` when an English/non-target Latin pack is installed.
    - **Universal Same-Language Guard:** Competitive stopword, diacritic, morphological suffix, and Unicode script detection across all 19 supported languages prevents translating text that is already in the user's target language—while staying resilient to isolated OCR confusables on foreign prose/subtitles.
-5. **Fast Low-RAM Local NMT + Streaming Waves:**
-   - Default local `EN → TR` uses **Firefox Translations / Bergamot Student INT8 SSRU ONNX** (`34.5 MB` total, 6 SHA-256 pinned files, pure-Rust SentencePiece Unigram Viterbi tokenizer, automatic long-paragraph sentence splitting), strict low-RAM ONNX Runtime settings (`arena_allocator = false`, `memory_pattern = false`, `allow_spinning = 0`), progressive `B = 4` center-first streaming waves, and automatic idle session unloading (`180s` default, reclaiming RAM down to `~0.1 MB`).
+5. **Universal Multi-Language Local INT8 NMT (32 Packs / 272 Pairs, ~22–36 MB RAM):**
+   - **24 Firefox Translations / Bergamot Student INT8 SSRU packs** (`~34–56 MB` each) + **8 Xenova Opus-MT INT8 packs** (`~101–110 MB` each: `tr-en`, `ja-en`, `ko-en`, `zh-en`, `ar-en`, `hi-en`, `sv-en`, `en-sv`), all **on-demand 1-click downloadable** in *Languages & OCR* with pinned **SHA-256** verification and pure-Rust SentencePiece Unigram Viterbi tokenization.
+   - **Automatic 2-Hop English Pivot (`src → en → dst`):** Combines any `X → EN` + `EN → Y` pack locally (e.g. `JA → EN → TR` for offline manga, `KO → EN → TR` for webtoons, `DE → EN → TR`, `TR → EN → DE`) with strictly bounded RAM (**max 1 active session** for 1-hop, **max 2** for 2-hop).
+   - **Aggressive Low-RAM Engine:** Enforces `arena_allocator = false`, `memory_pattern = false`, `session.use_env_allocators = 1`, `session.disable_prepacking = 1`, `session.set_denormal_as_zero = 1`, post-load `K32EmptyWorkingSet`, `45s` default idle unload, and WebView2 teardown on *Hide to Tray*.
 6. **Hardware Auto-Profiler & Low-Impact Scheduling:**
    - Automatically detects physical CPU cores, monitor refresh rate (`EnumDisplaySettings`), DXGI GPU tier (discrete / iGPU / WARP fallback), and DPI scaling (`PerMonitorV2`) to configure optimal FPS, thread count, and motion backend for any Windows 10/11 PC.
 
@@ -112,13 +115,13 @@ Measured in `--release` on a **6-core x86-64 desktop CPU + 4 GB Direct3D 11 GPU 
 
 | Component / Metric | Measured Result | Notes |
 | :--- | :--- | :--- |
-| **Local INT8 NMT (`firefox-en-tr-int8`, 12 blocks)** | **129–168 ms** / screen (`~12 ms`/block) | Batched `B=4` streaming waves + auto sentence split |
-| **Local INT8 Active Working Set RAM** | **76.1 MB** active → **0.1 MB** after idle unload | `arena_allocator=false`, `memory_pattern=false`, 180s idle eviction |
+| **Local Firefox INT8 (`en-tr`, 12 blocks)** | **129–169 ms** / screen (`~12 ms`/block) | **25.2 MB** active RAM • `B=4` waves + auto sentence split |
+| **Local Multi-Pair & 2-Hop Pivot (`de→en→tr`, `ja→en→tr`)** | **21.9–36.5 MB** active RAM (Firefox / mixed pivot) | `tr→en` Opus-MT INT8: **114.6 MB** active RAM • `45s` idle eviction |
 | **CLI Headless RAM (`velox-overlay.exe`, Ultra-Lite)** | **14.3–14.8 MB** idle / **16.1 MB** active | Measured via `K32GetProcessMemoryInfo` (zero WebView) |
-| **Desktop Control Center (`velox-desktop.exe`)** | **~29–44 MB** native host | Closing Settings destroys `msedgewebview2.exe` completely |
+| **Desktop Control Center (`velox-desktop.exe`)** | **~29–44 MB** native host | *Hide to Tray* / closing UI destroys `msedgewebview2.exe` completely |
 | **1px 8-Strip HLSL Keyframe Flow** | **794 µs** (720p) • **1,348 µs** (1080p) • **1,437 µs** (1440p) | **0.00 px** drift across multi-step dense-text scroll |
 | **Zero-Redraw Hardware Scroll Commit** | **< 0.05 ms** (`SetOffsetY` + `Commit()`) | Zero D2D redraws, zero `Present()`, 2-visual viewport clip |
-| **Adaptive Small-Text WinRT OCR (10–12 px text)** | **4/4 lines** detected (`29.5 ms`, `±0.5 px` X accuracy) | `1.45×–2.0×` upscale + `16 px` border pad + exact inverse map |
+| **SWAR Zero-Copy Small-Text WinRT OCR (10–12 px)** | **4/4 lines** detected (**27.1 ms**, `±0.5 px` X accuracy) | Direct packed-`u32` upscale into locked `SoftwareBitmap` + `16 px` pad |
 | **L1 `xxh3_64` LRU Cache Hit (scroll-back & settle)** | **< 0.01 ms** | Zero redundant NMT calls on re-snap |
 | **Static Screen Idle CPU / GPU** | **0% CPU / 0.0% GPU** | Spatial dirty-rect clustering + event-driven DirectComposition |
 | **Live Local Audio (`WASAPI + Whisper-Tiny ONNX`)** | **100% local** 16 kHz VAD + 80-mel FFT | INT8 encoder + merged Q4 decoder (SHA-256 pinned) |
@@ -130,7 +133,7 @@ Measured in `--release` on a **6-core x86-64 desktop CPU + 4 GB Direct3D 11 GPU 
 - **Zero Telemetry & Zero Accounts:** No analytics, no crash-upload servers, no login walls, and no background auto-updaters.
 - **Local Capture & Local Audio Transcription:** Screen frames never leave your PC. Raw WASAPI audio is transcribed locally by Whisper-Tiny ONNX; only resulting text is translated by the selected engine.
 - **Transparent Engine Network Behavior:**
-  - **`Offline` (Local-First ONNX):** 100% local on-device translation for **English → Turkish** after the one-time 34.5 MB SHA-256 verified model download. Unsupported language pairs stop explicitly or route only when you choose Ultra-Lite/BYOK.
+  - **`Offline` (Local-First ONNX):** 100% local on-device translation across **32 on-demand SHA-256 verified INT8 packs** (`24 Firefox INT8` + `8 Opus-MT INT8`) and **240 automatic 2-hop English pivot pairs (272 pairs total)**. If a pack is not yet downloaded (or for Greek `el`), Velox seamlessly uses Ultra-Lite online fallback and displays a clear 1-click Download prompt in the UI.
   - **`Ultra-Lite` (Fast Online):** Sends detected text strings (never screenshots or audio) over HTTPS across all 20 languages, with L1 LRU caching and automatic rate-limit reporting.
   - **`BYOK` (Bring Your Own Key / Local Ollama):** Sends text + optional rolling dialogue context (`0–12` lines) to your configured DeepL, Gemini, OpenAI, or local Ollama endpoint (`127.0.0.1:11434`). Keys are stored locally in `%LOCALAPPDATA%\velox-overlay\secrets.json` and never exposed back to the UI over IPC.
 - **Model Integrity:** All ONNX downloads stream into `.part` staging files and are verified against pinned SHA-256 digests before activation.

@@ -1,14 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppConfig,
   AutoTuneResult,
   ByokKeyStatus,
   ByokProvider,
   CaptureRegion,
+  DownloadProgressEvent,
   EngineStatus,
   HardwareProfile,
   LanguageCatalog,
   MonitorDescriptor,
+  OfflinePairInfo,
   PreviewTranslation,
 } from "../types/ipc";
 import { browserFallbackApi } from "./browserFallback";
@@ -66,6 +69,28 @@ export const veloxApi = {
     isTauriRuntime()
       ? call<string>("download_offline_model")
       : browserFallbackApi.downloadOfflineModel(),
+  listOfflinePairs: (): Promise<OfflinePairInfo[]> =>
+    isTauriRuntime()
+      ? call<OfflinePairInfo[]>("list_offline_pairs")
+      : browserFallbackApi.listOfflinePairs(),
+  downloadOfflinePair: (pairId: string): Promise<OfflinePairInfo> =>
+    isTauriRuntime()
+      ? call<OfflinePairInfo>("download_offline_pair", { pairId })
+      : browserFallbackApi.downloadOfflinePair(pairId),
+  deleteOfflinePair: (pairId: string): Promise<boolean> =>
+    isTauriRuntime()
+      ? call<boolean>("delete_offline_pair", { pairId })
+      : browserFallbackApi.deleteOfflinePair(pairId),
+  onOfflinePackProgress: (
+    handler: (ev: DownloadProgressEvent) => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      return Promise.resolve(() => {});
+    }
+    return listen<DownloadProgressEvent>("offline-pack-progress", (e) => {
+      handler(e.payload);
+    });
+  },
   setupLocalEnglishToTurkish: (): Promise<EngineStatus> =>
     isTauriRuntime()
       ? call<EngineStatus>("setup_local_english_to_turkish")

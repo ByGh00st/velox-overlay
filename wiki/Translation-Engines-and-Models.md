@@ -2,18 +2,20 @@
 
 Velox Overlay supports three selectable translation architectures, all fronted by a lock-free **L1 `xxh3_64` whitespace-normalized LRU cache** (`< 0.01 ms` hits on scroll-back and post-scroll re-snaps) and protected by a **universal 19-language same-language guard**.
 
-## 1. Local-First Offline ONNX (`Offline` Mode)
+## 1. Local-First Offline ONNX (`Offline` Mode — 32 Packs / 272 Pairs)
 
-- **Default Model (`EN → TR`):** **Firefox Translations / Bergamot Student INT8 SSRU** (`marcosremar2/firefox-translations-ucast-onnx`, MPL-2.0, `~34.5 MB` total across 6 SHA-256 verified files).
-- **Pure-Rust SentencePiece Tokenizer:** Built-in protobuf parser + Unigram Viterbi decoder + `<0xXX>` byte fallback (`src/translate/marian_onnx.rs`).
+- **24 Firefox Translations / Bergamot Student INT8 SSRU Packs (`~34–56 MB` each):** All 24 verified pairs from `marcosremar2/firefox-translations-ucast-onnx` (MPL-2.0, pinned SHA-256) — 15 `en → target` (`tr, de, fr, es, it, pt, ru, uk, ar, zh, ja, ko, hi, nl, pl`) + 9 `src → en` (`de, fr, es, it, pt, ru, uk, nl, pl`).
+- **8 Xenova Opus-MT INT8 Packs (`~101–110 MB` each):** Pinned SHA-256 packs (`tr-en`, `ja-en`, `ko-en`, `zh-en`, `ar-en`, `hi-en`, `sv-en`, `en-sv`) completing bidirectional offline coverage across 17 languages (18 codes including `zh-CN`/`zh-TW`).
+- **Automatic 2-Hop English Pivot (`src → en → dst`):** Automatically runs `hop1 (src → en)` + `hop2 (en → dst)` 100% locally (240 pivot combinations, e.g. `ja → en → tr`, `ko → en → tr`, `zh → en → tr`, `de → en → tr`, `tr → en → de`) with strictly bounded RAM (**max 1 active session** for direct, **max 2** for pivot).
+- **Pure-Rust SentencePiece Tokenizer:** Built-in protobuf parser + Unigram Viterbi decoder + `<0xXX>` byte fallback (`src/translate/marian_onnx.rs`) for both Firefox INT8 and Opus-MT INT8 (zero `tokenizer.json` overhead).
 - **True Batched Decoding + Progressive Streaming Waves:**
   - Sorts cache misses center-viewport top-to-bottom and translates in `B = 4` micro-batch waves with static KV-cache names, length-sorted sub-batches, branchless argmax, and early per-sequence EOS termination.
-  - Long multi-sentence paragraphs are automatically split at sentence boundaries (preserving abbreviations like `Mr.`, `Mrs.`, `Dr.`, `St.`) so dense prose never truncates at decoder token limits.
+  - Long multi-sentence paragraphs are automatically split at sentence boundaries (preserving abbreviations like `Mr.`, `Mrs.`, `Dr.`, `St.` and Unicode terminators `。！？؟`) so dense prose never truncates.
 - **Measured Release Performance (6-core CPU):**
-  - **129–168 ms** for a full 12-block screen (`~12 ms`/block).
-  - **76.1 MB** active working set (`arena_allocator = false`, `memory_pattern = false`, `session.intra_op.allow_spinning = 0`).
-  - Automatically unloads ONNX sessions after `idle_unload_secs` (default `180s`) and trims the working set (`K32EmptyWorkingSet`) back down to **~0.1 MB**.
-- **Legacy Compatibility:** Existing `opus-mt-tc-big-en-tr` directories continue to load seamlessly if explicitly configured.
+  - **129–169 ms** for a full 12-block `en → tr` screen (`~12 ms`/block).
+  - **25.2 MB** active working set on `en → tr`, **21.9–36.5 MB** on multi-pair & 2-hop pivot (`de → en → tr`, `ja → en → tr`), and **114.6 MB** on direct `Opus-MT INT8 (tr → en)` (`arena_allocator = false`, `memory_pattern = false`, `session.use_env_allocators = 1`, `session.disable_prepacking = 1`, `session.set_denormal_as_zero = 1`, post-load `K32EmptyWorkingSet`).
+  - Automatically unloads ONNX sessions after `idle_unload_secs` (default `45s`) and trims the working set back down to **~0.1 MB**.
+- **On-Demand Downloads:** Install or remove any of the 32 packs individually inside *Languages & OCR* with live progress and pinned SHA-256 verification. Existing `opus-mt-tc-big-en-tr` directories remain backwards-compatible.
 
 ## 2. Fast Online (`Ultra-Lite` Mode)
 

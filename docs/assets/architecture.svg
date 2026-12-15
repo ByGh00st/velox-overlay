@@ -61,7 +61,7 @@
     <rect y="14" width="528" height="14" fill="#ECFDF5"/>
     <text x="14" y="19" fill="#047857" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">1B. 100% LOCAL LIVE AUDIO LANE (WASAPI LOOPBACK → WHISPER ONNX)</text>
     <text x="14" y="49" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="600">CoreAudio WASAPI Loopback → 16 kHz Mono → RMS VAD → 80-bin Log-Mel FFT</text>
-    <text x="14" y="69" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11">Whisper-Tiny ONNX (INT8 Encoder + Q4 Decoder • SHA-256 • 180s idle unload)</text>
+    <text x="14" y="69" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11">Whisper-Tiny ONNX (INT8 Encoder + Q4 Decoder • SHA-256 • 45s idle unload)</text>
     <text x="14" y="89" fill="#059669" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600">Zero audio leaves your PC • Live captions for subtitle-free movies &amp; games</text>
   </g>
 
@@ -74,10 +74,10 @@
     <text x="14" y="56" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">L1 xxh3_64 LRU Cache</text>
     <text x="14" y="73" fill="#64748B" font-family="'Segoe UI', sans-serif" font-size="11">&lt; 0.01 ms instant cache wave</text>
     <line x1="14" y1="88" x2="238" y2="88" stroke="#E2E8F0"/>
-    <text x="14" y="110" fill="#1D4ED8" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Local ONNX INT8 (EN → TR)</text>
-    <text x="14" y="128" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11">• Firefox/Bergamot SSRU (34.5 MB)</text>
-    <text x="14" y="145" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11">• B=4 Waves • ~76 MB RAM</text>
-    <text x="14" y="162" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11">• Auto sentence split • 180s unload</text>
+    <text x="14" y="110" fill="#1D4ED8" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Local ONNX INT8 (272 Pairs)</text>
+    <text x="14" y="128" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11">• 24 Firefox + 8 Opus INT8 Packs</text>
+    <text x="14" y="145" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11">• 2-Hop EN Pivot • ~25 MB RAM</text>
+    <text x="14" y="162" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11">• B=4 Waves • 45s idle unload</text>
     <line x1="14" y1="176" x2="238" y2="176" stroke="#E2E8F0"/>
     <text x="14" y="198" fill="#0F172A" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Fast Online Ultra-Lite</text>
     <text x="14" y="216" fill="#475569" font-family="'Segoe UI', sans-serif" font-size="11">• ~16 MB RAM • 20 languages</text>

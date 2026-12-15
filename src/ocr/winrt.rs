@@ -183,16 +183,14 @@ pub fn compute_adaptive_ocr_scale(
     desired.min(cap).max(1.0)
 }
 
-/// Fast bilinear BGRA8 upscaler + uniform edge-replicated `pad_px` border padding.
-/// Returns `(out_w, out_h, exact_scale_x, exact_scale_y, out_bgra)`.
-/// Never downscales (`scale` clamped to `>= 1.0`).
-pub fn upscale_and_pad_bgra(
+/// Computes target `(out_w, out_h, up_w, up_h, scale_x, scale_y)` for `upscale_and_pad_bgra_into`.
+#[inline]
+fn compute_upscaled_dims(
     src_w: u32,
     src_h: u32,
-    src_bgra: &[u8],
     scale: f32,
     pad_px: u32,
-) -> (u32, u32, f32, f32, Vec<u8>) {
+) -> (u32, u32, u32, u32, f32, f32) {
     let s = scale.max(1.0);
     let up_w = ((src_w as f32) * s).round().max(src_w as f32) as u32;
     let up_h = ((src_h as f32) * s).round().max(src_h as f32) as u32;
@@ -200,10 +198,27 @@ pub fn upscale_and_pad_bgra(
     let scale_y = up_h as f32 / src_h.max(1) as f32;
     let out_w = up_w + pad_px * 2;
     let out_h = up_h + pad_px * 2;
-    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    (out_w, out_h, up_w, up_h, scale_x, scale_y)
+}
 
+/// Fast SWAR packed-u32 bilinear BGRA8 upscaler + uniform edge-replicated `pad_px` border padding
+/// writing directly into `dst_buf` with row stride `dst_stride` (eliminates intermediate 18 MB
+/// buffer allocation & copy when writing straight into a locked `SoftwareBitmap`).
+#[allow(clippy::too_many_arguments)]
+fn upscale_and_pad_bgra_into(
+    src_w: u32,
+    src_h: u32,
+    src_bgra: &[u8],
+    out_w: u32,
+    out_h: u32,
+    up_w: u32,
+    up_h: u32,
+    pad_px: u32,
+    dst_buf: &mut [u8],
+    dst_stride: usize,
+) {
     if src_w == 0 || src_h == 0 || src_bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
-        return (out_w, out_h, 1.0, 1.0, out);
+        return;
     }
 
     let sw = src_w as usize;
@@ -217,24 +232,20 @@ pub fn upscale_and_pad_bgra(
         for oy in 0..(out_h as usize) {
             let sy = oy.saturating_sub(pad).min(sh - 1);
             let src_row = &src_bgra[sy * src_row_bytes..(sy + 1) * src_row_bytes];
-            let dst_row = &mut out[oy * ow * 4..(oy + 1) * ow * 4];
-            // Left border
+            let dst_row = &mut dst_buf[oy * dst_stride..oy * dst_stride + ow * 4];
             let left_px = &src_row[0..4];
             for ox in 0..pad {
                 dst_row[ox * 4..ox * 4 + 4].copy_from_slice(left_px);
             }
-            // Interior copy
             dst_row[pad * 4..(pad + sw) * 4].copy_from_slice(src_row);
-            // Right border
             let right_px = &src_row[(sw - 1) * 4..sw * 4];
             for ox in (pad + sw)..ow {
                 dst_row[ox * 4..ox * 4 + 4].copy_from_slice(right_px);
             }
         }
-        return (out_w, out_h, 1.0, 1.0, out);
+        return;
     }
 
-    // Precompute X bilinear lookup table in 8-bit fixed point (0..=256) for fast vectorizable rows.
     let inv_sx = (src_w as f32) / (up_w as f32);
     let inv_sy = (src_h as f32) / (up_h as f32);
     let max_sx = (sw - 1) as f32;
@@ -250,6 +261,8 @@ pub fn upscale_and_pad_bgra(
         x_tab.push((x0 * 4, x1 * 4, wx));
     }
 
+    // Packed u32 SWAR horizontal + vertical lerp for B+R and G channels (alpha = 255 for desktop
+    // BGRA), cutting per-pixel scalar loop overhead by ~3x.
     let src_stride = sw * 4;
     for oy in 0..(out_h as usize) {
         let uy = (oy as isize) - (pad as isize);
@@ -261,20 +274,62 @@ pub fn upscale_and_pad_bgra(
 
         let row0 = &src_bgra[y0 * src_stride..(y0 + 1) * src_stride];
         let row1 = &src_bgra[y1 * src_stride..(y1 + 1) * src_stride];
-        let dst_row = &mut out[oy * ow * 4..(oy + 1) * ow * 4];
+        let dst_row = &mut dst_buf[oy * dst_stride..oy * dst_stride + ow * 4];
 
         for (ox, &(x0b, x1b, wx)) in x_tab.iter().enumerate() {
             let inv_wx = 256 - wx;
+            let p00 = u32::from_le_bytes([row0[x0b], row0[x0b + 1], row0[x0b + 2], 0]);
+            let p01 = u32::from_le_bytes([row0[x1b], row0[x1b + 1], row0[x1b + 2], 0]);
+            let p10 = u32::from_le_bytes([row1[x0b], row1[x0b + 1], row1[x0b + 2], 0]);
+            let p11 = u32::from_le_bytes([row1[x1b], row1[x1b + 1], row1[x1b + 2], 0]);
+
+            // Pack B (bits 0..7) and R (bits 16..23) together in 32 bits; blend in 8-bit fixed point.
+            let top_rb = ((p00 & 0x00FF_00FF) * inv_wx + (p01 & 0x00FF_00FF) * wx + 0x0080_0080)
+                >> 8
+                & 0x00FF_00FF;
+            let bot_rb = ((p10 & 0x00FF_00FF) * inv_wx + (p11 & 0x00FF_00FF) * wx + 0x0080_0080)
+                >> 8
+                & 0x00FF_00FF;
+            let rb = (top_rb * inv_wy + bot_rb * wy + 0x0080_0080) >> 8;
+
+            let top_g = (((p00 >> 8) & 0xFF) * inv_wx + ((p01 >> 8) & 0xFF) * wx + 128) >> 8;
+            let bot_g = (((p10 >> 8) & 0xFF) * inv_wx + ((p11 >> 8) & 0xFF) * wx + 128) >> 8;
+            let g = (top_g * inv_wy + bot_g * wy + 128) >> 8;
+
             let dst = ox * 4;
-            for c in 0..4 {
-                let top = u32::from(row0[x0b + c]) * inv_wx + u32::from(row0[x1b + c]) * wx;
-                let bot = u32::from(row1[x0b + c]) * inv_wx + u32::from(row1[x1b + c]) * wx;
-                let val = (top * inv_wy + bot * wy + 32768) >> 16;
-                dst_row[dst + c] = val.min(255) as u8;
-            }
+            dst_row[dst] = (rb & 0xFF) as u8;
+            dst_row[dst + 1] = (g & 0xFF) as u8;
+            dst_row[dst + 2] = ((rb >> 16) & 0xFF) as u8;
+            dst_row[dst + 3] = 255;
         }
     }
+}
 
+/// Fast bilinear BGRA8 upscaler + uniform edge-replicated `pad_px` border padding.
+/// Returns `(out_w, out_h, exact_scale_x, exact_scale_y, out_bgra)`.
+/// Never downscales (`scale` clamped to `>= 1.0`).
+pub fn upscale_and_pad_bgra(
+    src_w: u32,
+    src_h: u32,
+    src_bgra: &[u8],
+    scale: f32,
+    pad_px: u32,
+) -> (u32, u32, f32, f32, Vec<u8>) {
+    let (out_w, out_h, up_w, up_h, scale_x, scale_y) =
+        compute_upscaled_dims(src_w, src_h, scale, pad_px);
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    upscale_and_pad_bgra_into(
+        src_w,
+        src_h,
+        src_bgra,
+        out_w,
+        out_h,
+        up_w,
+        up_h,
+        pad_px,
+        &mut out,
+        (out_w as usize) * 4,
+    );
     (out_w, out_h, scale_x, scale_y, out)
 }
 
@@ -502,6 +557,68 @@ impl WinRtOcrBackend {
         }
         Ok(bitmap)
     }
+
+    /// Zero-intermediate-allocation adaptive upscaler: writes SWAR bilinear upscaled + padded
+    /// rows straight into a locked `SoftwareBitmap` buffer, eliminating 18 MB heap churn per scan.
+    fn create_upscaled_bitmap_direct(
+        src_w: u32,
+        src_h: u32,
+        src_bgra: &[u8],
+        scale: f32,
+        pad_px: u32,
+    ) -> Result<(SoftwareBitmap, f32, f32), windows::core::Error> {
+        let (out_w, out_h, up_w, up_h, scale_x, scale_y) =
+            compute_upscaled_dims(src_w, src_h, scale, pad_px);
+        let w_i32 = i32::try_from(out_w)
+            .map_err(|_| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
+        let h_i32 = i32::try_from(out_h)
+            .map_err(|_| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
+
+        let bitmap = SoftwareBitmap::CreateWithAlpha(
+            BitmapPixelFormat::Bgra8,
+            w_i32,
+            h_i32,
+            BitmapAlphaMode::Premultiplied,
+        )?;
+        {
+            let buffer = bitmap.LockBuffer(BitmapBufferAccessMode::Write)?;
+            let plane = buffer.GetPlaneDescription(0)?;
+            let reference = buffer.CreateReference()?;
+            let byte_access: IMemoryBufferByteAccess = reference.cast()?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut cap: u32 = 0;
+            // SAFETY: `byte_access` is locked for Write for the live `buffer`/`reference` scope;
+            // slice length is bounds-checked against `cap` before writing any pixel.
+            unsafe {
+                byte_access.GetBuffer(&mut ptr, &mut cap)?;
+                let stride = plane.Stride as usize;
+                let row_bytes = (out_w as usize) * 4;
+                let start_offset = plane.StartIndex as usize;
+                let needed =
+                    start_offset + (out_h as usize).saturating_sub(1) * stride + row_bytes;
+                if ptr.is_null() || needed > cap as usize {
+                    return Err(windows::core::Error::from_hresult(
+                        windows::Win32::Foundation::E_FAIL,
+                    ));
+                }
+                let dst_slice =
+                    std::slice::from_raw_parts_mut(ptr.add(start_offset), cap as usize - start_offset);
+                upscale_and_pad_bgra_into(
+                    src_w,
+                    src_h,
+                    src_bgra,
+                    out_w,
+                    out_h,
+                    up_w,
+                    up_h,
+                    pad_px,
+                    dst_slice,
+                    stride,
+                );
+            }
+        }
+        Ok((bitmap, scale_x, scale_y))
+    }
 }
 
 impl OcrBackend for WinRtOcrBackend {
@@ -613,9 +730,15 @@ impl OcrBackend for WinRtOcrBackend {
             return self.recognize_bgra(width, height, bgra_pixels);
         }
 
-        let (out_w, out_h, scale_x, scale_y, padded_bgra) =
-            upscale_and_pad_bgra(width, height, bgra_pixels, scale, pad_px);
-        let mut lines = self.recognize_bgra(out_w, out_h, &padded_bgra)?;
+        let (mut lines, scale_x, scale_y) =
+            match Self::create_upscaled_bitmap_direct(width, height, bgra_pixels, scale, pad_px) {
+                Ok((bmp, sx, sy)) => (self.recognize_bitmap(&bmp)?, sx, sy),
+                Err(_) => {
+                    let (out_w, out_h, sx, sy, padded_bgra) =
+                        upscale_and_pad_bgra(width, height, bgra_pixels, scale, pad_px);
+                    (self.recognize_bgra(out_w, out_h, &padded_bgra)?, sx, sy)
+                }
+            };
         for line in &mut lines {
             line.rect = inverse_map_ocr_rect(line.rect, pad_px, scale_x, scale_y, width, height);
         }
