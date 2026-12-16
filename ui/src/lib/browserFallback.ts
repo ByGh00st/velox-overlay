@@ -1,5 +1,7 @@
 import type {
   AppConfig,
+  AudioDeviceInfo,
+  AudioTargetWindow,
   AutoTuneResult,
   ByokKeyStatus,
   ByokProvider,
@@ -46,6 +48,9 @@ function defaultBrowserConfig(): AppConfig {
     manga_mode: false,
     subtitle_mode: false,
     audio_caption_mode: false,
+    audio_device_id: null,
+    audio_target_pid: null,
+    audio_target_label: null,
     hotkeys: {
       toggle: "Ctrl+Alt+T",
       region: "Ctrl+Alt+S",
@@ -396,6 +401,25 @@ export const browserFallbackApi = {
     runtimeState.whisperReady = true;
     return "whisper-tiny";
   },
+  deleteWhisperModel: async (): Promise<boolean> => {
+    runtimeState.whisperReady = false;
+    return true;
+  },
+  getAudioDevices: async (): Promise<AudioDeviceInfo[]> => [
+    {
+      id: "default-preview",
+      name: "Default Audio Output (Preview)",
+      is_default: true,
+    },
+  ],
+  getAudioWindows: async (): Promise<AudioTargetWindow[]> => [
+    {
+      pid: 4242,
+      hwnd: 1001,
+      process_name: "brave",
+      title: "YouTube — Preview Video",
+    },
+  ],
   setAutostart: async (enabled: boolean): Promise<boolean> => {
     runtimeState.autostart = enabled;
     return enabled;

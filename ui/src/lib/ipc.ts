@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppConfig,
+  AudioDeviceInfo,
+  AudioTargetWindow,
   AutoTuneResult,
   ByokKeyStatus,
   ByokProvider,
@@ -107,6 +109,18 @@ export const veloxApi = {
     isTauriRuntime()
       ? call<string>("download_whisper_model")
       : browserFallbackApi.downloadWhisperModel(),
+  deleteWhisperModel: (): Promise<boolean> =>
+    isTauriRuntime()
+      ? call<boolean>("delete_whisper_model")
+      : browserFallbackApi.deleteWhisperModel(),
+  getAudioDevices: (): Promise<AudioDeviceInfo[]> =>
+    isTauriRuntime()
+      ? call<AudioDeviceInfo[]>("get_audio_devices")
+      : browserFallbackApi.getAudioDevices(),
+  getAudioWindows: (): Promise<AudioTargetWindow[]> =>
+    isTauriRuntime()
+      ? call<AudioTargetWindow[]>("get_audio_windows")
+      : browserFallbackApi.getAudioWindows(),
   setAutostart: (enabled: boolean): Promise<boolean> =>
     isTauriRuntime()
       ? call<boolean>("set_autostart", { enabled })

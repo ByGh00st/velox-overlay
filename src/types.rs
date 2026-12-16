@@ -133,8 +133,8 @@ pub struct RgbaColor {
 
 impl RgbaColor {
     pub const DARK_BG: Self = Self::new(0.09, 0.10, 0.12, 0.95);
-    pub const LIGHT_TEXT: Self = Self::new(0.95, 0.96, 0.98, 1.0);
-    pub const DARK_TEXT: Self = Self::new(0.08, 0.09, 0.11, 1.0);
+    pub const LIGHT_TEXT: Self = Self::new(0.9529, 0.9569, 0.9647, 1.0); // #F3F4F6
+    pub const DARK_TEXT: Self = Self::new(0.0667, 0.0667, 0.0667, 1.0); // #111111
 
     #[inline]
     pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
@@ -174,11 +174,29 @@ impl RgbaColor {
         (hi + 0.05) / (lo + 0.05)
     }
 
-    /// Ensures the foreground color achieves at least WCAG AA (4.5:1) contrast against `bg`.
+    /// Ensures the foreground color achieves at least WCAG AA (4.5:1) contrast against `bg`,
+    /// while snapping low-chroma or ClearType-tinted near-neutral ink cleanly to `#111111` (light
+    /// background) or `#F3F4F6` (dark background) and preserving genuine saturated links/headings.
     #[inline]
     pub fn ensure_contrast(fg: Self, bg: Self) -> Self {
-        if fg.contrast_ratio(bg) >= 4.5 {
-            return Self::new(fg.r, fg.g, fg.b, 1.0);
+        let cmax = fg.r.max(fg.g).max(fg.b);
+        let cmin = fg.r.min(fg.g).min(fg.b);
+        let chroma = cmax - cmin;
+        let bg_is_light = bg.luminance() > 0.36;
+
+        // Snap low-chroma / ClearType-fringed near-neutral ink directly to crisp neutral ink.
+        let candidate = if chroma < 0.18 {
+            if bg_is_light {
+                Self::DARK_TEXT
+            } else {
+                Self::LIGHT_TEXT
+            }
+        } else {
+            Self::new(fg.r, fg.g, fg.b, 1.0)
+        };
+
+        if candidate.contrast_ratio(bg) >= 4.5 {
+            return candidate;
         }
         let light_ratio = Self::LIGHT_TEXT.contrast_ratio(bg);
         let dark_ratio = Self::DARK_TEXT.contrast_ratio(bg);

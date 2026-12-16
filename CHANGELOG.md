@@ -2,6 +2,33 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [1.2.0] - 2026-12-16
+
+### Added
+- **Per-Application WASAPI Process Loopback Isolation & Audio Output Picker:**
+  - Added Windows 10 (Build 19041+) / Windows 11 **Process-Tree Isolated WASAPI Loopback** (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`) capturing audio exclusively from a chosen application/window and its child audio processes (e.g., Chromium Audio Service), preventing Discord voice chat or background apps from bleeding into Whisper-Tiny ONNX live captions.
+  - Added selectable Windows audio output device (`audio_device_id`) and active window/app picker (`audio_target_pid`, `audio_target_label`) in *Media, Games & Audio*, plus live Whisper ONNX download progress, spoken language auto-detection propagation, and 1-click Whisper model deletion.
+- **Middle-Click Autoscroll (`⇕`) & Reading-Speed Cruise-Scan Engine:**
+  - Added a Win32 Raw Input middle-click autoscroll (`⇕`) state machine (`src/capture/win_event.rs`) with automatic disarm on clicks, `Esc`, window focus change, or inactivity.
+  - Added continuous reading-speed **cruise-scan** (`<= 420 px/s`, `>= 240 px` stride) so newly scrolling webtoon panels and articles translate smoothly while gliding without stopping the scroll, paired with incoming-edge half-clipped bubble filtering so cut-off text never produces garbled partial boxes.
+- **Missing Windows OCR Pack Dashboard Warning Banner:**
+  - Added a prominent warning banner at the top of the Desktop Control Center whenever `WinRT OCR` is selected without the matching Windows OCR language pack installed, providing 1-click **Switch to PaddleOCR**, **Copy Admin Install Command**, and **Languages & OCR** actions.
+
+### Improved
+- **Jitter-Free Integer-Snapped Scroll Engine (60–240+ Hz):**
+  - Eliminated sub-pixel scroll tremble and shimmer by combining **integer-snapped `0.75 px` keyframe step hysteresis** (`quantize_keyframe_step`, `0.00 px` cumulative drift), **integer pixel snapping + dedup** in `IDCompositionVisual::SetOffsetX/Y`, and a **`< 1.5 px` post-scroll settle deadband**.
+  - Added **time-normalized velocity gating** (`dt_ms / 16.67`) for 60–240+ Hz monitors, sustained slow-scroll locking, sparse-white-panel strip correlation, large-jump (`> 48 px`) incremental cross-checking against repeating-card harmonics, and static sidebar snap-back immunity.
+  - Wired **in-flight OCR scroll tracking** (`need_scroll_tracking` even from empty panels) + **cumulative stale-NMT abort (`> 45%` viewport)** + fail-closed **2-VSync DWM cloak settle** (`wait_for_dwm_cloak_settle`) when `visible_in_capture` (Discord/OBS) is enabled.
+- **ClearType-Free HLSL Color Consensus & Crisp Serif SWAR Upscaling:**
+  - Upgraded `motion_and_color.hlsl` to a **16-bin 3-bin mode-cluster perimeter sampler** (preferring clean white/light paper over invading adjacent dark text lines) and a **12×6 interior ink consensus** rejecting 1px ClearType RGB fringes and minority footnote links while preserving genuine saturated colored headings (`>= 4.5:1` WCAG).
+  - Upgraded the WinRT SWAR upscaler (`src/ocr/winrt.rs`) with **sharpened Hermite S-curve weights** and an **in-place L1 3-tap horizontal unsharp pass (`+0.375` edge boost)** so thin serif stems (`w`, `v`, `n`, `m`) stay sharp, and raised default `mask_opacity` to `1.0`.
+- **Manga / Webtoon Speech-Bubble Cohesion & Same-Language Guard:**
+  - Automatically detects and normalizes ALL-CAPS comic speech bubbles (tolerating up to 20% lowercase OCR noise & `İ`/`ı`), expands bubble merging up to 8 lines (`1.25×` leading) with neutral grayscale anti-aliasing tolerance, inserts clean spacing around tight em/en-dashes (`BADLANDS—I` → `badlands — I`), and repairs comic `1 → I` pronoun misreads.
+  - Strengthened the Turkish-to-Turkish same-language guard (`src/lang_detect.rs`) in explicit `en → tr` mode to block Turkish UI labels, chat, and mixed Turkish+tech titles while still translating English manga words containing isolated `OCR: tr` `İ` glitches.
+
+### Fixed
+- Fixed redundant post-scroll `ScanFull` re-translation churn and blank partial-repaint flashes (`dirty_viewport_frac > 0.72`), preserved partially scrolled negative-`y` top-edge overlay boxes during clamping, reset stale `bg_color` when a post-scroll snap corrects `> 12 px`, aligned automatic `ScanRoi` OCR scale with `ScanFull`, and raised the worker result channel capacity (`bounded(16)`) with timeout protection on final waves.
+
 ## [1.1.0] - 2026-12-15
 
 ### Added

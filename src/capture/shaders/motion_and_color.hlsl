@@ -51,10 +51,12 @@ float rgb_to_luma(float3 rgb) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass 1: 1:1 Full-Vertical Multi-Strip Contrast-Aware Row Signature
-// Encodes `(avg_left, contrast_left, avg_right, contrast_right)` per strip using
-// 12 horizontal taps per half. Preserves razor-sharp 1px ink signatures for both
-// small 10px fonts and large headings across light and dark themes.
+// Pass 1: 1:1 Full-Vertical Multi-Strip 4-Quadrant Contrast-Aware Row Signature
+// Encodes 4 independent horizontal sub-column ink/luma projections `(q0, q1, q2, q3)`
+// per strip (32 horizontal spatial columns across the screen). Unlike 2-band `(avg, range)`,
+// every line in dense long-text paragraphs (Wikipedia, books, docs) has a unique horizontal
+// word/whitespace fingerprint, eliminating ±1/2/3 line-height aliasing while preserving crisp
+// 1px strokes across light, dark, and mid-tone themes.
 // Dispatch(ceil(full_height / 64), num_strips, 1)
 // ---------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
@@ -70,32 +72,35 @@ void CS_BuildRowSignatures(uint3 tid : SV_DispatchThreadID) {
     float usable_w = max(float(full_width) - 2.0f * margin_x, float(num_strips * 4));
     float strip_w = usable_w / float(num_strips);
     float strip_x0 = margin_x + float(strip) * strip_w;
-    float half_w = strip_w * 0.5f;
+    float quad_w = strip_w * 0.25f;
     int max_x = int(full_width) - 1;
 
-    float avg_out[2] = { 0.0f, 0.0f };
-    float rng_out[2] = { 0.0f, 0.0f };
+    float q_out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     [unroll]
-    for (int hi = 0; hi < 2; ++hi) {
+    for (int qi = 0; qi < 4; ++qi) {
         float acc = 0.0f;
         float lo = 1.0f;
         float hi_l = 0.0f;
-        float hx0 = strip_x0 + float(hi) * half_w;
+        float qx0 = strip_x0 + float(qi) * quad_w;
         [unroll]
-        for (int s = 0; s < 12; ++s) {
-            float t = (float(s) + 0.5f) / 12.0f;
-            int sx = clamp(int(hx0 + half_w * t), 0, max_x);
+        for (int s = 0; s < 6; ++s) {
+            float t = (float(s) + 0.5f) / 6.0f;
+            int sx = clamp(int(qx0 + quad_w * t), 0, max_x);
             float3 rgb = g_curr_bgra.Load(int3(sx, int(y), 0)).rgb;
             float l = rgb_to_luma(rgb);
             acc += l;
             lo = min(lo, l);
             hi_l = max(hi_l, l);
         }
-        avg_out[hi] = acc / 12.0f;
-        rng_out[hi] = min((hi_l - lo) * 1.5f, 1.5f);
+        float avg = acc / 6.0f;
+        // Smooth contrast amplification: highlights dark ink on light backgrounds and light ink
+        // on dark backgrounds without any threshold discontinuity on mid-tone images.
+        float blend = saturate((avg - 0.35f) / 0.30f);
+        float extreme = lerp(hi_l, lo, blend);
+        q_out[qi] = 0.55f * avg + 0.45f * extreme;
     }
 
-    g_out_sig[strip * full_height + y] = float4(avg_out[0], rng_out[0], avg_out[1], rng_out[1]);
+    g_out_sig[strip * full_height + y] = float4(q_out[0], q_out[1], q_out[2], q_out[3]);
 }
 
 // ---------------------------------------------------------------------------
@@ -207,7 +212,9 @@ void CS_CorrelateStrips(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             gs_fine_sad[lane] = 999.0f;
         }
     } else if (lane == 9u) {
-        gs_zero_sad = eval_strip_sad(strip_base, y_start, y_end, 0, 2);
+        // Evaluate `zero_sad` at exact 1px row density (`step = 1`) matching `fine_best_sad`
+        // so thin 1px text strokes never produce artificial `zero_sad > fine_best_sad` bias.
+        gs_zero_sad = eval_strip_sad(strip_base, y_start, y_end, 0, 1);
     } else if (lane == 10u) {
         float sum = 0.0f;
         float sum_sq = 0.0f;
@@ -273,8 +280,12 @@ void CS_CorrelateStrips(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass 3: Sample perimeter background color & max-contrast foreground color
+// Pass 3: Mode/Histogram Perimeter Background + ClearType-Immune Interior Ink
 // 1 thread per active OCR text box.
+// - Background: 16-bin luminance histogram mode over 36 perimeter samples so
+//   tight adjacent black text on white pages never averages into muddy gray.
+// - Foreground: 12x6 interior ink consensus rejecting 1px ClearType RGB fringes
+//   and minority accent links/dots; snaps near-neutral text to #111111 / #F3F4F6.
 // ---------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void CS_SampleBoxColors(uint3 tid : SV_DispatchThreadID) {
@@ -287,50 +298,157 @@ void CS_SampleBoxColors(uint3 tid : SV_DispatchThreadID) {
     int max_x = int(full_width) - 1;
     int max_y = int(full_height) - 1;
 
-    float3 bg_sum = float3(0.0f, 0.0f, 0.0f);
-    float bg_count = 0.0f;
+    float bin_count[16];
+    float3 bin_rgb[16];
+    [unroll]
+    for (int b = 0; b < 16; ++b) {
+        bin_count[b] = 0.0f;
+        bin_rgb[b] = float3(0.0f, 0.0f, 0.0f);
+    }
 
-    // Sample 12 points along top and bottom borders (2px outside the box).
     int top_y = clamp(int(box.y) - 2, 0, max_y);
     int bot_y = clamp(int(box.y + box.height) + 2, 0, max_y);
+    int left_x = clamp(int(box.x) - 2, 0, max_x);
+    int right_x = clamp(int(box.x + box.width) + 2, 0, max_x);
+
+    // 12 top + 12 bottom perimeter samples
     for (int i = 0; i < 12; ++i) {
         float t = (float(i) + 0.5f) / 12.0f;
         int sx = clamp(int(box.x + box.width * t), 0, max_x);
-        bg_sum += g_curr_bgra.Load(int3(sx, top_y, 0)).rgb;
-        bg_sum += g_curr_bgra.Load(int3(sx, bot_y, 0)).rgb;
-        bg_count += 2.0f;
+
+        float3 ct = g_curr_bgra.Load(int3(sx, top_y, 0)).rgb;
+        int bt = clamp(int(rgb_to_luma(ct) * 15.99f), 0, 15);
+        bin_count[bt] += 1.0f;
+        bin_rgb[bt] += ct;
+
+        float3 cb = g_curr_bgra.Load(int3(sx, bot_y, 0)).rgb;
+        int bb = clamp(int(rgb_to_luma(cb) * 15.99f), 0, 15);
+        bin_count[bb] += 1.0f;
+        bin_rgb[bb] += cb;
     }
 
-    // Sample 4 points along left and right borders.
-    int left_x = clamp(int(box.x) - 2, 0, max_x);
-    int right_x = clamp(int(box.x + box.width) + 2, 0, max_x);
+    // 4 left + 4 right perimeter samples
     for (int j = 0; j < 4; ++j) {
         float t = (float(j) + 0.5f) / 4.0f;
         int sy = clamp(int(box.y + box.height * t), 0, max_y);
-        bg_sum += g_curr_bgra.Load(int3(left_x, sy, 0)).rgb;
-        bg_sum += g_curr_bgra.Load(int3(right_x, sy, 0)).rgb;
-        bg_count += 2.0f;
+
+        float3 cl = g_curr_bgra.Load(int3(left_x, sy, 0)).rgb;
+        int bl = clamp(int(rgb_to_luma(cl) * 15.99f), 0, 15);
+        bin_count[bl] += 1.0f;
+        bin_rgb[bl] += cl;
+
+        float3 cr = g_curr_bgra.Load(int3(right_x, sy, 0)).rgb;
+        int br = clamp(int(rgb_to_luma(cr) * 15.99f), 0, 15);
+        bin_count[br] += 1.0f;
+        bin_rgb[br] += cr;
     }
 
-    float3 bg = bg_sum / max(bg_count, 1.0f);
+    // 4 corner samples (least likely to hit adjacent vertical text lines)
+    int cx[4] = { left_x, right_x, left_x, right_x };
+    int cy[4] = { top_y, top_y, bot_y, bot_y };
+    [unroll]
+    for (int k = 0; k < 4; ++k) {
+        float3 cc = g_curr_bgra.Load(int3(cx[k], cy[k], 0)).rgb;
+        int bc = clamp(int(rgb_to_luma(cc) * 15.99f), 0, 15);
+        bin_count[bc] += 1.0f;
+        bin_rgb[bc] += cc;
+    }
+
+    // Find dominant 3-bin mode cluster (`[b-1..b+1]`) across the 36 perimeter samples.
+    float best_cluster_count = -1.0f;
+    float3 best_cluster_rgb = float3(1.0f, 1.0f, 1.0f);
+    float light_cluster_count = 0.0f;
+    float3 light_cluster_rgb = float3(0.0f, 0.0f, 0.0f);
+
+    [unroll]
+    for (int b = 0; b < 16; ++b) {
+        if (b >= 12) {
+            light_cluster_count += bin_count[b];
+            light_cluster_rgb += bin_rgb[b];
+        }
+        float csum = bin_count[b];
+        float3 rsum = bin_rgb[b];
+        if (b > 0) {
+            csum += bin_count[b - 1];
+            rsum += bin_rgb[b - 1];
+        }
+        if (b < 15) {
+            csum += bin_count[b + 1];
+            rsum += bin_rgb[b + 1];
+        }
+        if (csum > best_cluster_count) {
+            best_cluster_count = csum;
+            best_cluster_rgb = rsum;
+        }
+    }
+
+    // If a clean light/white paper background (`luma >= 0.75`, bins 12..15) occupies >= 35% of
+    // the perimeter, prefer it over any dark adjacent text stroke cluster invading top/bottom.
+    float3 bg = (light_cluster_count >= 12.5f)
+        ? (light_cluster_rgb / max(light_cluster_count, 1.0f))
+        : (best_cluster_rgb / max(best_cluster_count, 1.0f));
     float bg_luma = rgb_to_luma(bg);
 
-    // Sample interior grid (8x4) and pick pixels with greatest luminance delta from bg.
-    float3 best_fg = (bg_luma > 0.5f) ? float3(0.08f, 0.09f, 0.11f) : float3(0.95f, 0.96f, 0.98f);
-    float best_delta = 0.0f;
+    // Interior 12x6 ink consensus: reject 1px ClearType RGB fringes and minority links/dots.
+    float3 neutral_default = (bg_luma > 0.5f)
+        ? float3(0.0667f, 0.0667f, 0.0667f)   // #111111
+        : float3(0.9529f, 0.9569f, 0.9647f);  // #F3F4F6
 
-    for (int iy = 0; iy < 4; ++iy) {
-        float ty = (float(iy) + 0.5f) / 4.0f;
+    float neutral_count = 0.0f;
+    float3 neutral_sum = float3(0.0f, 0.0f, 0.0f);
+    float colored_count = 0.0f;
+    float3 colored_sum = float3(0.0f, 0.0f, 0.0f);
+
+    for (int iy = 0; iy < 6; ++iy) {
+        float ty = (float(iy) + 0.5f) / 6.0f;
         int sy = clamp(int(box.y + box.height * ty), 0, max_y);
-        for (int ix = 0; ix < 8; ++ix) {
-            float tx = (float(ix) + 0.5f) / 8.0f;
+        for (int ix = 0; ix < 12; ++ix) {
+            float tx = (float(ix) + 0.5f) / 12.0f;
             int sx = clamp(int(box.x + box.width * tx), 0, max_x);
             float3 c = g_curr_bgra.Load(int3(sx, sy, 0)).rgb;
             float delta = abs(rgb_to_luma(c) - bg_luma);
-            if (delta > best_delta) {
-                best_delta = delta;
-                best_fg = c;
+            if (delta < 0.18f) {
+                continue;
             }
+            float cmax = max(c.r, max(c.g, c.b));
+            float cmin = min(c.r, min(c.g, c.b));
+            float chroma = cmax - cmin;
+            if (chroma <= 0.15f) {
+                neutral_count += 1.0f;
+                neutral_sum += c;
+            } else {
+                // Verify horizontal neighbor also carries chromatic ink (ClearType RGB fringes
+                // are strictly 1px wide horizontally, whereas genuine colored links/headings span
+                // adjacent pixels).
+                int sx_l = clamp(sx - 1, 0, max_x);
+                int sx_r = clamp(sx + 1, 0, max_x);
+                float3 cl = g_curr_bgra.Load(int3(sx_l, sy, 0)).rgb;
+                float3 cr = g_curr_bgra.Load(int3(sx_r, sy, 0)).rgb;
+                float ch_l = max(cl.r, max(cl.g, cl.b)) - min(cl.r, min(cl.g, cl.b));
+                float ch_r = max(cr.r, max(cr.g, cr.b)) - min(cr.r, min(cr.g, cr.b));
+                if (ch_l > 0.12f || ch_r > 0.12f) {
+                    colored_count += 1.0f;
+                    colored_sum += c;
+                } else {
+                    neutral_count += 1.0f;
+                    neutral_sum += neutral_default;
+                }
+            }
+        }
+    }
+
+    float total_ink = neutral_count + colored_count;
+    float3 best_fg = neutral_default;
+    if (total_ink >= 1.0f) {
+        if (colored_count >= 4.0f && (colored_count / total_ink) >= 0.45f) {
+            best_fg = colored_sum / colored_count;
+        } else if (neutral_count >= 1.0f) {
+            float3 avg_n = neutral_sum / neutral_count;
+            float n_luma = rgb_to_luma(avg_n);
+            // Keep clean neutral grayscale (eliminates residual ClearType color tint).
+            best_fg = (bg_luma > 0.5f)
+                ? float3(min(n_luma, 0.16f), min(n_luma, 0.16f), min(n_luma, 0.16f))
+                : float3(max(n_luma, 0.88f), max(n_luma, 0.88f), max(n_luma, 0.88f));
         }
     }
 

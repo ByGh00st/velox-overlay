@@ -88,6 +88,17 @@ pub struct AppConfig {
     /// for subtitle-free movies, anime, and fullscreen games.
     #[serde(default)]
     pub audio_caption_mode: bool,
+    /// Optional Windows WASAPI render device endpoint ID (`None` = system default output).
+    #[serde(default)]
+    pub audio_device_id: Option<String>,
+    /// Optional target application PID for Windows 10/11 WASAPI Process Loopback isolation
+    /// (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`): captures ONLY the chosen window/app
+    /// so Discord voice chat and other background apps never bleed into Whisper STT.
+    #[serde(default)]
+    pub audio_target_pid: Option<u32>,
+    /// Human-readable label of the selected audio target app (e.g. `"brave.exe — YouTube"`).
+    #[serde(default)]
+    pub audio_target_label: Option<String>,
     /// Customizable global hotkeys (default conflict-free `Ctrl+Alt+*`).
     #[serde(default)]
     pub hotkeys: HotkeyConfig,
@@ -179,6 +190,9 @@ impl Default for AppConfig {
             manga_mode: false,
             subtitle_mode: false,
             audio_caption_mode: false,
+            audio_device_id: None,
+            audio_target_pid: None,
+            audio_target_label: None,
             hotkeys: HotkeyConfig::default(),
             source_lang: default_source_lang(),
             target_lang: default_target_lang(),
@@ -202,7 +216,7 @@ impl Default for AppConfig {
             visible_in_capture: false,
             min_font_size: 9.5,
             max_font_size: 42.0,
-            mask_opacity: 0.95,
+            mask_opacity: 1.0,
             fade_in_ms: 80,
             model_dir: base_dir.join("models").join("firefox-en-tr-int8"),
             ocr_model_dir: default_ocr_model_dir(),

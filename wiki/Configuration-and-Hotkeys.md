@@ -26,6 +26,9 @@ Click **Auto-Tune for PC** inside Overview (or *Settings & Hotkeys*) to inspect 
   "ui_lang": "en",
   "subtitle_mode": false,
   "audio_caption_mode": false,
+  "audio_device_id": null,
+  "audio_target_pid": null,
+  "audio_target_label": null,
   "manga_mode": false,
   "hotkeys": {
     "toggle": "Ctrl+Alt+T",
@@ -44,7 +47,7 @@ Click **Auto-Tune for PC** inside Overview (or *Settings & Hotkeys*) to inspect 
   "enable_gpu_optical_flow": true,
   "low_impact_scheduling": false,
   "visible_in_capture": false,
-  "mask_opacity": 0.95
+  "mask_opacity": 1.0
 }
 ```
 
@@ -54,7 +57,10 @@ Click **Auto-Tune for PC** inside Overview (or *Settings & Hotkeys*) to inspect 
 - `settle_delay_ms`: Delay after scroll stops before running the L1-cached `±0 px` alignment re-snap (default `110 ms`).
 - `idle_unload_secs`: Seconds of inactivity before unloading local ONNX sessions (`MarianMT` / `Whisper`) to reclaim working-set RAM (default `45 s`).
 - `low_impact_scheduling`: Enables Windows EcoQoS + `THREAD_PRIORITY_BELOW_NORMAL` for background workers when prioritizing competitive game FPS.
-- `visible_in_capture`: When `false` (default), sets `WDA_EXCLUDEFROMCAPTURE` so overlays stay private; set `true` to show translated overlays on Discord/OBS screen share (uses an automatic 1-frame OCR cloak handshake).
+- `audio_device_id`: Optional Windows CoreAudio render endpoint ID (`null` = system default output).
+- `audio_target_pid` / `audio_target_label`: Optional target application PID & label for Windows 10/11 WASAPI Process Loopback isolation (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`), capturing only that application's audio tree.
+- `visible_in_capture`: When `false` (default), sets `WDA_EXCLUDEFROMCAPTURE` so overlays stay private; set `true` to show translated overlays on Discord/OBS screen share (uses an automatic fail-closed 2-VSync DWM cloak settle handshake).
+- `mask_opacity`: Background fill opacity for translated overlays (default `1.0` for clean full-opacity background replacement).
 
 ## 3. Global Hotkeys
 

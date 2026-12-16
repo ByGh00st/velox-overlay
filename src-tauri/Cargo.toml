@@ -1,6 +1,6 @@
 [package]
 name = "velox-desktop"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Modern Tauri v2 desktop control center for Velox Overlay"
 license = "PolyForm-Noncommercial-1.0.0"

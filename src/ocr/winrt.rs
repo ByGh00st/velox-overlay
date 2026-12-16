@@ -251,25 +251,36 @@ fn upscale_and_pad_bgra_into(
     let max_sx = (sw - 1) as f32;
     let max_sy = (sh - 1) as f32;
 
+    // Sharpened Hermite S-curve weight remap: tightens 1px thin-serif stems (`who`, `when`)
+    // compared to soft linear weights with zero extra per-pixel math.
+    #[inline]
+    fn sharpen_weight_256(frac: f32) -> u32 {
+        let t = frac.clamp(0.0, 1.0);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        let sharp = t + (smooth - t) * 0.60;
+        (sharp * 256.0).round().clamp(0.0, 256.0) as u32
+    }
+
     let mut x_tab: Vec<(usize, usize, u32)> = Vec::with_capacity(ow);
     for ox in 0..ow {
         let ux = (ox as isize) - (pad as isize);
         let fx = (((ux as f32) + 0.5) * inv_sx - 0.5).clamp(0.0, max_sx);
         let x0 = fx.floor() as usize;
         let x1 = (x0 + 1).min(sw - 1);
-        let wx = ((fx - x0 as f32) * 256.0).round() as u32;
+        let wx = sharpen_weight_256(fx - x0 as f32);
         x_tab.push((x0 * 4, x1 * 4, wx));
     }
 
     // Packed u32 SWAR horizontal + vertical lerp for B+R and G channels (alpha = 255 for desktop
-    // BGRA), cutting per-pixel scalar loop overhead by ~3x.
+    // BGRA), followed by a zero-allocation in-L1 3-tap horizontal unsharp pass to keep thin serif
+    // stems razor sharp for `Windows.Media.Ocr`.
     let src_stride = sw * 4;
     for oy in 0..(out_h as usize) {
         let uy = (oy as isize) - (pad as isize);
         let fy = (((uy as f32) + 0.5) * inv_sy - 0.5).clamp(0.0, max_sy);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(sh - 1);
-        let wy = ((fy - y0 as f32) * 256.0).round() as u32;
+        let wy = sharpen_weight_256(fy - y0 as f32);
         let inv_wy = 256 - wy;
 
         let row0 = &src_bgra[y0 * src_stride..(y0 + 1) * src_stride];
@@ -301,6 +312,37 @@ fn upscale_and_pad_bgra_into(
             dst_row[dst + 1] = (g & 0xFF) as u8;
             dst_row[dst + 2] = ((rb >> 16) & 0xFF) as u8;
             dst_row[dst + 3] = 255;
+        }
+
+        // In-place L1-cached 3-tap horizontal unsharp mask (`+0.375` edge boost) over the
+        // non-padded image span so thin serif glyphs (`w`, `v`, `n`, `m`) stay crisp.
+        if ow >= pad * 2 + 3 {
+            let start = pad.max(1);
+            let end = (ow - pad).min(ow - 1);
+            let mut prev_b = i32::from(dst_row[(start - 1) * 4]);
+            let mut prev_g = i32::from(dst_row[(start - 1) * 4 + 1]);
+            let mut prev_r = i32::from(dst_row[(start - 1) * 4 + 2]);
+            for ox in start..end {
+                let idx = ox * 4;
+                let cur_b = i32::from(dst_row[idx]);
+                let cur_g = i32::from(dst_row[idx + 1]);
+                let cur_r = i32::from(dst_row[idx + 2]);
+                let nxt_b = i32::from(dst_row[idx + 4]);
+                let nxt_g = i32::from(dst_row[idx + 5]);
+                let nxt_r = i32::from(dst_row[idx + 6]);
+
+                let sb = (cur_b + ((3 * (2 * cur_b - prev_b - nxt_b)) >> 4)).clamp(0, 255) as u8;
+                let sg = (cur_g + ((3 * (2 * cur_g - prev_g - nxt_g)) >> 4)).clamp(0, 255) as u8;
+                let sr = (cur_r + ((3 * (2 * cur_r - prev_r - nxt_r)) >> 4)).clamp(0, 255) as u8;
+
+                prev_b = cur_b;
+                prev_g = cur_g;
+                prev_r = cur_r;
+
+                dst_row[idx] = sb;
+                dst_row[idx + 1] = sg;
+                dst_row[idx + 2] = sr;
+            }
         }
     }
 }

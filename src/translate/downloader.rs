@@ -1037,7 +1037,7 @@ pub(crate) fn download_verified_atomic(
     download_verified_atomic_with_progress(url, dest, min_bytes, pinned_sha256, None)
 }
 
-type ProgressContext<'a> = (
+pub(crate) type ProgressContext<'a> = (
     &'a (dyn Fn(DownloadProgressEvent) + Send + Sync),
     &'a str,
     &'a str,
@@ -1045,7 +1045,7 @@ type ProgressContext<'a> = (
     usize,
 );
 
-fn download_verified_atomic_with_progress(
+pub(crate) fn download_verified_atomic_with_progress(
     url: &str,
     dest: &Path,
     min_bytes: u64,

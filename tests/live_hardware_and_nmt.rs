@@ -175,6 +175,97 @@ fn live_hlsl_optical_flow_and_color_sampler_on_gpu() {
     eprintln!("[GPU LIVE] sampled bg={bg:?} fg={fg:?}");
     assert!(bg.luminance() < 0.15, "expected dark background luminance");
     assert!(fg.luminance() > 0.50, "expected bright interior text luminance");
+
+    // Verify Fix #3 & #4 on REAL D3D11 GPU:
+    // Build a white-paper frame (`#FFFFFF`) containing:
+    //  - Box A (y=200..220): black text inside, tightly bordered at y=198 & y=222 by neighboring
+    //    black text lines (40% of top/bottom perimeter is black!) + 1px ClearType RGB fringes +
+    //    a single small blue `[14]` accent patch -> MUST resolve to crisp WHITE bg (`>= 0.90`)
+    //    and NEUTRAL DARK ink (`#111111`, chroma < 0.08), NEVER muddy dark gray or blue/brown!
+    //  - Box B (y=300..320): genuine solid blue heading (`#0969DA`) on white paper -> MUST preserve
+    //    saturated blue foreground with >= 4.5:1 WCAG contrast!
+    let mut white_frame = vec![255u8; (w * h * 4) as usize];
+    let mut set_px = |x: u32, y: u32, r: u8, g: u8, b: u8| {
+        if x < w && y < h {
+            let idx = ((y * w + x) * 4) as usize;
+            white_frame[idx] = b;
+            white_frame[idx + 1] = g;
+            white_frame[idx + 2] = r;
+            white_frame[idx + 3] = 255;
+        }
+    };
+    // Tight neighboring black text lines invading top/bottom perimeter of Box A (x=100..500, y=200..220)
+    for x in 100..320 {
+        set_px(x, 198, 12, 12, 12);
+        set_px(x, 222, 12, 12, 12);
+    }
+    // Interior black text strokes in Box A with 1px ClearType red/blue/brown subpixel fringes
+    for y in 203u32..218u32 {
+        for x in (110u32..480u32).step_by(6) {
+            set_px(x.saturating_sub(1), y, 175, 45, 10); // 1px ClearType brown/red left fringe
+            set_px(x, y, 16, 16, 16); // true black glyph stem
+            set_px(x + 1, y, 15, 15, 15); // true black glyph stem
+            set_px(x + 2, y, 10, 65, 195); // 1px ClearType blue right fringe
+        }
+    }
+    // Single small blue `[14]` footnote link + orange dot inside Box A (minority accent)
+    for y in 206..214 {
+        for x in 460..476 {
+            set_px(x, y, 9, 105, 218);
+        }
+        for x in 102..108 {
+            set_px(x, y, 240, 120, 20);
+        }
+    }
+    // Box B: genuine saturated blue link heading `#0969DA`
+    for y in 303..317 {
+        for x in 110..340 {
+            if (x / 3) % 2 == 0 {
+                set_px(x, y, 9, 105, 218);
+            }
+        }
+    }
+
+    // SAFETY: `white_frame` has exact size `w * h * 4`.
+    unsafe {
+        context.UpdateSubresource(
+            &tex,
+            0,
+            None,
+            white_frame.as_ptr().cast(),
+            row_pitch,
+            row_pitch * h,
+        );
+    }
+    let box_a = RectF::new(100.0, 200.0, 400.0, 20.0);
+    let box_b = RectF::new(100.0, 300.0, 260.0, 20.0);
+    let sampled = flow
+        .sample_box_colors(&[box_a, box_b])
+        .expect("white-paper sample_box_colors failed");
+
+    let (bg_a, fg_a_raw) = sampled[0];
+    let fg_a = velox_overlay::types::RgbaColor::ensure_contrast(fg_a_raw, bg_a);
+    let chroma_a = fg_a.r.max(fg_a.g).max(fg_a.b) - fg_a.r.min(fg_a.g).min(fg_a.b);
+    eprintln!("[GPU LIVE] White-paper Box A: bg={bg_a:?} fg={fg_a:?} chroma={chroma_a:.3}");
+    assert!(
+        bg_a.luminance() >= 0.85,
+        "white page bordered by black text MUST resolve to white (NOT dark gray), got bg={bg_a:?}"
+    );
+    assert!(
+        fg_a.luminance() <= 0.10 && chroma_a <= 0.05,
+        "ClearType fringes + minority accent link MUST snap to neutral #111111, got fg={fg_a:?}"
+    );
+    assert!(fg_a.contrast_ratio(bg_a) >= 4.5);
+
+    let (bg_b, fg_b_raw) = sampled[1];
+    let fg_b = velox_overlay::types::RgbaColor::ensure_contrast(fg_b_raw, bg_b);
+    eprintln!("[GPU LIVE] Blue-heading Box B: bg={bg_b:?} fg={fg_b:?}");
+    assert!(bg_b.luminance() >= 0.85);
+    assert!(
+        fg_b.b > fg_b.r + 0.35,
+        "genuine saturated blue heading must keep blue tint, got fg={fg_b:?}"
+    );
+    assert!(fg_b.contrast_ratio(bg_b) >= 4.5);
 }
 
 /// Renders crisp English text into a D2D1/DirectWrite GPU texture, reads it back to BGRA8,

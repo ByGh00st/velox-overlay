@@ -12,7 +12,9 @@ use parking_lot::Mutex;
 
 use crate::audio::mel::{N_FRAMES, N_MELS, WhisperMelExtractor};
 use crate::error::AppError;
-use crate::translate::downloader::download_verified_atomic;
+use crate::translate::downloader::{
+    DownloadProgressEvent, download_verified_atomic_with_progress,
+};
 use crate::translate::marian_onnx::trim_process_working_set;
 
 const HF_WHISPER_BASE: &str = "https://huggingface.co/onnx-community/whisper-tiny-ONNX/resolve/main";
@@ -27,6 +29,8 @@ const DECODER_LAYERS: usize = 4;
 const NUM_HEADS: usize = 6;
 const HEAD_DIM: usize = 64;
 const START_OF_TRANSCRIPT: i64 = 50258;
+const FIRST_LANG_TOKEN: usize = 50259; // <|en|>
+const LAST_LANG_TOKEN: usize = 50357;  // <|su|> (last multilingual Whisper language token)
 const TRANSCRIBE_TOKEN: i64 = 50359;
 const NO_TIMESTAMPS_TOKEN: i64 = 50363;
 const EOS_TOKEN: i64 = 50257;
@@ -60,10 +64,20 @@ fn file_ok(p: &Path, min_bytes: u64) -> bool {
 }
 
 /// Ensures `onnx-community/whisper-tiny-ONNX` (multilingual INT8 encoder + merged Q4 decoder +
-/// `vocab.json`, ~98 MB total) is present and SHA-256 verified before atomic rename.
+/// `vocab.json`, ~93 MB total) is present and SHA-256 verified before atomic rename.
 pub fn ensure_whisper_model(
     root_dir: &Path,
     allow_download: bool,
+) -> Result<WhisperModelPaths, AppError> {
+    ensure_whisper_model_with_progress(root_dir, allow_download, None)
+}
+
+/// Ensures `onnx-community/whisper-tiny-ONNX` is present, emitting live download progress events
+/// (`pair_id = "whisper-tiny"`) when downloading.
+pub fn ensure_whisper_model_with_progress(
+    root_dir: &Path,
+    allow_download: bool,
+    on_progress: Option<&(dyn Fn(DownloadProgressEvent) + Send + Sync)>,
 ) -> Result<WhisperModelPaths, AppError> {
     let paths = WhisperModelPaths::from_dir(root_dir);
     if paths.is_ready() {
@@ -71,7 +85,7 @@ pub fn ensure_whisper_model(
     }
     if !allow_download {
         return Err(AppError::Config(
-            "Whisper ses modeli henüz indirilmedi. Ayarlardan 'Whisper Ses Modelini İndir' butonuna tıklayın.".into(),
+            "Whisper ses modeli henüz indirilmedi. Ayarlardan 'Whisper İndir' butonuna tıklayın.".into(),
         ));
     }
 
@@ -95,17 +109,30 @@ pub fn ensure_whisper_model(
         ("vocab.json", &paths.vocab_json, 100_000, None),
     ];
 
-    for (rel, dst, min_bytes, pinned_sha256) in specs {
+    let total_files = specs.len();
+    for (file_idx, (rel, dst, min_bytes, pinned_sha256)) in specs.into_iter().enumerate() {
         if file_ok(dst, min_bytes) {
             continue;
         }
         let url = format!("{HF_WHISPER_BASE}/{rel}");
         tracing::info!(file = rel, "downloading Whisper-Tiny ONNX audio model");
-        download_verified_atomic(&url, dst, min_bytes, pinned_sha256)
+        let progress_ctx = on_progress.map(|cb| (cb, "whisper-tiny", rel, file_idx, total_files));
+        download_verified_atomic_with_progress(&url, dst, min_bytes, pinned_sha256, progress_ctx)
             .map_err(|e| AppError::Config(format!("Whisper download failed ({rel}): {e}")))?;
     }
 
     Ok(paths)
+}
+
+/// Removes the downloaded Whisper-Tiny ONNX directory to reclaim ~93 MB of disk space.
+pub fn delete_whisper_model(root_dir: &Path) -> Result<bool, AppError> {
+    let dir = root_dir.join("whisper-tiny");
+    if !dir.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&dir)
+        .map_err(|e| AppError::Config(format!("failed to delete whisper model: {e}")))?;
+    Ok(true)
 }
 
 struct ActiveWhisperSessions {
@@ -217,13 +244,26 @@ impl WhisperOnnxRecognizer {
         let logits = out["logits"]
             .try_extract_array::<f32>()
             .map_err(|e| AppError::Config(e.to_string()))?;
-        argmax_last_token(&logits)
+        // Restrict argmax strictly to Whisper's language token span `[50259..=50357]` so
+        // silence/music/noise can never inject `<|endoftext|>` or word tokens into the prompt.
+        argmax_last_token_in_range(&logits, FIRST_LANG_TOKEN, LAST_LANG_TOKEN)
     }
 
     /// Transcribes a 16 kHz mono f32 speech utterance into clean text in `source_lang`.
     pub fn transcribe_16k(&self, pcm_16k: &[f32], source_lang: &str) -> Result<String, AppError> {
+        self.transcribe_16k_with_lang(pcm_16k, source_lang)
+            .map(|(text, _)| text)
+    }
+
+    /// Transcribes a 16 kHz mono f32 speech utterance and also returns the detected/used ISO
+    /// language code (e.g. `Some("en")`, `Some("tr")`, `Some("ja")`) for accurate routing.
+    pub fn transcribe_16k_with_lang(
+        &self,
+        pcm_16k: &[f32],
+        source_lang: &str,
+    ) -> Result<(String, Option<&'static str>), AppError> {
         if pcm_16k.len() < 4_000 {
-            return Ok(String::new());
+            return Ok((String::new(), None));
         }
 
         let mel_flat = self.mel.extract(pcm_16k);
@@ -442,9 +482,9 @@ impl WhisperOnnxRecognizer {
 
         let text = self.decode_tokens(&generated);
         if is_whisper_hallucination(&text) {
-            return Ok(String::new());
+            return Ok((String::new(), whisper_token_to_lang_code(lang_tok)));
         }
-        Ok(text)
+        Ok((text, whisper_token_to_lang_code(lang_tok)))
     }
 
     fn build_sessions(&self) -> Result<ActiveWhisperSessions, AppError> {
@@ -466,13 +506,24 @@ impl WhisperOnnxRecognizer {
                 .map_err(|e| AppError::Config(e.to_string()))?
                 .with_config_entry("session.intra_op.allow_spinning", "0")
                 .map_err(|e| AppError::Config(e.to_string()))?
+                .with_config_entry("session.use_env_allocators", "1")
+                .map_err(|e| AppError::Config(e.to_string()))?
+                .with_config_entry("session.disable_prepacking", "1")
+                .map_err(|e| AppError::Config(e.to_string()))?
+                .with_config_entry("session.set_denormal_as_zero", "1")
+                .map_err(|e| AppError::Config(e.to_string()))?
                 .commit_from_file(file)
                 .map_err(|e| AppError::Config(format!("failed to load {}: {e}", file.display())))
         };
 
+        let encoder = build_one(&self.paths.encoder_onnx)?;
+        let decoder_merged = build_one(&self.paths.decoder_merged_onnx)?;
+        // Immediately release transient protobuf/graph-rewrite pages back to Windows OS.
+        trim_process_working_set();
+
         Ok(ActiveWhisperSessions {
-            encoder: build_one(&self.paths.encoder_onnx)?,
-            decoder_merged: build_one(&self.paths.decoder_merged_onnx)?,
+            encoder,
+            decoder_merged,
             last_used: Instant::now(),
         })
     }
@@ -521,6 +572,31 @@ pub fn whisper_lang_token_id(source_lang: &str) -> i64 {
     }
 }
 
+/// Maps Whisper language token IDs back to Velox ISO language codes.
+pub fn whisper_token_to_lang_code(tok: i64) -> Option<&'static str> {
+    match tok {
+        50259 => Some("en"),
+        50260 => Some("zh-CN"),
+        50261 => Some("de"),
+        50262 => Some("es"),
+        50263 => Some("ru"),
+        50264 => Some("ko"),
+        50265 => Some("fr"),
+        50266 => Some("ja"),
+        50267 => Some("pt"),
+        50268 => Some("tr"),
+        50269 => Some("pl"),
+        50271 => Some("nl"),
+        50272 => Some("ar"),
+        50273 => Some("sv"),
+        50274 => Some("it"),
+        50276 => Some("hi"),
+        50280 => Some("uk"),
+        50281 => Some("el"),
+        _ => None,
+    }
+}
+
 /// Filters common Whisper silence/music hallucinations (`"[BLANK_AUDIO]"`, `"Thank you."` noise).
 fn is_whisper_hallucination(text: &str) -> bool {
     let trimmed = text.trim();
@@ -539,11 +615,24 @@ fn argmax_last_token(logits: &ndarray::ArrayViewD<'_, f32>) -> Result<i64, AppEr
     if shape.len() != 3 || shape[1] == 0 || shape[2] == 0 {
         return Err(AppError::Config(format!("unexpected logits shape: {shape:?}")));
     }
+    argmax_last_token_in_range(logits, 0, shape[2] - 1)
+}
+
+fn argmax_last_token_in_range(
+    logits: &ndarray::ArrayViewD<'_, f32>,
+    min_id: usize,
+    max_id: usize,
+) -> Result<i64, AppError> {
+    let shape = logits.shape();
+    if shape.len() != 3 || shape[1] == 0 || shape[2] == 0 {
+        return Err(AppError::Config(format!("unexpected logits shape: {shape:?}")));
+    }
     let seq_idx = shape[1] - 1;
-    let vocab_size = shape[2];
-    let mut best_id = 0usize;
+    let hi = max_id.min(shape[2] - 1);
+    let lo = min_id.min(hi);
+    let mut best_id = lo;
     let mut best_val = f32::NEG_INFINITY;
-    for v in 0..vocab_size {
+    for v in lo..=hi {
         let val = logits[[0, seq_idx, v]];
         if val > best_val {
             best_val = val;
@@ -596,5 +685,19 @@ mod tests {
         assert_eq!(dec.get(&'A'), Some(&b'A'));
         assert!(is_whisper_hallucination("[BLANK_AUDIO]"));
         assert!(!is_whisper_hallucination("Let's move to the north gate."));
+        assert_eq!(whisper_token_to_lang_code(50259), Some("en"));
+        assert_eq!(whisper_token_to_lang_code(50268), Some("tr"));
+        assert_eq!(whisper_token_to_lang_code(50266), Some("ja"));
+        assert_eq!(whisper_token_to_lang_code(EOS_TOKEN), None);
+
+        // Verify language token argmax strictly ignores higher logits outside `[50259..=50357]`.
+        let mut logits = ndarray::Array3::<f32>::from_elem((1, 1, 51865), -10.0);
+        logits[[0, 0, EOS_TOKEN as usize]] = 99.0; // Must NOT be picked
+        logits[[0, 0, 100]] = 88.0; // Regular word token must NOT be picked
+        logits[[0, 0, 50266]] = 5.5; // <|ja|> MUST be picked
+        let dyn_view = logits.view().into_dyn();
+        let chosen = argmax_last_token_in_range(&dyn_view, FIRST_LANG_TOKEN, LAST_LANG_TOKEN)
+            .expect("range argmax");
+        assert_eq!(chosen, 50266);
     }
 }

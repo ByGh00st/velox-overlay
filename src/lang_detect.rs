@@ -36,7 +36,7 @@ pub fn is_already_target_language(text: &str, source_lang: &str, target_lang: &s
         return false;
     };
 
-    let (scores, word_count, total_letters) = score_latin_languages(trimmed);
+    let (scores, word_count, total_letters, tr_unambig_count) = score_latin_languages(trimmed);
     if total_letters < 2 {
         return false;
     }
@@ -49,11 +49,24 @@ pub fn is_already_target_language(text: &str, source_lang: &str, target_lang: &s
         .map(|(_, &s)| s)
         .fold(0.0f32, f32::max);
 
+    // When targeting Turkish (`tr`), short Turkish UI labels / chat phrases with zero competing
+    // language hits (e.g. `"Masaüstü"`, `"dosyayı derle"`, `"Bilgisayar Tarihini Güncelle"`) OR
+    // mixed Turkish+tech titles carrying >= 2 unambiguous Turkish diacritics (`ğ, ş, ç, ö, ü`)
+    // must never be fed into EN->TR NMT even when `source_lang == "en"`.
+    if target == "tr" {
+        if best_other_score <= 0.01 && (target_score >= 2.0 || (tr_unambig_count >= 1 && target_score >= 1.4)) {
+            return true;
+        }
+        if tr_unambig_count >= 2 && target_score >= 3.0 && target_score > best_other_score * 1.15 {
+            return true;
+        }
+    }
+
     // Extra guard when user explicitly selected a specific source language (e.g. `en -> tr`):
     // require a slightly stronger margin for `target` over `source` so mixed phrases still translate,
     // while clearly already-Turkish chrome/comments on screen are skipped cleanly.
-    let margin = if source != "auto" { 1.50 } else { 1.35 };
-    let min_score = if word_count <= 3 { 2.0 } else { 3.5 };
+    let margin = if source != "auto" { 1.40 } else { 1.30 };
+    let min_score = if word_count <= 3 { 2.0 } else { 3.0 };
 
     target_score >= min_score && target_score > best_other_score * margin
 }
@@ -124,7 +137,7 @@ pub fn detect_language(text: &str) -> Option<&'static str> {
         return Some("ru");
     }
 
-    let (scores, word_count, _) = score_latin_languages(trimmed);
+    let (scores, word_count, _, _) = score_latin_languages(trimmed);
     let mut best_idx = 0usize;
     let mut best = 0.0f32;
     let mut second = 0.0f32;
@@ -205,7 +218,7 @@ fn has_word_hit(text: &str, list: &[&str]) -> bool {
     })
 }
 
-fn score_latin_languages(text: &str) -> ([f32; 10], usize, usize) {
+fn score_latin_languages(text: &str) -> ([f32; 10], usize, usize, usize) {
     // Index order matches `LATIN_LANGS`:
     // 0:en, 1:tr, 2:de, 3:fr, 4:es, 5:it, 6:pt, 7:nl, 8:pl, 9:sv
     let mut scores = [0.0f32; 10];
@@ -294,9 +307,11 @@ fn score_latin_languages(text: &str) -> ([f32; 10], usize, usize) {
         }
     }
 
-    // Only credit `ı`/`İ` heavily when accompanied by real Turkish letters or high density (>= 7%).
+    // Only credit `ı`/`İ` heavily when accompanied by real Turkish letters or multiple occurrences
+    // (`>= 2` and >= 7% density) so a single `OCR: tr` glitch on short English comic words (`FİGHT!`)
+    // never masquerades as Turkish.
     if tr_idot_count > 0 && total_letters > 0 {
-        let dense = tr_idot_count * 100 >= total_letters * 7;
+        let dense = tr_idot_count >= 2 && tr_idot_count * 100 >= total_letters * 7;
         if tr_unambig_count > 0 || dense {
             scores[1] += (tr_idot_count as f32) * 1.4;
         } else {
@@ -387,7 +402,7 @@ fn score_latin_languages(text: &str) -> ([f32; 10], usize, usize) {
         }
     }
 
-    (scores, word_count, total_letters)
+    (scores, word_count, total_letters, tr_unambig_count)
 }
 
 fn lowercase_turkish_aware(s: &str) -> String {
@@ -489,6 +504,15 @@ const TR_WORDS: &[&str] = &[
     "giriş", "kayıt", "şifre", "parola", "bildirim", "bildirimler", "yorum", "yorumlar", "beğen",
     "paylaş", "abone", "izle", "indir", "yükle", "gönder", "göster", "gizle", "bölüm", "sayfa",
     "başlık", "içerik", "detay", "detaylar", "özet", "kaynak", "hedef", "çeviri", "dil", "diller",
+    "masaüstü", "bilgisayar", "dosya", "dosyalar", "dosyaları", "ekran", "pencere", "sistem",
+    "uygulama", "proje", "projeler", "klasör", "inceleme", "analiz", "strateji", "yıldız",
+    "artırma", "dönüşüm", "dönüşümü", "kaydırma", "hizalama", "çevir", "çevirme", "çeviriyor",
+    "türkçe", "türkçeyi", "ingilizce", "yazı", "yazılar", "yazıları", "satır", "kutu", "derle",
+    "çalıştır", "çalıştı", "çalışıyor", "temiz", "şekilde", "doğrulama", "geçti", "tamamlandı",
+    "hazır", "hata", "çözüm", "sorun", "tarih", "tarihini", "anahtar", "gerçek", "zamanlı",
+    "ikili", "ikilisi", "ikilileri", "doğrudan", "kurulu", "sürüm", "aşağı", "aşağıya", "yukarı",
+    "sabit", "bazı", "yine", "tekrar", "araştır", "çöz", "oturmuyor", "beğendim", "haberin",
+    "olsun", "istersen", "şimdi", "şu", "anda", "önce", "sonra", "hiç", "bazen",
 ];
 
 const TR_ASCII_WORDS: &[&str] = &[
@@ -502,16 +526,32 @@ const TR_ASCII_WORDS: &[&str] = &[
     "ceviri", "cikis", "degil", "icin", "olarak", "daha", "kadar", "sonra", "once", "ancak",
     "veya", "butun", "diger", "simdi", "burada", "nasil", "neden", "nedir", "uzerinde", "arasinda",
     "tarafindan", "karsi", "dogru", "buyuk", "kucuk", "ayrica", "sadece", "cunku", "eger",
-    "dakika", "saniye", "lutfen", "merhaba", "geldiniz",
+    "dakika", "saniye", "lutfen", "merhaba", "geldiniz", "masaustu", "bilgisayar", "dosya",
+    "dosyalar", "dosyalari", "ekran", "pencere", "sistem", "uygulama", "proje", "projeler",
+    "klasor", "inceleme", "analiz", "strateji", "yildiz", "artirma", "donusum", "donusumu",
+    "kaydirma", "kaydir", "hizalama", "cevir", "cevirme", "ceviriyor", "turkce", "turkceyi",
+    "turkceye", "ingilizce", "yazi", "yazilar", "yazilari", "satir", "kutu", "derle", "derlendi",
+    "calistir", "calisti", "calisiyor", "calistirdigin", "temiz", "sekilde", "dogrulama", "gecti",
+    "tamamlandi", "hazir", "hata", "cozum", "sorun", "tarih", "tarihini", "anahtar", "gercek",
+    "zamanli", "ikili", "ikilisi", "ikilileri", "dogrudan", "surum", "asagi", "asagiya", "yukari",
+    "sabit", "bazi", "yine", "tekrar", "arastir", "coz", "oturmuyor", "begendim", "haberin",
+    "olsun", "istersen", "anda", "birde", "degistirildi", "saniyede", "paylasacagim",
+    "edebilirsin", "silinip", "gelmesi", "yakalama", "kotucul", "saldiri", "satilmis", "rehber",
+    "oyunu", "acik", "kapali", "yeniden", "uzerine", "calistirip", "basarili", "uyari", "bilgi",
 ];
 
 const TR_SUFFIXES: &[&str] = &[
     "ları", "leri", "lari", "ması", "mesi", "masi", "iyor", "ıyor", "uyor", "üyor", "dir", "dır",
     "tır", "tir", "dür", "tür", "lık", "lik", "luk", "lük", "sız", "siz", "suz", "süz", "nın",
-    "nin", "nun", "nün", "dığı", "diği", "duğu", "düğü", "tığı", "tiği", "digi", "tigi", "mış",
-    "miş", "muş", "müş", "arak", "erek", "acak", "ecek", "ında", "inde", "inda", "ından", "inden",
-    "indan", "ımız", "imiz", "imiz", "ınız", "iniz", "larım", "lerim", "larim", "ların", "lerin",
-    "larin", "yordu", "cılık", "cilik",
+    "nin", "nun", "nün", "dığı", "diği", "duğu", "düğü", "tığı", "tiği", "tuğu", "tüğü", "digi",
+    "tigi", "dugu", "tugu", "mış", "miş", "muş", "müş", "arak", "erek", "acak", "ecek", "ında",
+    "inde", "inda", "ından", "inden", "indan", "ımız", "imiz", "umuz", "ümüz", "ınız", "iniz",
+    "unuz", "ünüz", "larım", "lerim", "larim", "ların", "lerin", "larin", "yordu", "cılık",
+    "cilik", "landı", "lendi", "landi", "miyor", "mıyor", "muyor", "müyor", "ebilir", "abilir",
+    "meden", "madan", "ınca", "ince", "unca", "ünce", "inca", "dığım", "diğim", "duğum", "düğüm",
+    "digim", "dugum", "tığım", "tiğim", "tuğum", "tüğüm", "tigim", "tugum", "sini", "sını",
+    "sına", "sinin", "sının", "lığı", "liği", "luğu", "lüğü", "ligi", "lugu", "lığını", "liğini",
+    "ligini", "yüzü", "yuzu", "diler", "tiler",
 ];
 
 const DE_WORDS: &[&str] = &[
@@ -605,6 +645,25 @@ mod tests {
         assert!(is_already_target_language("Bölüm 1", "auto", "tr"));
         assert!(is_already_target_language("Tamam", "auto", "tr"));
         assert!(is_already_target_language("İptal", "auto", "tr"));
+        // Explicit `en -> tr` must still block Turkish UI labels, chat, and mixed Turkish+tech titles.
+        assert!(is_already_target_language("Masaüstü", "en", "tr"));
+        assert!(is_already_target_language("dosyayı derle", "en", "tr"));
+        assert!(is_already_target_language("Bilgisayar Tarihini Güncelle", "en", "tr"));
+        assert!(is_already_target_language("GitHub Proje İnceleme Rehberi", "en", "tr"));
+        assert!(is_already_target_language("Markdown Dosyaları İnceleme", "en", "tr"));
+        assert!(is_already_target_language("türkceyi türkceye ceviriyor", "en", "tr"));
+        assert!(is_already_target_language(
+            "Ön yüz 1.39 saniyede derlendi; şimdi ikililer derleniyor.",
+            "en",
+            "tr"
+        ));
+        // Short English manga words with single `OCR: tr` `İ` glitch MUST still translate!
+        assert!(!is_already_target_language("FİGHT!", "en", "tr"));
+        assert!(!is_already_target_language(
+            "YOUNG MASTER YUN, WE FOUND IT FIRST, AND NONE OF US SAW YOU FİGHT IT.",
+            "en",
+            "tr"
+        ));
     }
 
     #[test]

@@ -2,13 +2,13 @@
 
 ## 1. Windows OCR reports a missing language pack or misreads English letters
 
-If your Windows installation only has a non-English OCR pack (e.g. `tr` or `de-DE`), WinRT OCR may occasionally confuse diacritics on English text.
+If your Windows installation only has a non-English OCR pack (e.g. `tr` or `de-DE`), the Desktop Control Center now surfaces a prominent **amber warning banner** at the top of the dashboard when `WinRT OCR` is active, and WinRT OCR may otherwise confuse diacritics on English text.
 
-- **Recommended fix:** Run PowerShell **as Administrator** and install the English OCR pack:
+- **Recommended fix:** Click **Copy Install Cmd** on the dashboard banner or run PowerShell **as Administrator** to install the English OCR pack:
   ```powershell
   .\scripts\install_en_ocr.ps1
   ```
-- **Alternative (no Admin required):** Open **Languages & OCR** and switch to **PaddleOCR PP-OCRv5 ONNX** (or click **1-Click Local EN → TR Setup**), which runs completely independently of Windows OCR packs.
+- **Alternative (no Admin required):** Click **Switch to PaddleOCR** right on the dashboard banner (or open **Languages & OCR** and select **PaddleOCR PP-OCRv5 ONNX** / **1-Click Local EN → TR Setup**), which runs completely independently of Windows OCR packs.
 
 ## 2. Overlay does not appear on top of a fullscreen game or video
 

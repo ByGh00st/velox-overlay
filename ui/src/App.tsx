@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeftRight,
   BookOpen,
   Check,
@@ -36,6 +37,8 @@ import { QUICK_TARGET_CODES, type UiLang } from "./i18n";
 import { isTauriRuntime, veloxApi } from "./lib/ipc";
 import type {
   AppConfig,
+  AudioDeviceInfo,
+  AudioTargetWindow,
   ByokProvider,
   DownloadProgressEvent,
   EngineStatus,
@@ -171,6 +174,10 @@ export default function App() {
   const [downloadingLocalSetup, setDownloadingLocalSetup] = useState(false);
   const [downloadingOcr, setDownloadingOcr] = useState(false);
   const [downloadingWhisper, setDownloadingWhisper] = useState(false);
+  const [deletingWhisper, setDeletingWhisper] = useState(false);
+  const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
+  const [audioWindows, setAudioWindows] = useState<AudioTargetWindow[]>([]);
+  const [refreshingWindows, setRefreshingWindows] = useState(false);
   const [selectingRegion, setSelectingRegion] = useState(false);
   const [togglingAutostart, setTogglingAutostart] = useState(false);
   const [recordingHotkey, setRecordingHotkey] = useState<HotkeyField | null>(null);
@@ -198,8 +205,10 @@ export default function App() {
       veloxApi.getMonitors(),
       veloxApi.getHardwareProfile(),
       veloxApi.listOfflinePairs(),
+      veloxApi.getAudioDevices(),
+      veloxApi.getAudioWindows(),
     ])
-      .then(([cfg, st, langs, mons, hw, pairs]) => {
+      .then(([cfg, st, langs, mons, hw, pairs, audioDevs, audioWins]) => {
         if (!active) return;
         setConfig(cfg);
         setLocalUiLang(cfg.ui_lang === "en" ? "en" : "tr");
@@ -208,6 +217,8 @@ export default function App() {
         setMonitors(mons);
         setHardware(hw);
         setOfflinePairs(pairs);
+        setAudioDevices(audioDevs);
+        setAudioWindows(audioWins);
       })
       .catch((err: unknown) => {
         if (!active) return;
@@ -478,6 +489,65 @@ export default function App() {
     }
   }, []);
 
+  const handleDownloadWhisper = useCallback(async () => {
+    setDownloadingWhisper(true);
+    setErrorMsg(null);
+    setPackProgress(null);
+    try {
+      await veloxApi.downloadWhisperModel();
+      setStatus(await veloxApi.getStatus());
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingWhisper(false);
+      setPackProgress(null);
+    }
+  }, []);
+
+  const handleDeleteWhisper = useCallback(async () => {
+    setDeletingWhisper(true);
+    setErrorMsg(null);
+    try {
+      await veloxApi.deleteWhisperModel();
+      setStatus(await veloxApi.getStatus());
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingWhisper(false);
+    }
+  }, []);
+
+  const handleRefreshAudioWindows = useCallback(async () => {
+    setRefreshingWindows(true);
+    try {
+      const [wins, devs] = await Promise.all([
+        veloxApi.getAudioWindows(),
+        veloxApi.getAudioDevices(),
+      ]);
+      setAudioWindows(wins);
+      setAudioDevices(devs);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingWindows(false);
+    }
+  }, []);
+
+  const handleSelectAudioWindow = useCallback(
+    (rawPid: string) => {
+      if (!config) return;
+      if (!rawPid) {
+        void persistConfig({ ...config, audio_target_pid: null, audio_target_label: null });
+        return;
+      }
+      const pid = Number(rawPid);
+      const found = audioWindows.find((w) => w.pid === pid);
+      const label = found ? `${found.process_name} — ${found.title.slice(0, 60)}` : null;
+      void persistConfig({ ...config, audio_target_pid: pid, audio_target_label: label });
+    },
+    [audioWindows, config, persistConfig],
+  );
+
   const handleAutoTuneHardware = useCallback(async () => {
     setTuningHardware(true);
     setErrorMsg(null);
@@ -543,6 +613,28 @@ export default function App() {
           : "Canlı Çeviri Aktif";
 
   const visibleError = errorMsg ?? status.last_error;
+
+  const missingWinRtOcr = useMemo(() => {
+    if (!config || config.ocr_engine !== "win_rt" || config.audio_caption_mode || !catalog) {
+      return null;
+    }
+    const desiredCode =
+      config.source_lang === "auto"
+        ? config.target_lang === "en"
+          ? null
+          : "en"
+        : config.source_lang;
+    if (!desiredCode) {
+      return null;
+    }
+    const entry = catalog.languages.find(
+      (l) => l.code.toLowerCase() === desiredCode.toLowerCase(),
+    );
+    if (!entry || entry.ocr_installed) {
+      return null;
+    }
+    return entry;
+  }, [catalog, config]);
 
   const hotkeyRows: Array<{ field: HotkeyField; label: string }> = [
     { field: "toggle", label: isEn ? "Show / Hide Overlay" : "Katmanı Göster / Gizle" },
@@ -634,7 +726,7 @@ export default function App() {
               <span>{uiLang.toUpperCase()}</span>
             </button>
           </div>
-          <div className="sidebar-version">v1.1.0 • Local-First</div>
+          <div className="sidebar-version">v1.2.0 • Local-First</div>
         </div>
       </aside>
 
@@ -645,6 +737,70 @@ export default function App() {
             <button type="button" className="btn-ghost-sm" onClick={() => setErrorMsg(null)}>
               ✕
             </button>
+          </div>
+        )}
+
+        {missingWinRtOcr && (
+          <div className="warn-banner" role="status">
+            <div className="warn-banner-body">
+              <AlertTriangle size={17} className="warn-banner-icon" />
+              <div>
+                <strong>
+                  {isEn
+                    ? `Missing Windows OCR pack: ${missingWinRtOcr.ocr_tag} (${missingWinRtOcr.name_en})`
+                    : `Eksik Windows OCR paketi: ${missingWinRtOcr.ocr_tag} (${missingWinRtOcr.name_tr})`}
+                </strong>
+                <div className="warn-banner-sub">
+                  {isEn
+                    ? `Currently falling back to '${status.active_ocr_lang}' OCR, which can misread characters. Install ${missingWinRtOcr.ocr_tag} or switch to PaddleOCR for clean recognition.`
+                    : `Şu an yedek olarak '${status.active_ocr_lang}' OCR kullanılıyor; bu yüzden İngilizce/manga harflerinde hata olabilir. ${missingWinRtOcr.ocr_tag} paketini kurun veya PaddleOCR'a geçin.`}
+                </div>
+              </div>
+            </div>
+            <div className="warn-banner-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={downloadingOcr}
+                onClick={() => void handleOcrEngineSelect("paddle_onnx")}
+              >
+                <Download size={14} />
+                <span>
+                  {downloadingOcr
+                    ? "..."
+                    : isEn
+                      ? "Switch to PaddleOCR"
+                      : "PaddleOCR'a Geç"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost-sm"
+                onClick={() =>
+                  void handleCopyOcrCmd(missingWinRtOcr.code, missingWinRtOcr.ocr_capability)
+                }
+              >
+                {copiedCode === missingWinRtOcr.code ? <Check size={14} /> : <Copy size={14} />}
+                <span>
+                  {copiedCode === missingWinRtOcr.code
+                    ? isEn
+                      ? "Copied"
+                      : "Kopyalandı"
+                    : isEn
+                      ? "Copy Install Cmd"
+                      : "Kurulum Komutu"}
+                </span>
+              </button>
+              {tab !== "languages" && (
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={() => setTab("languages")}
+                >
+                  {isEn ? "Languages & OCR" : "Diller & OCR"}
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -680,7 +836,17 @@ export default function App() {
                       </div>
                       <p className="hero-desc">
                         {status.running
-                          ? `${status.active_engine} • OCR: ${status.active_ocr_lang}`
+                          ? config.audio_caption_mode
+                            ? `${status.active_engine} • ${
+                                config.audio_target_pid
+                                  ? `${isEn ? "Isolated App" : "İzole Pencere"}: ${
+                                      config.audio_target_label ?? `PID ${config.audio_target_pid}`
+                                    }`
+                                  : isEn
+                                    ? "Live Audio Captions (All System Audio)"
+                                    : "Canlı Sesli Altyazı (Tüm Sistem Sesi)"
+                              }`
+                            : `${status.active_engine} • OCR: ${status.active_ocr_lang}`
                           : config.translator_mode === "offline"
                             ? status.offline_model_ready
                               ? `${status.offline_route_label} • ${
@@ -886,6 +1052,82 @@ export default function App() {
                       <span>{isEn ? "Manga Bubbles" : "Manga Balonları"}</span>
                     </button>
                   </div>
+
+                  {config.audio_caption_mode && (
+                    <div className="field" style={{ marginTop: 12 }}>
+                      <label htmlFor="overview-audio-win">
+                        {isEn
+                          ? "Target App / Window (Audio Isolation — mutes Discord & other apps)"
+                          : "Hedef Pencere / Uygulama (Ses İzolasyonu — Discord ve diğer sesler karışmaz)"}
+                      </label>
+                      <div className="inline-input-row">
+                        <select
+                          id="overview-audio-win"
+                          className="select-input"
+                          style={{ flex: 1 }}
+                          value={config.audio_target_pid ? String(config.audio_target_pid) : ""}
+                          onChange={(e) => handleSelectAudioWindow(e.target.value)}
+                        >
+                          <option value="">
+                            {isEn
+                              ? "All System Audio (Mixed — Discord/Music included)"
+                              : "Tüm Sistem Sesi (Karışık — Discord/Müzik dahil)"}
+                          </option>
+                          {config.audio_target_pid &&
+                            !audioWindows.some((w) => w.pid === config.audio_target_pid) && (
+                              <option value={String(config.audio_target_pid)}>
+                                {config.audio_target_label ?? `PID ${config.audio_target_pid}`}
+                              </option>
+                            )}
+                          {audioWindows.map((w) => (
+                            <option key={w.pid} value={String(w.pid)}>
+                              [{w.process_name}] {w.title.slice(0, 72)}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={refreshingWindows}
+                          onClick={() => void handleRefreshAudioWindows()}
+                          title={isEn ? "Refresh open windows" : "Açık pencereleri yenile"}
+                        >
+                          <RefreshCw size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {config.audio_caption_mode && !status.whisper_model_ready && (
+                    <div
+                      className="error-banner"
+                      style={{ marginTop: 12, marginBottom: 0, alignItems: "center" }}
+                    >
+                      <span>
+                        {isEn
+                          ? "Whisper-Tiny ONNX (~93 MB) is required for Live Audio Captions (screen OCR is paused while Audio Captions is active)."
+                          : "Canlı Sesli Altyazı için Whisper-Tiny ONNX (~93 MB) modeli gerekli (Sesli Altyazı açıkken ekran OCR otomatik duraklatılır)."}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ padding: "6px 12px", fontSize: 12, whiteSpace: "nowrap" }}
+                        disabled={downloadingWhisper}
+                        onClick={() => void handleDownloadWhisper()}
+                      >
+                        <Download size={14} />
+                        <span>
+                          {downloadingWhisper
+                            ? packProgress?.pair_id === "whisper-tiny"
+                              ? `${Math.round(packProgress.percent)}%`
+                              : "..."
+                            : isEn
+                              ? "Download Whisper (~93 MB)"
+                              : "Whisper İndir (~93 MB)"}
+                        </span>
+                      </button>
+                    </div>
+                  )}
                 </section>
 
                 <section className="card">
@@ -1318,19 +1560,18 @@ export default function App() {
                             type="button"
                             className="btn-secondary"
                             disabled={downloadingWhisper}
-                            onClick={() => {
-                              setDownloadingWhisper(true);
-                              void veloxApi
-                                .downloadWhisperModel()
-                                .then(() => veloxApi.getStatus().then(setStatus))
-                                .catch((err: unknown) =>
-                                  setErrorMsg(err instanceof Error ? err.message : String(err)),
-                                )
-                                .finally(() => setDownloadingWhisper(false));
-                            }}
+                            onClick={() => void handleDownloadWhisper()}
                           >
                             <Download size={14} />
-                            <span>{downloadingWhisper ? "..." : "Whisper İndir"}</span>
+                            <span>
+                              {downloadingWhisper
+                                ? packProgress?.pair_id === "whisper-tiny"
+                                  ? `${Math.round(packProgress.percent)}%`
+                                  : "..."
+                                : isEn
+                                  ? "Download Whisper (~93 MB)"
+                                  : "Whisper İndir (~93 MB)"}
+                            </span>
                           </button>
                         )}
                         <input
@@ -1342,6 +1583,78 @@ export default function App() {
                         />
                       </div>
                     </label>
+
+                    <div className="field" style={{ marginTop: 10 }}>
+                      <label htmlFor="media-audio-win">
+                        {isEn
+                          ? "Target App / Window (Per-Process Isolation — ignores Discord & other apps)"
+                          : "Hedef Pencere / Uygulama (Uygulama Bazlı İzolasyon — Discord sesini ayırır)"}
+                      </label>
+                      <div className="inline-input-row">
+                        <select
+                          id="media-audio-win"
+                          className="select-input"
+                          style={{ flex: 1 }}
+                          value={config.audio_target_pid ? String(config.audio_target_pid) : ""}
+                          onChange={(e) => handleSelectAudioWindow(e.target.value)}
+                        >
+                          <option value="">
+                            {isEn
+                              ? "All System Audio (Mixed)"
+                              : "Tüm Sistem Sesi (Karışık)"}
+                          </option>
+                          {config.audio_target_pid &&
+                            !audioWindows.some((w) => w.pid === config.audio_target_pid) && (
+                              <option value={String(config.audio_target_pid)}>
+                                {config.audio_target_label ?? `PID ${config.audio_target_pid}`}
+                              </option>
+                            )}
+                          {audioWindows.map((w) => (
+                            <option key={w.pid} value={String(w.pid)}>
+                              [{w.process_name}] {w.title.slice(0, 72)}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={refreshingWindows}
+                          onClick={() => void handleRefreshAudioWindows()}
+                          title={isEn ? "Refresh open windows" : "Açık pencereleri yenile"}
+                        >
+                          <RefreshCw size={14} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="field" style={{ marginTop: 10 }}>
+                      <label htmlFor="audio-device-select">
+                        {isEn
+                          ? "Audio Output Device (WASAPI Loopback)"
+                          : "Ses Çıkış Cihazı (WASAPI Loopback)"}
+                      </label>
+                      <select
+                        id="audio-device-select"
+                        className="select-input"
+                        value={config.audio_device_id ?? ""}
+                        onChange={(e) =>
+                          void persistConfig({
+                            ...config,
+                            audio_device_id: e.target.value ? e.target.value : null,
+                          })
+                        }
+                      >
+                        <option value="">
+                          {isEn ? "Windows Default Output (Recommended)" : "Windows Varsayılan Çıkışı (Önerilen)"}
+                        </option>
+                        {audioDevices.map((dev) => (
+                          <option key={dev.id} value={dev.id}>
+                            {dev.name}
+                            {dev.is_default ? (isEn ? " (Default)" : " (Varsayılan)") : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
 
                     <label className="toggle-row">
                       <div>
@@ -1575,31 +1888,42 @@ export default function App() {
 
                     <div className="lang-table-row">
                       <div>
-                        <strong>Whisper-Tiny ONNX</strong>
+                        <strong>Whisper-Tiny ONNX (~93 MB)</strong>
                         <div className="hero-desc">
-                          {isEn ? "Live system audio speech-to-text captions" : "Canlı sistem sesi konuşma tanıma altyazısı"}
+                          {isEn
+                            ? "Live system audio speech-to-text captions (SHA-256 verified)"
+                            : "Canlı sistem sesi konuşma tanıma altyazısı (SHA-256 doğrulamalı)"}
                         </div>
                       </div>
                       {status.whisper_model_ready ? (
-                        <span className="ocr-badge ok">{isEn ? "Ready ✓" : "Kurulu ✓"}</span>
+                        <div className="inline-input-row">
+                          <span className="ocr-badge ok">{isEn ? "Ready ✓" : "Kurulu ✓"}</span>
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            disabled={deletingWhisper}
+                            onClick={() => void handleDeleteWhisper()}
+                          >
+                            {deletingWhisper ? "..." : isEn ? "Remove" : "Sil"}
+                          </button>
+                        </div>
                       ) : (
                         <button
                           type="button"
                           className="btn-secondary"
                           disabled={downloadingWhisper}
-                          onClick={() => {
-                            setDownloadingWhisper(true);
-                            void veloxApi
-                              .downloadWhisperModel()
-                              .then(() => veloxApi.getStatus().then(setStatus))
-                              .catch((err: unknown) =>
-                                setErrorMsg(err instanceof Error ? err.message : String(err)),
-                              )
-                              .finally(() => setDownloadingWhisper(false));
-                          }}
+                          onClick={() => void handleDownloadWhisper()}
                         >
                           <Download size={14} />
-                          <span>{downloadingWhisper ? "..." : isEn ? "Download" : "İndir"}</span>
+                          <span>
+                            {downloadingWhisper
+                              ? packProgress?.pair_id === "whisper-tiny"
+                                ? `${Math.round(packProgress.percent)}%`
+                                : "..."
+                              : isEn
+                                ? "Download"
+                                : "İndir"}
+                          </span>
                         </button>
                       )}
                     </div>

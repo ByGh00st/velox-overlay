@@ -97,6 +97,9 @@ pub struct DirectCompositionRenderer {
     /// Child visual holding the swap chain and receiving zero-redraw `SetOffsetX/Y` translations.
     dcomp_visual: IDCompositionVisual,
     last_clip: RefCell<Option<RectF>>,
+    /// Last integer pixel offset committed to `dcomp_visual` to avoid redundant Commits and
+    /// sub-pixel DirectComposition resampling shimmer on DirectWrite text.
+    last_offset_px: RefCell<(i32, i32)>,
     swap_chain: IDXGISwapChain1,
     d2d_ctx: ID2D1DeviceContext,
     dwrite: IDWriteFactory,
@@ -288,6 +291,7 @@ impl DirectCompositionRenderer {
             dcomp_clip,
             dcomp_visual,
             last_clip: RefCell::new(None),
+            last_offset_px: RefCell::new((0, 0)),
             swap_chain,
             d2d_ctx,
             dwrite,
@@ -328,15 +332,25 @@ impl DirectCompositionRenderer {
     }
 
     /// Zero-redraw hardware scroll: shifts the already-composited overlay visual on the GPU
-    /// via `IDCompositionVisual::SetOffsetX/Y` + `Commit()` in < 0.05 ms with ZERO D2D redraws
-    /// and ZERO `Present()` calls.
+    /// via integer-pixel-snapped `IDCompositionVisual::SetOffsetX/Y` + `Commit()` in < 0.05 ms
+    /// with ZERO D2D redraws, ZERO `Present()` calls, and ZERO fractional-pixel resampling shimmer.
     pub fn set_scroll_offset(&self, dx: f32, dy: f32) -> Result<(), RenderError> {
+        let sx = dx.round();
+        let sy = dy.round();
+        let key = (sx as i32, sy as i32);
+        {
+            let prev = self.last_offset_px.borrow();
+            if *prev == key {
+                return Ok(());
+            }
+        }
         // SAFETY: Valid DirectComposition visual & device owned by the UI render thread.
         unsafe {
-            self.dcomp_visual.SetOffsetX2(dx)?;
-            self.dcomp_visual.SetOffsetY2(dy)?;
+            self.dcomp_visual.SetOffsetX2(sx)?;
+            self.dcomp_visual.SetOffsetY2(sy)?;
             self.dcomp_device.Commit()?;
         }
+        *self.last_offset_px.borrow_mut() = key;
         Ok(())
     }
 
@@ -390,10 +404,14 @@ impl DirectCompositionRenderer {
             {
                 present_hr.ok()?;
             }
-            // Atomically set hardware scroll offset in the same Commit() as the fresh frame.
-            let _ = self.dcomp_visual.SetOffsetX2(offset_x);
-            let _ = self.dcomp_visual.SetOffsetY2(offset_y);
+            // Atomically set integer-snapped hardware scroll offset in the same Commit() as the
+            // fresh frame so DirectWrite glyphs stay razor-sharp with zero half-pixel shimmer.
+            let sx = offset_x.round();
+            let sy = offset_y.round();
+            let _ = self.dcomp_visual.SetOffsetX2(sx);
+            let _ = self.dcomp_visual.SetOffsetY2(sy);
             let _ = self.dcomp_device.Commit();
+            *self.last_offset_px.borrow_mut() = (sx as i32, sy as i32);
         }
         Ok(())
     }
@@ -464,19 +482,15 @@ impl DirectCompositionRenderer {
             radiusY: 2.0,
         };
 
-        // 1. Seamless opaque background inpaint matching sampled perimeter color so underlying
-        // source glyphs never bleed through and create blurry double-vision behind translated text.
-        let effective_bg = if block.bg_color.a >= 0.90 {
-            RgbaColor::new(
-                block.bg_color.r,
-                block.bg_color.g,
-                block.bg_color.b,
-                block.bg_color.a.max(0.99),
-            )
+        // 1. Full 1.00 (255) opaque background inpaint for in-place text replacement (`a >= 0.85`)
+        // so original source glyphs NEVER ghost through underneath (even during initial fade-in).
+        let is_solid_inpaint = block.bg_color.a >= 0.85;
+        let effective_bg = if is_solid_inpaint {
+            RgbaColor::new(block.bg_color.r, block.bg_color.g, block.bg_color.b, 1.0)
         } else {
             block.bg_color
         };
-        let bg = to_d2d_color(effective_bg, fade);
+        let bg = to_d2d_color(effective_bg, if is_solid_inpaint { 1.0 } else { fade });
         // SAFETY: Caller guarantees active `BeginDraw` / `EndDraw` block on UI thread.
         unsafe {
             self.brush.SetColor(&bg);
@@ -984,9 +998,17 @@ fn layout_fits(layout: &IDWriteTextLayout, max_w: f32, max_h: f32) -> bool {
 
 fn clamp_box_to_screen(rect: RectF, screen_w: f32, screen_h: f32) -> RectF {
     let x = rect.x.clamp(2.0, (screen_w - 20.0).max(2.0));
-    let y = rect.y.clamp(2.0, (screen_h - 16.0).max(2.0));
     let w = rect.width.min((screen_w - x - 2.0).max(16.0)).max(16.0);
-    let h = rect.height.min((screen_h - y - 2.0).max(12.0)).max(12.0);
+    // Preserve negative `y` for blocks partially scrolled past the top edge so they remain
+    // pixel-locked to underlying text and clip cleanly against `IDCompositionRectangleClip`.
+    let (y, h) = if rect.y < 2.0 {
+        let h = rect.height.min((screen_h - 4.0).max(12.0)).max(12.0);
+        (rect.y.max(-h), h)
+    } else {
+        let y = rect.y.min((screen_h - 16.0).max(2.0));
+        let h = rect.height.min((screen_h - y - 2.0).max(12.0)).max(12.0);
+        (y, h)
+    };
     RectF::new(x, y, w, h)
 }
 
@@ -1002,7 +1024,11 @@ pub(crate) fn expand_rect_anchored_clamped(
     let w = new_w.min((screen_w - 8.0).max(16.0)).max(16.0);
     let h = new_h.min((screen_h - 8.0).max(10.0)).max(10.0);
     let x = base.x.clamp(2.0, (screen_w - w - 2.0).max(2.0));
-    let y = base.y.clamp(2.0, (screen_h - h - 2.0).max(2.0));
+    let y = if base.y < 2.0 {
+        base.y.max(-h)
+    } else {
+        base.y.clamp(2.0, (screen_h - h - 2.0).max(2.0))
+    };
     RectF::new(x, y, w, h)
 }
 
@@ -1107,6 +1133,23 @@ mod tests {
         assert!(
             wave1_bounds[0].1 <= rect_b.y - 1.9,
             "Block A must be bounded above Block B even on Wave 1"
+        );
+    }
+
+    #[test]
+    fn partially_scrolled_top_edge_block_preserves_negative_y_alignment() {
+        let scrolled_top = RectF::new(160.0, -24.0, 520.0, 72.0);
+        let clamped = clamp_box_to_screen(scrolled_top, 1920.0, 1080.0);
+        assert!(
+            (clamped.y - (-24.0)).abs() < 1e-3,
+            "partially off-top scrolling block must stay locked at y=-24.0, got {}",
+            clamped.y
+        );
+        let expanded = expand_rect_anchored_clamped(clamped, 540.0, 72.0, 1920.0, 1080.0);
+        assert!(
+            (expanded.y - (-24.0)).abs() < 1e-3,
+            "expanded off-top block must stay locked at y=-24.0, got {}",
+            expanded.y
         );
     }
 }

@@ -1,7 +1,7 @@
 use crate::cache::TranslationCache;
 use crate::lang::{ScriptFamily, char_script};
 use crate::lang_detect::is_already_target_language;
-use crate::types::{OcrLine, RectF, TextBlock};
+use crate::types::{OcrLine, RectF, RgbaColor, TextBlock};
 
 /// Groups OCR lines into coherent paragraphs / UI labels for default `auto -> tr` horizontal mode.
 pub fn merge_lines_to_blocks(
@@ -43,22 +43,54 @@ pub fn merge_lines_to_blocks_with_options(
     target_lang: &str,
     manga_mode: bool,
 ) -> Vec<TextBlock> {
+    merge_lines_to_blocks_with_colors(
+        lines,
+        None,
+        roi_offset_x,
+        roi_offset_y,
+        source_lang,
+        target_lang,
+        manga_mode,
+    )
+}
+
+/// Groups OCR lines into coherent paragraphs or right-to-left vertical Manga speech bubbles,
+/// optionally respecting per-line sampled foreground colors so differently styled rows on cards
+/// (e.g. blue `user/repo` titles, dark body copy, muted metadata) never over-merge.
+pub fn merge_lines_to_blocks_with_colors(
+    lines: &[OcrLine],
+    line_colors: Option<&[Option<RgbaColor>]>,
+    roi_offset_x: f32,
+    roi_offset_y: f32,
+    source_lang: &str,
+    target_lang: &str,
+    manga_mode: bool,
+) -> Vec<TextBlock> {
     if lines.is_empty() {
         return Vec::new();
     }
 
-    let items: Vec<(String, RectF)> = lines
+    let items: Vec<(String, RectF, Option<RgbaColor>, bool)> = lines
         .iter()
-        .filter_map(|line| {
-            let trimmed = line.text.trim();
-            if trimmed.is_empty() {
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let raw = line.text.trim();
+            if raw.is_empty() || (!has_cjk_chars(raw) && is_isolated_ui_icon_garbage(raw)) {
+                return None;
+            }
+            let (stripped, had_ui_marker) = strip_ui_icon_prefixes_with_flag(raw);
+            let trimmed = stripped.trim();
+            if trimmed.is_empty()
+                || (!has_cjk_chars(trimmed) && is_isolated_ui_icon_garbage(trimmed))
+            {
                 return None;
             }
             let rect = line.rect.translated(roi_offset_x, roi_offset_y);
             if !rect.is_valid() {
                 return None;
             }
-            Some((trimmed.to_string(), rect))
+            let color = line_colors.and_then(|cs| cs.get(i).copied().flatten());
+            Some((trimmed.to_string(), rect, color, had_ui_marker))
         })
         .collect();
 
@@ -75,12 +107,11 @@ pub fn merge_lines_to_blocks_with_options(
     let mut horizontal_items = Vec::new();
 
     if manga_mode || is_cjk_source {
-        for item in items {
-            let r = item.1;
-            if r.height > r.width * 1.35 && has_cjk_chars(&item.0) {
-                vertical_items.push(item);
+        for (text, r, color, had_ui_marker) in items {
+            if r.height > r.width * 1.35 && has_cjk_chars(&text) {
+                vertical_items.push((text, r));
             } else {
-                horizontal_items.push(item);
+                horizontal_items.push((text, r, color, had_ui_marker));
             }
         }
     } else {
@@ -239,7 +270,7 @@ fn widen_vertical_bubble(rect: RectF) -> RectF {
 }
 
 fn merge_horizontal_lines(
-    mut sorted: Vec<(String, RectF)>,
+    mut sorted: Vec<(String, RectF, Option<RgbaColor>, bool)>,
     source_lang: &str,
     target_lang: &str,
     manga_mode: bool,
@@ -256,34 +287,73 @@ fn merge_horizontal_lines(
         rect: RectF,
         last_line_rect: RectF,
         height_sum: f32,
+        fg_color: Option<RgbaColor>,
+        is_non_prose: bool,
     }
 
     let mut clusters: Vec<Cluster> = Vec::with_capacity(sorted.len());
 
-    for (text, rect) in sorted {
+    for (text, rect, line_color, had_ui_marker) in sorted {
+        let line_is_non_prose = !manga_mode
+            && (had_ui_marker
+                || is_code_or_repo_identifier(&text)
+                || is_card_metadata_row(&text));
         let mut best_cluster: Option<usize> = None;
         let mut best_score = f32::MAX;
 
         for (idx, cluster) in clusters.iter().enumerate() {
+            // Never merge a repo/code title or card metadata footer into prose paragraphs.
+            if line_is_non_prose || cluster.is_non_prose {
+                continue;
+            }
+
             let avg_h = cluster.height_sum / cluster.lines.len() as f32;
             let ref_h = avg_h.max(rect.height).max(8.0);
 
-            let h_ratio = (avg_h / rect.height.max(1.0)).max(rect.height / avg_h.max(1.0));
-            if h_ratio > 1.45 {
+            // Prevent cross-style over-merging on cards/headings: reject >30% height jumps
+            // against both cluster mean height and immediately preceding line height.
+            let max_h_ratio = if manga_mode { 1.45 } else { 1.30 };
+            let h_ratio_avg = (avg_h / rect.height.max(1.0)).max(rect.height / avg_h.max(1.0));
+            let prev_h = cluster.last_line_rect.height.max(1.0);
+            let h_ratio_prev = (prev_h / rect.height.max(1.0)).max(rect.height / prev_h);
+            if h_ratio_avg > max_h_ratio || h_ratio_prev > max_h_ratio {
                 continue;
             }
 
-            // Bound oversized book/article paragraphs (e.g. 10-15 line walls of text) into clean
-            // <= 5-line / <= 480-char chunks so boxes fit cleanly, cache better on scroll, and
-            // stream progressively without delaying the entire page.
+            // Detect ALL-CAPS comic/webtoon speech-bubble lines automatically even when `manga_mode`
+            // is off so centered multi-line English manhua/webtoon bubbles stay intact instead of
+            // splitting mid-sentence on anti-aliased ink variance, 5-line cap, or 1.25x leading.
+            let is_comic_caps_pair = looks_like_comic_all_caps(&text)
+                && cluster
+                    .lines
+                    .last()
+                    .is_some_and(|l| looks_like_comic_all_caps(l));
+
+            // Never merge lines with strongly different sampled foreground ink colors (e.g.
+            // blue GitHub link/title vs dark body text vs muted gray metadata), while keeping
+            // anti-aliased ALL-CAPS comic speech-bubble lines together.
+            if !is_comic_caps_pair
+                && let (Some(ca), Some(cb)) = (cluster.fg_color, line_color)
+                && foreground_colors_differ_strongly(ca, cb)
+            {
+                continue;
+            }
+
+            let line_cap = if manga_mode || is_comic_caps_pair { 8 } else { 5 };
             let cluster_chars: usize = cluster.lines.iter().map(String::len).sum();
-            if !manga_mode && (cluster.lines.len() >= 5 || cluster_chars + text.len() > 480) {
+            if !manga_mode && (cluster.lines.len() >= line_cap || cluster_chars + text.len() > 560) {
                 continue;
             }
 
-            // Manga English speech bubbles often have slightly tighter centered wrapping.
-            // Keep non-manga vertical gap tight (0.92x) so distinct small-text rows/items do not over-merge.
-            let max_v_gap = if manga_mode { ref_h * 1.35 } else { ref_h * 0.92 };
+            // Manga/webtoon English speech bubbles often have generous vertical leading (1.0-1.25x
+            // cap height) and centered wrapping; keep standard UI/web vertical gap tight (0.92x).
+            let max_v_gap = if manga_mode {
+                ref_h * 1.35
+            } else if is_comic_caps_pair {
+                ref_h * 1.25
+            } else {
+                ref_h * 0.92
+            };
             let v_gap = rect.y - cluster.last_line_rect.bottom();
             if v_gap < -ref_h * 0.4 || v_gap > max_v_gap {
                 continue;
@@ -339,6 +409,8 @@ fn merge_horizontal_lines(
                 rect,
                 last_line_rect: rect,
                 height_sum: rect.height,
+                fg_color: line_color,
+                is_non_prose: line_is_non_prose,
             });
         }
     }
@@ -347,7 +419,18 @@ fn merge_horizontal_lines(
         .into_iter()
         .filter_map(|c| {
             let raw_merged = join_paragraph_lines(&c.lines);
-            let normalized_case = normalize_comic_all_caps(&raw_merged);
+            // Repair isolated `İ`/`ı` Turkish-OCR fallback glitches inside ALL-CAPS English comic
+            // lettering BEFORE `normalize_comic_all_caps` and `should_translate_for_target`, so
+            // `"YOU FİGHT IT."` / `"ORDİNARY ... ıs JUST TOO.."` are normalized cleanly instead of
+            // keeping stray `İ`/`ı` or failing the same-language check.
+            let pre_cleaned = if looks_like_comic_all_caps(&raw_merged)
+                && !is_already_target_language(&raw_merged, source_lang, target_lang)
+            {
+                clean_english_ocr_artifacts(&raw_merged, source_lang, target_lang)
+            } else {
+                raw_merged
+            };
+            let normalized_case = normalize_comic_all_caps(&pre_cleaned);
             if !should_translate_for_target(&normalized_case, source_lang, target_lang) {
                 return None;
             }
@@ -386,23 +469,29 @@ fn join_paragraph_lines(lines: &[String]) -> String {
     out
 }
 
+/// Returns `true` when `s` is predominantly ALL-CAPS comic/webtoon lettering (`>= 4` uppercase
+/// Latin letters and `>= 80%` uppercase ratio, tolerating 1-2 lowercase OCR noise glyphs like
+/// `ıs` or `TH's` produced when `Windows.Media.Ocr (tr)` reads stylized hand-lettered bubbles).
+#[inline]
+fn looks_like_comic_all_caps(s: &str) -> bool {
+    let mut upper = 0usize;
+    let mut lower = 0usize;
+    for ch in s.chars() {
+        if ch.is_ascii_uppercase() || ch == 'İ' {
+            upper += 1;
+        } else if ch.is_ascii_lowercase() || ch == 'ı' {
+            lower += 1;
+        }
+    }
+    upper >= 4 && upper >= lower.saturating_mul(4)
+}
+
 /// Converts ALL-CAPS comic/webtoon lettering (e.g. `"THE SPECK OF LIGHT ROSE..."`) into
 /// natural sentence case before NMT so translators do not misclassify words as acronyms.
 /// Preserves standalone English `"I"` pronouns (`I`, `I'm`, `I'll`, `I've`, `I'd`) and common
 /// short UI/gaming abbreviations (`HP`, `MP`, `XP`, `NPC`, `FPS`, `OK`, `AI`, `UI`).
 pub fn normalize_comic_all_caps(input: &str) -> String {
-    let mut upper_ascii = 0usize;
-    let mut lower_ascii = 0usize;
-    for ch in input.chars() {
-        if ch.is_ascii_uppercase() {
-            upper_ascii += 1;
-        } else if ch.is_ascii_lowercase() {
-            lower_ascii += 1;
-        }
-    }
-
-    // Only normalize when text is decisively ALL-CAPS lettering (>= 6 uppercase, 0 lowercase).
-    if upper_ascii < 6 || lower_ascii > 0 {
+    if !looks_like_comic_all_caps(input) {
         return input.to_string();
     }
 
@@ -411,10 +500,13 @@ pub fn normalize_comic_all_caps(input: &str) -> String {
         "PDF", "CPU", "GPU", "RAM", "USB", "API", "FAQ", "USA", "UK", "EU", "TV", "PC",
     ];
 
-    let mut out = String::with_capacity(input.len());
+    // Normalize tight comic em/en dashes (`BADLANDS—I DIDN'T` -> `BADLANDS — I DIDN'T`) before
+    // tokenizing so pronouns (`I`, `I'm`) and compound words on either side stay distinct for NMT.
+    let spaced_dashes = input.replace('—', " — ").replace('–', " – ");
+    let mut out = String::with_capacity(spaced_dashes.len());
     let mut start_of_sentence = true;
 
-    for token in input.split_inclusive(|c: char| c.is_whitespace()) {
+    for token in spaced_dashes.split_inclusive(|c: char| c.is_whitespace()) {
         let word_end = token
             .find(|c: char| c.is_whitespace())
             .unwrap_or(token.len());
@@ -513,6 +605,14 @@ pub fn should_translate_for_target(text: &str, source_lang: &str, target_lang: &
         return false;
     }
 
+    // Filter isolated 1-2 char UI icon OCR artifacts (`ç;`, `O`, `C)`, `Y`) and code/repo paths
+    // (`username / repo-name`, `snake_case`, file paths) so UI icons and code stay untouched.
+    if cjk_or_non_latin == 0
+        && (is_isolated_ui_icon_garbage(trimmed) || is_code_or_repo_identifier(trimmed))
+    {
+        return false;
+    }
+
     // Universal 19-language guard: never translate text that is already written in `target_lang`
     // (works across all Latin & non-Latin scripts while rescuing English OCR `ı`/`İ` glitches).
     if is_already_target_language(trimmed, source_lang, target_lang) {
@@ -522,22 +622,255 @@ pub fn should_translate_for_target(text: &str, source_lang: &str, target_lang: &
     true
 }
 
-/// Repairs isolated Turkish-OCR confusable artifacts (`ı` -> `i`, `İ` -> `I`) inside already-verified
-/// English/non-Turkish text (common when Windows falls back to `OCR: tr` on small fonts or subtitles).
-pub fn clean_english_ocr_artifacts(text: &str, source_lang: &str, target_lang: &str) -> String {
-    if !target_lang.eq_ignore_ascii_case("tr") || source_lang.eq_ignore_ascii_case("tr") {
-        return text.to_string();
+#[inline]
+fn foreground_colors_differ_strongly(a: RgbaColor, b: RgbaColor) -> bool {
+    let l1_rgb = (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs();
+    let chroma_a = a.r.max(a.g).max(a.b) - a.r.min(a.g).min(a.b);
+    let chroma_b = b.r.max(b.g).max(b.b) - b.r.min(b.g).min(b.b);
+    if (chroma_a - chroma_b).abs() >= 0.22 {
+        return true;
     }
-    if !text.contains(['ı', 'İ']) {
-        return text.to_string();
+    // When both lines are neutral grayscale (e.g. anti-aliased dark text on white paper),
+    // require a clear luminance step (`l1_rgb >= 0.66`, ~0.22 per channel) so anti-aliasing
+    // variance never splits a single paragraph or comic bubble while still separating dark body
+    // copy from muted gray metadata.
+    if chroma_a < 0.12 && chroma_b < 0.12 {
+        l1_rgb >= 0.66
+    } else {
+        l1_rgb >= 0.36
     }
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            'ı' => out.push('i'),
-            'İ' => out.push('I'),
-            other => out.push(other),
+}
+
+/// Strips leading OCR-misread UI radio/checkbox/bullet icon prefixes (`"O Standard"`, `"C) Large"`,
+/// `"ç; Settings"`) so clean labels translate without stray glyph prefixes.
+pub fn strip_ui_icon_prefixes(input: &str) -> String {
+    strip_ui_icon_prefixes_with_flag(input).0
+}
+
+fn strip_ui_icon_prefixes_with_flag(input: &str) -> (String, bool) {
+    let mut s = input.trim();
+    let mut stripped_any = false;
+    loop {
+        let next = if let Some(rest) = s
+            .strip_prefix("C) ")
+            .or_else(|| s.strip_prefix("c) "))
+            .or_else(|| s.strip_prefix("O) "))
+            .or_else(|| s.strip_prefix("o) "))
+            .or_else(|| s.strip_prefix("() "))
+            .or_else(|| s.strip_prefix("ç; "))
+            .or_else(|| s.strip_prefix("c; "))
+        {
+            rest.trim_start()
+        } else if let Some(rest) = s.strip_prefix("O ").or_else(|| s.strip_prefix("o ")) {
+            // Only strip standalone leading `O ` / `o ` when followed by a capitalized label/lang
+            // (radio button dot or GitHub language circle), preserving normal prose.
+            let next_starts_upper = rest.chars().next().is_some_and(char::is_uppercase);
+            if next_starts_upper {
+                rest.trim_start()
+            } else {
+                break;
+            }
+        } else {
+            break;
+        };
+        if next.len() == s.len() {
+            break;
         }
+        stripped_any = true;
+        s = next;
+    }
+    (s.to_string(), stripped_any)
+}
+
+/// Detects isolated UI icon OCR noise (`ç;`, `O`, `C)`, `Y`, `Y 1,234`, `12k`, etc.) that should
+/// never be rendered as a translated box.
+pub fn is_isolated_ui_icon_garbage(trimmed: &str) -> bool {
+    let char_count = trimmed.chars().count();
+    if char_count <= 2 {
+        // Allow genuine short 2-letter English/Latin words; reject icon+punctuation (`ç;`, `C)`).
+        const SHORT_WORDS: &[&str] = &[
+            "ok", "no", "go", "up", "in", "on", "to", "by", "or", "at", "of", "as", "if", "is",
+            "it", "we", "me", "my", "he", "be", "do", "so", "us", "hi", "ai", "ui", "ux", "id",
+            "en", "tr", "de", "fr", "es", "ja", "ko", "ru", "ar", "zh",
+        ];
+        let lower = trimmed.to_ascii_lowercase();
+        if SHORT_WORDS.contains(&lower.as_str()) {
+            return false;
+        }
+        return true;
+    }
+
+    // Single isolated icon glyph followed only by a count/number (e.g. `Y 1,234`, `O 42`, `v 3.1`).
+    let mut parts = trimmed.split_whitespace();
+    if let (Some(first), Some(second), None) = (parts.next(), parts.next(), parts.next()) {
+        let first_is_icon = first.chars().count() <= 2
+            && first
+                .chars()
+                .all(|c| matches!(c, 'O' | 'o' | 'C' | 'c' | 'Y' | 'v' | 'V' | 'ç' | ';' | ')' | '*' | '•' | '☆' | '★'));
+        let second_is_metric = second
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | 'k' | 'K' | 'm' | 'M' | '+'));
+        if first_is_icon && second_is_metric {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects code identifiers, repository slugs (`username / repo-name`, `owner/repo`), `snake_case`,
+/// and source file paths that must stay untranslated.
+pub fn is_code_or_repo_identifier(trimmed: &str) -> bool {
+    // 1. Repository slug: `owner/repo` or `owner / repo-name` (strictly 2 identifier segments).
+    if let Some((left, right)) = trimmed.split_once('/') {
+        let l = left.trim();
+        let r = right.trim();
+        let is_slug_seg = |seg: &str| -> bool {
+            !seg.is_empty()
+                && !seg.contains(char::is_whitespace)
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && seg.chars().any(|c| c.is_ascii_alphanumeric())
+        };
+        if is_slug_seg(l) && is_slug_seg(r) {
+            // Distinguish `user/repo-name` or `ByGh00st / velox-overlay` from prose `Yes / No`.
+            let looks_code = l.contains(['-', '_', '.'])
+                || r.contains(['-', '_', '.'])
+                || l.chars().any(|c| c.is_ascii_digit())
+                || r.chars().any(|c| c.is_ascii_digit())
+                || (r.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && r.len() >= 3)
+                || (l.chars().skip(1).any(|c| c.is_ascii_uppercase())
+                    && l.chars().any(|c| c.is_ascii_lowercase()));
+            if looks_code {
+                return true;
+            }
+        }
+    }
+
+    // 2. Single-token code identifier (`snake_case`, `kebab-case-pkg`, `file.rs`, `foo::bar`).
+    if !trimmed.contains(char::is_whitespace) {
+        if trimmed.contains('_') || trimmed.contains("::") || trimmed.starts_with("--") {
+            return true;
+        }
+        if let Some((stem, ext)) = trimmed.rsplit_once('.')
+            && !stem.is_empty()
+            && matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "cpp" | "hpp" | "c" | "h"
+                    | "json" | "toml" | "yaml" | "yml" | "md" | "hlsl" | "onnx" | "exe" | "dll"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects GitHub/dashboard card metadata footers (e.g. `Python 12,345 1,234`, `1,200 stars today`,
+/// `Built by`) so they stay separate from card body descriptions above them.
+fn is_card_metadata_row(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("stars today")
+        || lower.contains("stars this week")
+        || lower.contains("stars this month")
+        || lower.starts_with("built by")
+    {
+        return true;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() >= 2 && tokens.len() <= 6 {
+        let numeric_tokens = tokens
+            .iter()
+            .filter(|t| {
+                t.chars().any(|c| c.is_ascii_digit())
+                    && t.chars().all(|c| {
+                        c.is_ascii_digit() || matches!(c, ',' | '.' | 'k' | 'K' | 'm' | 'M' | '+')
+                    })
+            })
+            .count();
+        if numeric_tokens >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Repairs isolated Turkish-OCR confusable artifacts (`ı` -> `i`, `İ` -> `I`) and common comic
+/// font `1` -> `I` pronoun misreads (`"1 am "`, `"1'm"`, `"1 was "`, `"1 didn't"`, etc.) inside
+/// already-verified English/non-Turkish text.
+pub fn clean_english_ocr_artifacts(text: &str, source_lang: &str, target_lang: &str) -> String {
+    let mut base = if !target_lang.eq_ignore_ascii_case("tr")
+        || source_lang.eq_ignore_ascii_case("tr")
+        || !text.contains(['ı', 'İ'])
+    {
+        text.to_string()
+    } else {
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                'ı' => out.push('i'),
+                'İ' => out.push('I'),
+                other => out.push(other),
+            }
+        }
+        out
+    };
+
+    if matches!(
+        source_lang.to_ascii_lowercase().as_str(),
+        "en" | "en-us" | "en-gb" | "auto"
+    ) && !target_lang.eq_ignore_ascii_case("en")
+        && base.contains('1')
+    {
+        base = repair_comic_one_as_i_pronoun(&base);
+    }
+    base
+}
+
+/// Repairs stylized comic-font OCR misreads where uppercase `"I"` is read as `"1"` before common
+/// English verbs/contractions (`1'm`, `1'll`, `1've`, `1'd`, `1 am`, `1 was`, `1 have`, `1 didn't`,
+/// `1 don't`, `1 can`, `1 will`, `1 just`, `1 snatched`, etc.) without touching real numbers.
+fn repair_comic_one_as_i_pronoun(input: &str) -> String {
+    const AFTER_I_WORDS: &[&str] = &[
+        "am", "was", "have", "had", "will", "would", "can", "could", "should", "must", "shall",
+        "do", "did", "don't", "didn't", "can't", "won't", "haven't", "just", "only", "never",
+        "always", "think", "thought", "know", "knew", "see", "saw", "want", "need", "hope",
+        "guess", "swear", "promise", "snatched", "took", "found", "got", "came", "went",
+    ];
+    let tokens: Vec<&str> = input.split_inclusive(|c: char| c.is_whitespace()).collect();
+    let mut out = String::with_capacity(input.len());
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let word_end = tok.find(|c: char| c.is_whitespace()).unwrap_or(tok.len());
+        let (word, ws) = tok.split_at(word_end);
+        let low = word.to_ascii_lowercase();
+        let replaced: Option<&str> = match low.as_str() {
+            "1'm" | "1m" => Some("I'm"),
+            "1'll" => Some("I'll"),
+            "1've" => Some("I've"),
+            "1'd" => Some("I'd"),
+            "1" => {
+                let next_word = tokens
+                    .get(idx + 1)
+                    .map(|nt| {
+                        nt.trim()
+                            .trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'')
+                            .to_ascii_lowercase()
+                    })
+                    .unwrap_or_default();
+                if AFTER_I_WORDS.contains(&next_word.as_str()) {
+                    Some("I")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(r) = replaced {
+            out.push_str(r);
+        } else {
+            out.push_str(word);
+        }
+        out.push_str(ws);
     }
     out
 }
@@ -635,6 +968,10 @@ mod tests {
         );
         let cleaned = clean_english_ocr_artifacts("What are you doıng? İt is ready.", "auto", "tr");
         assert_eq!(cleaned, "What are you doing? It is ready.");
+        assert_eq!(
+            clean_english_ocr_artifacts("1 am Li Yi! 1 didn't take 1 item.", "en", "tr"),
+            "I am Li Yi! I didn't take 1 item."
+        );
         // Already-Turkish ASCII UI labels must NOT be sent to EN->TR translator.
         assert!(!should_translate_for_target("Anasayfa Kurumsal Mevzuat", "auto", "tr"));
         assert!(!should_translate_for_target(
@@ -662,5 +999,140 @@ mod tests {
         // Mixed-case text must remain completely untouched.
         let normal = "Settings and Display Options";
         assert_eq!(normalize_comic_all_caps(normal), normal);
+
+        // ALL-CAPS manga bubbles read via Windows `OCR: tr` fallback (`İ`/`ı` glitches + wider
+        // comic leading) must still merge, repair `İ`/`ı`, and normalize to clean sentence case
+        // even when `manga_mode` is off.
+        let lines = vec![
+            mk_line("YOUNG MASTER", 560.0, 420.0, 140.0, 20.0),
+            mk_line("YUN, WE FOUND IT FIRST,", 510.0, 443.0, 240.0, 20.0),
+            mk_line("AND NONE OF US SAW", 530.0, 466.0, 200.0, 20.0),
+            mk_line("YOU FİGHT IT.", 565.0, 489.0, 130.0, 20.0),
+        ];
+        let blocks = merge_lines_to_blocks_with_options(&lines, 0.0, 0.0, "en", "tr", false);
+        assert_eq!(blocks.len(), 1, "centered comic bubble must merge into 1 block: {blocks:?}");
+        assert_eq!(
+            blocks[0].source_text,
+            "Young master yun, we found it first, and none of us saw you fight it."
+        );
+
+        // Two multi-line ALL-CAPS speech bubbles with anti-aliased grayscale ink jitter and tight
+        // em-dash (`BADLANDS—I DIDN'T`) must each merge into 1 cohesive sentence instead of
+        // splitting into 3 broken fragments that invert negation (`I didn't` / `expect`).
+        let two_bubbles = vec![
+            mk_line("TRUTH IS, MY FIGHT", 699.0, 266.0, 216.0, 22.0),
+            mk_line("WITH THIS DEMONIC BEAST", 665.0, 296.0, 285.0, 22.0),
+            mk_line("TORE OPEN A SPATIAL PASSAGE", 645.0, 328.0, 324.0, 22.0),
+            mk_line("AND DUMPED US STRAIGHT", 667.0, 359.0, 281.0, 21.0),
+            mk_line("OUT HERE.", 755.0, 389.0, 95.0, 23.0),
+            mk_line("I WAS BADLY", 1006.0, 472.0, 110.0, 21.0),
+            mk_line("INJURED MYSELF AND", 961.0, 502.0, 224.0, 22.0),
+            mk_line("ONLY JUST FINISHED HEALING UP", 903.0, 534.0, 340.0, 20.0),
+            mk_line("IN THESE BADLANDS—I DIDN'T", 918.0, 564.0, 310.0, 22.0),
+            mk_line("EXPECT YOU ALL TO STUMBLE", 915.0, 596.0, 315.0, 22.0),
+            mk_line("ACROSS IT FIRST.", 984.0, 627.0, 184.0, 23.0),
+        ];
+        let aa_ink_colors = vec![
+            Some(RgbaColor::new(0.28, 0.28, 0.28, 1.0)),
+            Some(RgbaColor::new(0.10, 0.10, 0.10, 1.0)),
+            Some(RgbaColor::new(0.26, 0.26, 0.26, 1.0)),
+            Some(RgbaColor::new(0.11, 0.11, 0.11, 1.0)),
+            Some(RgbaColor::new(0.25, 0.25, 0.25, 1.0)),
+            Some(RgbaColor::new(0.27, 0.27, 0.27, 1.0)),
+            Some(RgbaColor::new(0.12, 0.12, 0.12, 1.0)),
+            Some(RgbaColor::new(0.29, 0.29, 0.29, 1.0)),
+            Some(RgbaColor::new(0.11, 0.11, 0.11, 1.0)),
+            Some(RgbaColor::new(0.26, 0.26, 0.26, 1.0)),
+            Some(RgbaColor::new(0.12, 0.12, 0.12, 1.0)),
+        ];
+        let merged_bubbles = merge_lines_to_blocks_with_colors(
+            &two_bubbles,
+            Some(&aa_ink_colors),
+            0.0,
+            0.0,
+            "en",
+            "tr",
+            false,
+        );
+        assert_eq!(
+            merged_bubbles.len(),
+            2,
+            "two speech bubbles must merge cleanly into exactly 2 whole-sentence blocks, got: {merged_bubbles:?}"
+        );
+        assert_eq!(
+            merged_bubbles[0].source_text,
+            "Truth is, my fight with this demonic beast tore open a spatial passage and dumped us straight out here."
+        );
+        assert_eq!(
+            merged_bubbles[1].source_text,
+            "I was badly injured myself and only just finished healing up in these badlands — I didn't expect you all to stumble across it first."
+        );
+    }
+
+    #[test]
+    fn separates_multi_style_github_cards_and_filters_ui_icons_and_repo_slugs() {
+        // Multi-style GitHub Trending card:
+        // - 20px blue `owner / repo-name` title (must stay separate & untranslated!)
+        // - 14px dark body description (2 wrapped lines -> must merge together into 1 block!)
+        // - 12px muted metadata footer (`Python 12,345 1,234` -> must NOT merge into body!)
+        let lines = vec![
+            mk_line("openai / whisper-tiny", 100.0, 100.0, 240.0, 20.0),
+            mk_line(
+                "Robust speech recognition via large-scale weak supervision",
+                100.0,
+                126.0,
+                460.0,
+                14.0,
+            ),
+            mk_line("running fast locally on consumer CPUs.", 100.0, 144.0, 320.0, 14.0),
+            mk_line("O Python 12,345 1,234", 100.0, 162.0, 220.0, 12.0),
+            mk_line("ç;", 50.0, 100.0, 14.0, 14.0),
+            mk_line("Y 1,234", 350.0, 162.0, 60.0, 12.0),
+            mk_line("O Standard", 800.0, 200.0, 110.0, 14.0),
+            mk_line("C) Large", 800.0, 226.0, 100.0, 14.0),
+        ];
+        let colors = vec![
+            Some(RgbaColor::new(0.04, 0.41, 0.85, 1.0)), // GitHub link blue
+            Some(RgbaColor::new(0.14, 0.16, 0.18, 1.0)), // dark prose
+            Some(RgbaColor::new(0.14, 0.16, 0.18, 1.0)), // dark prose
+            Some(RgbaColor::new(0.40, 0.43, 0.46, 1.0)), // muted gray metadata
+            None,
+            None,
+            None,
+            None,
+        ];
+
+        let blocks = merge_lines_to_blocks_with_colors(
+            &lines,
+            Some(&colors),
+            0.0,
+            0.0,
+            "en",
+            "tr",
+            false,
+        );
+        // Repo slug `openai / whisper-tiny`, `ç;`, and `Y 1,234` are filtered out;
+        // body prose stays cleanly separate from metadata and radio labels have icon prefixes stripped.
+        assert!(
+            blocks.iter().any(|b| b.source_text
+                == "Robust speech recognition via large-scale weak supervision running fast locally on consumer CPUs."),
+            "expected merged 2-line body prose without swallowing title or metadata; got: {blocks:?}"
+        );
+        assert!(
+            !blocks.iter().any(|b| b.source_text.contains("whisper-tiny")),
+            "repo slug must stay untranslated; got: {blocks:?}"
+        );
+        assert!(
+            !blocks.iter().any(|b| b.source_text.contains("ç;")),
+            "isolated icon garbage must be filtered"
+        );
+        assert!(
+            blocks.iter().any(|b| b.source_text == "Standard"),
+            "leading radio icon `O ` must be stripped cleanly; got: {blocks:?}"
+        );
+        assert!(
+            blocks.iter().any(|b| b.source_text == "Large"),
+            "leading radio icon `C) ` must be stripped cleanly; got: {blocks:?}"
+        );
     }
 }

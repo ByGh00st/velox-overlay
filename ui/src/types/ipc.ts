@@ -62,6 +62,9 @@ export interface AppConfig {
   manga_mode: boolean;
   subtitle_mode: boolean;
   audio_caption_mode: boolean;
+  audio_device_id?: string | null;
+  audio_target_pid?: number | null;
+  audio_target_label?: string | null;
   hotkeys: HotkeyConfig;
   source_lang: string;
   target_lang: string;
@@ -197,4 +200,17 @@ export interface DownloadProgressEvent {
   bytes_downloaded: number;
   total_bytes: number;
   percent: number;
+}
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface AudioTargetWindow {
+  pid: number;
+  hwnd: number;
+  process_name: string;
+  title: string;
 }

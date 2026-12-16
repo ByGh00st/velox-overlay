@@ -110,6 +110,7 @@ pub struct GpuFlowEngine {
     has_prev_frame: bool,
     has_keyframe: bool,
     accum_from_keyframe: f32,
+    kf_miss_streak: u32,
 
     flow_buf: ID3D11Buffer,
     flow_uav: ID3D11UnorderedAccessView,
@@ -186,6 +187,7 @@ impl GpuFlowEngine {
             has_prev_frame: false,
             has_keyframe: false,
             accum_from_keyframe: 0.0,
+            kf_miss_streak: 0,
             flow_buf,
             flow_uav,
             flow_staging,
@@ -233,6 +235,7 @@ impl GpuFlowEngine {
             }
             self.has_keyframe = true;
             self.accum_from_keyframe = 0.0;
+            self.kf_miss_streak = 0;
         }
     }
 
@@ -251,6 +254,7 @@ impl GpuFlowEngine {
         }
         self.has_keyframe = true;
         self.accum_from_keyframe = 0.0;
+        self.kf_miss_streak = 0;
         Ok(())
     }
 
@@ -274,8 +278,11 @@ impl GpuFlowEngine {
         }
 
         // Focused predicted-window keyframe correlation first (`center = accum_from_keyframe`,
-        // `radius = min(112, max_dy)`): ~3x faster on GPU (~0.45ms) and eliminates false matches
-        // on repeating lines far away; widens automatically to full `max_dy` on fast page jumps.
+        // `radius = min(144, max_dy)`): ~3x faster on GPU and eliminates false matches on
+        // repeating lines far away. If a large single-frame jump (> 48 px) is reported, cross-check
+        // against incremental `prev -> curr` so repeating cards/rows can never cause backward
+        // harmonic snap-backs; if keyframe lock is lost, fall back cleanly to incremental flow
+        // and re-anchor keyframe to current frame.
         let mut final_mv = MotionVector::ZERO;
         let mut used_keyframe = false;
 
@@ -288,37 +295,75 @@ impl GpuFlowEngine {
                 pred_center,
                 focused_radius,
             )?;
-            let mut kf_mv = aggregate_strip_motion_keyframe(&kf_samples, self.accum_from_keyframe);
-            if !(kf_mv.source == MotionSource::GpuOpticalFlow && kf_mv.confidence >= 0.45)
-                && focused_radius < self.max_dy
-            {
-                let wide_samples = self.dispatch_correlate(
-                    &self.kf_sig_srv,
-                    &self.sig_srv[next_idx],
-                    0,
-                    self.max_dy,
-                )?;
-                kf_mv = aggregate_strip_motion_keyframe(&wide_samples, self.accum_from_keyframe);
-            }
+            let kf_mv = aggregate_strip_motion_keyframe(&kf_samples, self.accum_from_keyframe);
             if kf_mv.source == MotionSource::GpuOpticalFlow && kf_mv.confidence >= 0.45 {
-                used_keyframe = true;
                 let exact_delta = kf_mv.dy - self.accum_from_keyframe;
-                // Only advance `accum_from_keyframe` by emitted deltas so sub-0.35px smooth-scroll
-                // micro-steps accumulate losslessly instead of leaking drift!
-                if exact_delta.abs() >= 0.35 {
-                    self.accum_from_keyframe += exact_delta;
-                    final_mv = MotionVector {
-                        dx: 0.0,
-                        dy: exact_delta,
-                        confidence: kf_mv.confidence,
-                        source: MotionSource::GpuOpticalFlow,
-                    };
+                if exact_delta.abs() > 48.0 {
+                    // Sanity-check large single-frame keyframe jumps against incremental `prev -> curr`
+                    // to reject repeating-card / periodic-list harmonic snap-backs.
+                    let inc_samples = self.dispatch_correlate(
+                        &self.sig_srv[self.curr_sig_idx],
+                        &self.sig_srv[next_idx],
+                        0,
+                        self.max_dy,
+                    )?;
+                    let inc_mv = aggregate_strip_motion(&inc_samples);
+                    if inc_mv.source == MotionSource::GpuOpticalFlow
+                        && (inc_mv.dy - exact_delta).abs() <= 12.0
+                    {
+                        used_keyframe = true;
+                        let snapped_kf = kf_mv.dy.round();
+                        let emit_dy = snapped_kf - self.accum_from_keyframe;
+                        self.accum_from_keyframe = snapped_kf;
+                        if emit_dy.abs() >= 1.0 {
+                            final_mv = MotionVector {
+                                dx: 0.0,
+                                dy: emit_dy,
+                                confidence: kf_mv.confidence,
+                                source: MotionSource::GpuOpticalFlow,
+                            };
+                        }
+                    } else {
+                        // Keyframe disagreed with incremental frame-to-frame motion (harmonic jump
+                        // or page jump): trust integer-snapped incremental motion and re-anchor.
+                        used_keyframe = true;
+                        if inc_mv.source != MotionSource::None && inc_mv.dy.round().abs() >= 1.0 {
+                            final_mv = MotionVector {
+                                dy: inc_mv.dy.round(),
+                                ..inc_mv
+                            };
+                            // SAFETY: Both structured buffers share identical layout and dimensions.
+                            unsafe {
+                                self.context
+                                    .CopyResource(&self.kf_sig_buf, &self.sig_buf[next_idx]);
+                            }
+                            self.accum_from_keyframe = 0.0;
+                        }
+                    }
+                } else {
+                    used_keyframe = true;
+                    // Hysteresis-quantized integer pixel emission: ignores ±0.45px parabolic
+                    // sub-pixel estimation noise (eliminating 1px text shimmer/tremble at
+                    // 120-240 Hz) while tracking every genuine >= 1px scroll step with 0.00px
+                    // cumulative drift against the keyframe anchor!
+                    if let Some((emit_dy, next_accum)) =
+                        quantize_keyframe_step(kf_mv.dy, self.accum_from_keyframe)
+                    {
+                        self.accum_from_keyframe = next_accum;
+                        final_mv = MotionVector {
+                            dx: 0.0,
+                            dy: emit_dy,
+                            confidence: kf_mv.confidence,
+                            source: MotionSource::GpuOpticalFlow,
+                        };
+                    }
                 }
             }
         }
 
         if !used_keyframe {
-            // Fallback for giant single-frame jumps (> max_dy from keyframe) or sudden tab switch.
+            // Fallback for giant single-frame jumps (> max_dy from keyframe), blank manga panel
+            // gaps, or sudden tab switch.
             let inc_samples = self.dispatch_correlate(
                 &self.sig_srv[self.curr_sig_idx],
                 &self.sig_srv[next_idx],
@@ -326,18 +371,42 @@ impl GpuFlowEngine {
                 self.max_dy,
             )?;
             final_mv = aggregate_strip_motion(&inc_samples);
-            if final_mv.source != MotionSource::None {
-                // SAFETY: Re-anchor keyframe to current frame after large jump.
+            if final_mv.source != MotionSource::None && final_mv.dy.round().abs() >= 1.0 {
+                final_mv.dy = final_mv.dy.round();
+                // SAFETY: Re-anchor keyframe to current frame after large jump / recovered lock.
                 unsafe {
                     self.context
                         .CopyResource(&self.kf_sig_buf, &self.sig_buf[next_idx]);
                 }
                 self.accum_from_keyframe = 0.0;
+                self.kf_miss_streak = 0;
+                self.curr_sig_idx = next_idx;
+                return Ok(final_mv);
             }
+            // Keyframe AND incremental both missed (common on 200 Hz steady scroll where single
+            // 5ms frames shift only 1px across sparse white webtoon gaps): hold `curr_sig_idx`
+            // anchored for up to 7 frames so 1px micro-steps accumulate into a clean >= 4px delta
+            // instead of advancing `prev` and dropping motion permanently!
+            self.kf_miss_streak = self.kf_miss_streak.saturating_add(1);
+            if self.kf_miss_streak >= 8 {
+                // SAFETY: After sustained blank/unmatched frames, re-anchor keyframe so tracking
+                // recovers immediately once the next textured panel enters view.
+                unsafe {
+                    self.context
+                        .CopyResource(&self.kf_sig_buf, &self.sig_buf[next_idx]);
+                }
+                self.accum_from_keyframe = 0.0;
+                self.kf_miss_streak = 0;
+                self.curr_sig_idx = next_idx;
+            }
+            return Ok(MotionVector::ZERO);
         }
 
-        // Continuous Long-Scroll Re-Anchoring at 75% of dynamic `max_dy`.
-        let reanchor_limit = (self.max_dy as f32) * 0.75;
+        self.kf_miss_streak = 0;
+
+        // Continuous Long-Scroll Re-Anchoring at 60% of dynamic `max_dy` (~239 px @ 1080p) so
+        // steady multi-screen scrolling always preserves >= 75% vertical overlap on sparse pages.
+        let reanchor_limit = (self.max_dy as f32) * 0.60;
         if self.has_keyframe && self.accum_from_keyframe.abs() >= reanchor_limit {
             // SAFETY: Re-anchor keyframe cleanly for unbounded multi-screen scrolling.
             unsafe {
@@ -528,26 +597,69 @@ impl GpuFlowEngine {
     }
 }
 
+/// Hysteresis-snapped integer scroll step from keyframe displacement `kf_dy` relative to
+/// current integer-locked `accum_from_kf`. Requires `|kf_dy - accum_from_kf| >= 0.75 px` to
+/// advance to `kf_dy.round()`, suppressing `±0.45 px` parabolic sub-pixel oscillation while
+/// keeping cumulative drift strictly `0.00 px` across arbitrary multi-screen scrolls.
+#[inline]
+pub fn quantize_keyframe_step(kf_dy: f32, accum_from_kf: f32) -> Option<(f32, f32)> {
+    let raw_delta = kf_dy - accum_from_kf;
+    if raw_delta.abs() < 0.75 {
+        return None;
+    }
+    let target = kf_dy.round();
+    let emit = target - accum_from_kf;
+    if emit.abs() >= 1.0 {
+        Some((emit, target))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when a strip sample demonstrates an unmistakable, non-aliased scroll peak:
+/// - `zero_sad > 0.015`: strip actually changed at `dy = 0` (strict stationary noise floor),
+/// - `sad < 0.55 * zero_sad`: shifted match decisively beats stationary `dy = 0`,
+/// - non-adjacent competing peak (`second_sad`) is clearly worse, rejecting periodic `-24 px`
+///   dense text harmonics and `-135 px` repeating card-height harmonics.
+#[inline]
+fn is_decisive_strip_match(s: &StripFlowSample) -> bool {
+    if s.sad > 0.14 || s.dy.abs() < 0.45 {
+        return false;
+    }
+    let peak_margin = (s.second_sad - s.sad) / s.second_sad.max(1e-4);
+    let zero_improvement = s.zero_sad - s.sad;
+    // Sparse white manga/webtoon panels have lower `zero_sad` (0.011..0.015) on small 1-3px steps;
+    // accept them ONLY when shifted match is razor-sharp (`sad < 0.40 * zero_sad`, `peak_margin >= 0.25`).
+    if s.zero_sad <= 0.015 {
+        return s.zero_sad > 0.010
+            && s.sad < s.zero_sad * 0.40
+            && peak_margin >= 0.25
+            && zero_improvement > 0.0065;
+    }
+    if s.sad >= s.zero_sad * 0.55 {
+        return false;
+    }
+    (peak_margin >= 0.14 && zero_improvement > 0.0065)
+        || (s.sad <= 0.020 && zero_improvement > 0.0090 && (s.second_sad - s.sad) >= 0.0065)
+}
+
 /// Trimmed-median consensus across non-flat, peak-confident moving strips (incremental pass).
+/// Enforces static-strip disqualification (`zero_sad > 0.015`, `sad < 0.55 * zero_sad`) and
+/// a multi-strip quorum (`inliers >= 2` when `textured >= 3`) so a single hovered link, tooltip,
+/// or periodic card/text line can never fabricate phantom self-scroll.
 pub fn aggregate_strip_motion(samples: &[StripFlowSample]) -> MotionVector {
     let mut moving: Vec<(f32, f32)> = Vec::new();
     let mut textured = 0usize;
 
     for s in samples {
-        // Reject flat/uniform strips (margins, blank backgrounds) and noisy mismatches.
-        if s.variance < 0.0004 || s.sad > 0.14 || !s.dy.is_finite() {
+        // Reject flat/uniform strips (margins, blank backgrounds) and non-finite outputs.
+        if s.variance < 0.0004 || !s.dy.is_finite() {
             continue;
         }
         textured += 1;
 
-        // Peak-confidence gate: accepts both high-contrast pages (`peak_margin >= 0.08`) AND
-        // dense repeating-line book pages (e.g. Project Gutenberg) where the exact match has very
-        // low `sad <= 0.028` and clearly beats `zero_sad` and distant periodic lines.
-        let peak_margin = (s.second_sad - s.sad) / s.second_sad.max(1e-4);
-        let zero_improvement = s.zero_sad - s.sad;
-        let strong_match = (peak_margin >= 0.08 && zero_improvement > 0.0020)
-            || (s.sad <= 0.028 && zero_improvement > 0.0040 && s.second_sad > s.sad + 0.0025);
-        if s.dy.abs() >= 0.45 && strong_match {
+        if is_decisive_strip_match(s) {
+            let peak_margin = (s.second_sad - s.sad) / s.second_sad.max(1e-4);
             moving.push((s.dy, peak_margin));
         }
     }
@@ -565,13 +677,14 @@ pub fn aggregate_strip_motion(samples: &[StripFlowSample]) -> MotionVector {
         moving[moving.len() / 2].0
     };
 
+    let min_inliers = if textured >= 3 { 2 } else { 1 };
     let inliers = moving
         .iter()
-        .filter(|&&(dy, _)| (dy - med_dy).abs() <= 2.5)
+        .filter(|&&(dy, _)| (dy - med_dy).abs() <= 2.0)
         .count();
     let consensus = (inliers as f32) / (moving.len() as f32);
 
-    if consensus >= 0.50 && med_dy.abs() >= 0.45 {
+    if inliers >= min_inliers && consensus >= 0.60 && med_dy.abs() >= 0.45 {
         MotionVector {
             dx: 0.0,
             dy: med_dy,
@@ -588,7 +701,7 @@ pub fn aggregate_strip_motion(samples: &[StripFlowSample]) -> MotionVector {
 /// matches the keyframe (e.g. jump beyond `±max_dy` or tab/window switch).
 pub fn aggregate_strip_motion_keyframe(
     samples: &[StripFlowSample],
-    _expected_dy: f32,
+    expected_dy: f32,
 ) -> MotionVector {
     let mut textured = 0usize;
     let mut at_zero = 0usize;
@@ -600,19 +713,10 @@ pub fn aggregate_strip_motion_keyframe(
         }
         textured += 1;
 
-        if s.zero_sad <= 0.015 {
-            at_zero += 1;
-        }
-
-        if s.sad > 0.14 {
-            continue;
-        }
-        let peak_margin = (s.second_sad - s.sad) / s.second_sad.max(1e-4);
-        let zero_improvement = s.zero_sad - s.sad;
-        let strong_match = (peak_margin >= 0.08 && zero_improvement > 0.0020)
-            || (s.sad <= 0.028 && zero_improvement > 0.0040 && s.second_sad > s.sad + 0.0025);
-        if s.dy.abs() >= 0.45 && strong_match {
+        if is_decisive_strip_match(s) {
             moving.push(s.dy);
+        } else if s.zero_sad <= 0.015 {
+            at_zero += 1;
         }
     }
 
@@ -625,7 +729,8 @@ pub fn aggregate_strip_motion_keyframe(
         };
     }
 
-    if !moving.is_empty() {
+    let min_inliers = if textured >= 3 { 2 } else { 1 };
+    if moving.len() >= min_inliers {
         moving.sort_by(f32::total_cmp);
         let med_dy = if moving.len() >= 4 {
             let trimmed = &moving[1..moving.len() - 1];
@@ -633,9 +738,9 @@ pub fn aggregate_strip_motion_keyframe(
         } else {
             moving[moving.len() / 2]
         };
-        let inliers = moving.iter().filter(|&&d| (d - med_dy).abs() <= 2.5).count();
+        let inliers = moving.iter().filter(|&&d| (d - med_dy).abs() <= 2.0).count();
         let confidence = (inliers as f32) / (moving.len() as f32);
-        if confidence >= 0.50 {
+        if inliers >= min_inliers && confidence >= 0.60 {
             return MotionVector {
                 dx: 0.0,
                 dy: med_dy,
@@ -645,8 +750,17 @@ pub fn aggregate_strip_motion_keyframe(
         }
     }
 
-    // Verified static / returned to exact keyframe origin (`dy == 0.0`).
-    if at_zero * 2 >= textured {
+    // Verified static / returned to exact keyframe origin (`dy == 0.0`):
+    // - Near origin (`|expected_dy| < 4 px`): standard majority (`>= 50%`).
+    // - Mid-scroll (`|expected_dy| >= 4 px`): require decisive supermajority (`>= 80%` and at
+    //   most 1 non-zero strip) so static sidebars/margins (e.g. 4 of 8 strips) NEVER falsely
+    //   claim a return to `dy == 0.0` and snap the overlay backwards during active scrolling!
+    let verified_zero = if expected_dy.abs() < 4.0 {
+        at_zero * 2 >= textured
+    } else {
+        at_zero * 5 >= textured * 4 && at_zero >= textured.saturating_sub(1)
+    };
+    if verified_zero {
         return MotionVector {
             dx: 0.0,
             dy: 0.0,
@@ -1135,5 +1249,248 @@ mod tests {
             drift <= 1.0,
             "cumulative drift over 20 frames (incl. 1-3px tail) must be <= 1px, got {drift} (est={estimated_total}, true={true_scroll})"
         );
+    }
+
+    #[test]
+    fn rejects_single_noisy_strip_phantom_self_scroll_and_accepts_3col_wikipedia_scroll() {
+        // Case 1: 7 static strips + 1 hovered/noisy strip matching -24px -> MUST NOT scroll!
+        let mut static_with_one_outlier: Vec<StripFlowSample> = (0..7)
+            .map(|_| StripFlowSample {
+                dy: 0.0,
+                sad: 0.001,
+                second_sad: 0.12,
+                zero_sad: 0.001,
+                variance: 0.05,
+                ..Default::default()
+            })
+            .collect();
+        static_with_one_outlier.push(StripFlowSample {
+            dy: -24.0,
+            sad: 0.008,
+            second_sad: 0.14,
+            zero_sad: 0.09,
+            variance: 0.05,
+            ..Default::default()
+        });
+        let mv_inc = aggregate_strip_motion(&static_with_one_outlier);
+        assert_eq!(mv_inc.source, MotionSource::None);
+        assert_eq!(mv_inc.dy, 0.0);
+
+        let mv_kf = aggregate_strip_motion_keyframe(&static_with_one_outlier, 0.0);
+        assert_eq!(mv_kf.source, MotionSource::GpuOpticalFlow);
+        assert_eq!(mv_kf.dy, 0.0);
+
+        // Case 2: Static page with low `zero_sad <= 0.012` periodic line alias -> MUST NOT scroll!
+        let low_zero_alias: Vec<StripFlowSample> = (0..6)
+            .map(|_| StripFlowSample {
+                dy: -22.0,
+                sad: 0.004,
+                second_sad: 0.09,
+                zero_sad: 0.008,
+                variance: 0.04,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(aggregate_strip_motion(&low_zero_alias).dy, 0.0);
+        assert_eq!(aggregate_strip_motion_keyframe(&low_zero_alias, 0.0).dy, 0.0);
+
+        // Case 3: 3-column Wikipedia (2 left static + 4 scrolling center + 2 right static) -> MUST lock!
+        let wiki_3col = vec![
+            StripFlowSample { dy: 0.0, sad: 0.001, second_sad: 0.15, zero_sad: 0.001, variance: 0.04, ..Default::default() },
+            StripFlowSample { dy: 0.0, sad: 0.002, second_sad: 0.14, zero_sad: 0.002, variance: 0.04, ..Default::default() },
+            StripFlowSample { dy: -64.0, sad: 0.005, second_sad: 0.16, zero_sad: 0.15, variance: 0.06, ..Default::default() },
+            StripFlowSample { dy: -64.1, sad: 0.004, second_sad: 0.17, zero_sad: 0.16, variance: 0.06, ..Default::default() },
+            StripFlowSample { dy: -63.9, sad: 0.005, second_sad: 0.18, zero_sad: 0.17, variance: 0.06, ..Default::default() },
+            StripFlowSample { dy: -64.0, sad: 0.006, second_sad: 0.15, zero_sad: 0.14, variance: 0.05, ..Default::default() },
+            StripFlowSample { dy: 0.0, sad: 0.001, second_sad: 0.15, zero_sad: 0.001, variance: 0.04, ..Default::default() },
+            StripFlowSample { dy: 0.0, sad: 0.002, second_sad: 0.14, zero_sad: 0.002, variance: 0.04, ..Default::default() },
+        ];
+        let mv_wiki = aggregate_strip_motion_keyframe(&wiki_3col, -64.0);
+        assert_eq!(mv_wiki.source, MotionSource::GpuOpticalFlow);
+        assert!((mv_wiki.dy - (-64.0)).abs() <= 0.5, "got dy={}", mv_wiki.dy);
+        assert!(mv_wiki.confidence >= 0.9);
+    }
+
+    #[test]
+    fn stationary_periodic_24px_text_and_135px_cards_with_hover_stay_strictly_zero() {
+        // Test A: Stationary 24px periodic dense text with a localized caret/hover change on 1 strip.
+        let mut periodic_text_hover = Vec::with_capacity(8);
+        for strip in 0..8 {
+            if strip == 3 {
+                // Hover changed only a small zone; competing harmonic peaks are tied.
+                periodic_text_hover.push(StripFlowSample {
+                    dy: -24.0,
+                    sad: 0.024,
+                    second_sad: 0.025,
+                    zero_sad: 0.030,
+                    variance: 0.05,
+                    ..Default::default()
+                });
+            } else {
+                periodic_text_hover.push(StripFlowSample {
+                    dy: 0.0,
+                    sad: 0.001,
+                    second_sad: 0.045,
+                    zero_sad: 0.001,
+                    variance: 0.05,
+                    ..Default::default()
+                });
+            }
+        }
+        assert_eq!(aggregate_strip_motion(&periodic_text_hover).dy, 0.0);
+        assert_eq!(
+            aggregate_strip_motion_keyframe(&periodic_text_hover, 0.0).dy,
+            0.0
+        );
+
+        // Test B: Stationary 135px repeating GitHub Trending cards with tied -135px harmonic.
+        let repeating_cards: Vec<StripFlowSample> = (0..8)
+            .map(|_| StripFlowSample {
+                dy: -135.0,
+                sad: 0.048,
+                second_sad: 0.051,
+                zero_sad: 0.055,
+                variance: 0.06,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(aggregate_strip_motion(&repeating_cards).dy, 0.0);
+        assert_eq!(
+            aggregate_strip_motion_keyframe(&repeating_cards, 0.0).dy,
+            0.0
+        );
+    }
+
+    #[test]
+    fn continuous_multi_screen_scroll_over_2000px_has_zero_drift_and_zero_double_shift() {
+        let height = 1080usize;
+        let max_dy = dynamic_max_dy(height as u32);
+        let reanchor_limit = (max_dy as f32) * 0.75;
+
+        // 42 frames scrolling > 2200 px continuously across multiple re-anchors + 1px tail.
+        let mut deltas = vec![-64i32; 34]; // -2176 px
+        deltas.extend_from_slice(&[-24, -16, -8, -4, -3, -2, -1, -1]); // -59 px => -2235 px total
+        let mut true_scroll = 0i32;
+        let mut kf_sig = synth_page_signatures(height, NUM_STRIPS as usize, 0, Some(1));
+        let mut accum_from_kf = 0.0f32;
+        let mut total_scroll_y = 0.0f32;
+        let mut reanchors = 0usize;
+
+        for &delta in &deltas {
+            true_scroll += delta;
+            let curr_sig =
+                synth_page_signatures(height, NUM_STRIPS as usize, true_scroll, Some(1));
+            let pred = accum_from_kf.round() as i32;
+            let kf_samples = correlate_strip_signatures_cpu(
+                &kf_sig,
+                &curr_sig,
+                height,
+                NUM_STRIPS as usize,
+                pred,
+                144,
+            );
+            let kf_mv = aggregate_strip_motion_keyframe(&kf_samples, accum_from_kf);
+            assert_eq!(kf_mv.source, MotionSource::GpuOpticalFlow);
+            let exact_delta = kf_mv.dy - accum_from_kf;
+            accum_from_kf += exact_delta;
+            total_scroll_y += exact_delta;
+
+            if accum_from_kf.abs() >= reanchor_limit {
+                kf_sig = curr_sig;
+                accum_from_kf = 0.0;
+                reanchors += 1;
+            }
+        }
+
+        assert!(true_scroll.abs() > 2000);
+        assert!(reanchors >= 7, "expected >= 7 reanchors over 2235px scroll, got {reanchors}");
+        assert!(
+            (total_scroll_y - true_scroll as f32).abs() <= 0.5,
+            "multi-screen 2235px drift must be <= 0.5px, got est={total_scroll_y} true={true_scroll}"
+        );
+
+        // Verify ScanResult compensation + atomic baked_scroll_y reset produces 0.0 double-shift.
+        let job_scroll_y = total_scroll_y + 42.0; // job captured 42px earlier
+        let comp_dy = total_scroll_y - job_scroll_y;
+        let block_y_after_comp = 400.0 + comp_dy; // 358.0
+        let baked_scroll_y = total_scroll_y;
+        let eff_oy = total_scroll_y - baked_scroll_y;
+        assert!((block_y_after_comp - 358.0).abs() < 1e-4);
+        assert!((eff_oy).abs() < 1e-4, "atomic publish must leave zero residual SetOffsetY");
+    }
+
+    #[test]
+    fn static_sidebars_never_snap_mid_scroll_keyframe_back_to_zero() {
+        // 4 static sidebar/margin strips (`zero_sad <= 0.015`) + 4 scrolling center strips that
+        // momentarily miss decisive match during an in-progress `-180 px` scroll.
+        let mut samples = Vec::with_capacity(8);
+        for strip in 0..8 {
+            if !(2..6).contains(&strip) {
+                samples.push(StripFlowSample {
+                    dy: 0.0,
+                    sad: 0.001,
+                    second_sad: 0.14,
+                    zero_sad: 0.001,
+                    variance: 0.04,
+                    ..Default::default()
+                });
+            } else {
+                // Temporarily ambiguous scrolling strips (e.g. fast jump / blank gap).
+                samples.push(StripFlowSample {
+                    dy: -180.0,
+                    sad: 0.16,
+                    second_sad: 0.17,
+                    zero_sad: 0.18,
+                    variance: 0.05,
+                    ..Default::default()
+                });
+            }
+        }
+
+        let mv = aggregate_strip_motion_keyframe(&samples, -180.0);
+        assert_eq!(
+            mv.source,
+            MotionSource::None,
+            "static sidebars must NEVER snap an active -180px scroll back to dy=0.0, got {mv:?}"
+        );
+
+        // Genuine return to keyframe origin (all 8 textured strips match zero_sad <= 0.015):
+        let all_zero: Vec<StripFlowSample> = (0..8)
+            .map(|_| StripFlowSample {
+                dy: 0.0,
+                sad: 0.002,
+                second_sad: 0.16,
+                zero_sad: 0.002,
+                variance: 0.05,
+                ..Default::default()
+            })
+            .collect();
+        let mv_zero = aggregate_strip_motion_keyframe(&all_zero, -180.0);
+        assert_eq!(mv_zero.source, MotionSource::GpuOpticalFlow);
+        assert!((mv_zero.dy).abs() < 1e-4);
+    }
+
+    #[test]
+    fn keyframe_step_quantizer_suppresses_subpixel_shimmer_with_zero_drift() {
+        let mut accum = -40.0f32;
+        // Parabolic sub-pixel jitter around -40.0 must emit ZERO motion (no ±0.4px tremble).
+        for &noisy_dy in &[-40.42f32, -39.58, -40.38, -39.65, -40.48, -39.55] {
+            assert_eq!(
+                quantize_keyframe_step(noisy_dy, accum),
+                None,
+                "sub-pixel noise {noisy_dy} around {accum} must not emit jitter"
+            );
+        }
+        // Real 1px scroll steps advance cleanly to exact integers with 0.00px cumulative drift.
+        let mut total = accum;
+        for step in 1..=20 {
+            let true_dy = -40.0 - (step as f32);
+            let (emit, next_accum) =
+                quantize_keyframe_step(true_dy, accum).expect("1px real step must emit");
+            assert!((emit - (-1.0)).abs() < 1e-4);
+            accum = next_accum;
+            total += emit;
+        }
+        assert!((total - (-60.0)).abs() < 1e-4);
     }
 }

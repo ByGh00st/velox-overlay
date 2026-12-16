@@ -9,6 +9,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder};
 use tracing_subscriber::EnvFilter;
 
+use velox_overlay::audio::wasapi::{AudioDeviceInfo, AudioTargetWindow};
 use velox_overlay::capture::monitors::MonitorDescriptor;
 use velox_overlay::config::{AppConfig, ByokProvider, CaptureRegion};
 use velox_overlay::controller::{EngineStatusDto, OverlayController, PreviewTranslationDto};
@@ -290,13 +291,40 @@ async fn download_manga_ocr(state: State<'_, ManagedController>) -> Result<Strin
 }
 
 #[tauri::command]
-async fn download_whisper_model(state: State<'_, ManagedController>) -> Result<String, String> {
+async fn download_whisper_model(
+    app: tauri::AppHandle,
+    state: State<'_, ManagedController>,
+) -> Result<String, String> {
     let ctrl = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        ctrl.download_whisper_model().map_err(|e| e.to_string())
+        let cb = move |ev: velox_overlay::translate::downloader::DownloadProgressEvent| {
+            let _ = app.emit("offline-pack-progress", &ev);
+        };
+        ctrl.download_whisper_model(Some(&cb))
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("whisper download join error: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_whisper_model(state: State<'_, ManagedController>) -> Result<bool, String> {
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.delete_whisper_model().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("whisper delete join error: {e}"))?
+}
+
+#[tauri::command]
+fn get_audio_devices(state: State<'_, ManagedController>) -> Vec<AudioDeviceInfo> {
+    state.0.list_audio_devices()
+}
+
+#[tauri::command]
+fn get_audio_windows(state: State<'_, ManagedController>) -> Vec<AudioTargetWindow> {
+    state.0.list_audio_windows()
 }
 
 #[tauri::command]
@@ -554,6 +582,9 @@ fn main() {
             install_language_pack,
             download_manga_ocr,
             download_whisper_model,
+            delete_whisper_model,
+            get_audio_devices,
+            get_audio_windows,
             set_autostart,
             get_monitors,
             get_hardware_profile,

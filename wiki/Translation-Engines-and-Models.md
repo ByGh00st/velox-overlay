@@ -36,10 +36,10 @@ Connect your own API key or run 100% local multi-language LLMs:
 
 Located in `src/lang_detect.rs` and wired into `src/ocr/merger.rs`:
 
-- Prevents translating on-screen text that is already written in your selected `target_lang` across **all 19 supported languages**:
+- Prevents translating on-screen text that is already written in your selected `target_lang` across **all 19 supported languages** — including explicit `src → dst` mode (e.g. Turkish UI labels, chat, and mixed tech titles when `en → tr` is active):
   - **10 Latin languages** (`en, tr, de, fr, es, it, pt, nl, pl, sv`): Competitive scoring across stopwords, language-specific diacritics, elisions, and morphological suffixes (including ASCII-folded forms).
   - **9 Non-Latin scripts** (`ru, uk, ja, zh-CN, zh-TW, ko, ar, el, hi`): Deterministic Unicode script and character-set separation (e.g. Japanese Kana vs Chinese Han, Ukrainian `і/ї/є/ґ` vs Russian `ы/э/ъ/ё`).
-- **OCR Confusable Resilience:** Single-character OCR noise (such as an isolated `ı` or `İ` when a Turkish Windows OCR pack reads English subtitles) cannot outscore genuine foreign function words, so foreign sentences and subtitles are never mistakenly skipped.
+- **OCR Confusable Resilience:** Single-character OCR noise (such as an isolated `ı` or `İ` in `"FİGHT!"` when a Turkish Windows OCR pack reads English comics or subtitles) cannot outscore genuine foreign function words, so foreign sentences and speech bubbles are never mistakenly skipped.
 
 ## 5. Model Integrity & Storage
 

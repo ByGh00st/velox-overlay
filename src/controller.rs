@@ -7,7 +7,12 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 
 use crate::app::{OverlayControlSignals, run_overlay_with_signals};
-use crate::audio::whisper_onnx::{WhisperModelPaths, ensure_whisper_model};
+use crate::audio::wasapi::{
+    AudioDeviceInfo, AudioTargetWindow, list_audio_target_windows, list_render_audio_devices,
+};
+use crate::audio::whisper_onnx::{
+    WhisperModelPaths, delete_whisper_model, ensure_whisper_model_with_progress,
+};
 use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::capture::monitors::{MonitorDescriptor, list_monitors};
 use crate::config::{AppConfig, ByokProvider, CaptureRegion, TranslatorMode};
@@ -595,11 +600,40 @@ impl OverlayController {
         Ok(paths.encoder_onnx.display().to_string())
     }
 
-    pub fn download_whisper_model(&self) -> Result<String, AppError> {
+    pub fn download_whisper_model(
+        &self,
+        on_progress: Option<&(dyn Fn(DownloadProgressEvent) + Send + Sync)>,
+    ) -> Result<String, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
-        let paths = ensure_whisper_model(&cfg.audio_model_dir, true)?;
+        let paths = ensure_whisper_model_with_progress(&cfg.audio_model_dir, true, on_progress)?;
+        *self.last_error.write() = None;
         Ok(paths.encoder_onnx.display().to_string())
+    }
+
+    pub fn delete_whisper_model(&self) -> Result<bool, AppError> {
+        let _download_guard = self.model_download_lock.lock();
+        let cfg = self.config.read().clone();
+        let was_running = self.running.load(Ordering::Acquire);
+        let was_visible = self.visible.load(Ordering::Acquire);
+        let was_paused = self.paused.load(Ordering::Acquire);
+        let active_audio = was_running && self.audio_caption_mode.load(Ordering::Acquire);
+        if active_audio {
+            self.stop();
+        }
+        let deleted = delete_whisper_model(&cfg.audio_model_dir)?;
+        if active_audio {
+            let _ = self.start_with_state(was_visible, was_paused);
+        }
+        Ok(deleted)
+    }
+
+    pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
+        list_render_audio_devices()
+    }
+
+    pub fn list_audio_windows(&self) -> Vec<AudioTargetWindow> {
+        list_audio_target_windows()
     }
 
     pub fn set_autostart(&self, enabled: bool) -> Result<bool, AppError> {
