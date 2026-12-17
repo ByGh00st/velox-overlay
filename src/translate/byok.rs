@@ -11,8 +11,7 @@ use crate::error::TranslateError;
 use crate::lang::find_language;
 use crate::translate::Translator;
 
-const CHROME_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SecretFile {
@@ -72,8 +71,10 @@ impl ByokSecretStore {
         if trimmed.is_empty() {
             file.keys.remove(Self::provider_key(provider));
         } else {
-            file.keys
-                .insert(Self::provider_key(provider).to_string(), trimmed.to_string());
+            file.keys.insert(
+                Self::provider_key(provider).to_string(),
+                trimmed.to_string(),
+            );
         }
         let serialized = serde_json::to_string_pretty(&file)
             .map_err(|e| TranslateError::Tokenizer(e.to_string()))?;
@@ -224,7 +225,10 @@ impl ContextAwareByokTranslator {
         if !self.source_lang.eq_ignore_ascii_case("auto")
             && let Some(obj) = payload.as_object_mut()
         {
-            obj.insert("source_lang".into(), json!(to_deepl_source(&self.source_lang)));
+            obj.insert(
+                "source_lang".into(),
+                json!(to_deepl_source(&self.source_lang)),
+            );
         }
         let ctx = self.format_context_block();
         if !ctx.is_empty()
@@ -246,13 +250,13 @@ impl ContextAwareByokTranslator {
                 reason: e.to_string(),
             })?;
 
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| TranslateError::DownloadFailed {
-                url: url.to_string(),
-                reason: e.to_string(),
-            })?;
+        let body =
+            resp.body_mut()
+                .read_to_string()
+                .map_err(|e| TranslateError::DownloadFailed {
+                    url: url.to_string(),
+                    reason: e.to_string(),
+                })?;
 
         parse_deepl_response(&body, texts.len())
     }
@@ -321,13 +325,13 @@ impl ContextAwareByokTranslator {
                 reason: e.to_string(),
             })?;
 
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| TranslateError::DownloadFailed {
-                url: "generativelanguage.googleapis.com".to_string(),
-                reason: e.to_string(),
-            })?;
+        let body =
+            resp.body_mut()
+                .read_to_string()
+                .map_err(|e| TranslateError::DownloadFailed {
+                    url: "generativelanguage.googleapis.com".to_string(),
+                    reason: e.to_string(),
+                })?;
 
         let raw_text = extract_gemini_text(&body)?;
         parse_llm_json_array(&raw_text, texts.len())
@@ -379,13 +383,13 @@ impl ContextAwareByokTranslator {
                 reason: e.to_string(),
             })?;
 
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| TranslateError::DownloadFailed {
-                url,
-                reason: e.to_string(),
-            })?;
+        let body =
+            resp.body_mut()
+                .read_to_string()
+                .map_err(|e| TranslateError::DownloadFailed {
+                    url,
+                    reason: e.to_string(),
+                })?;
 
         let raw_text = extract_openai_text(&body)?;
         parse_llm_json_array(&raw_text, texts.len())
@@ -428,7 +432,11 @@ impl Translator for ContextAwareByokTranslator {
 fn to_deepl_source(code: &str) -> String {
     match code.to_ascii_lowercase().as_str() {
         "zh-cn" | "zh-tw" => "ZH".to_string(),
-        other => other.split('-').next().unwrap_or(other).to_ascii_uppercase(),
+        other => other
+            .split('-')
+            .next()
+            .unwrap_or(other)
+            .to_ascii_uppercase(),
     }
 }
 
@@ -438,7 +446,11 @@ fn to_deepl_target(code: &str) -> String {
         "pt" => "PT-BR".to_string(),
         "zh-cn" => "ZH-HANS".to_string(),
         "zh-tw" => "ZH-HANT".to_string(),
-        other => other.split('-').next().unwrap_or(other).to_ascii_uppercase(),
+        other => other
+            .split('-')
+            .next()
+            .unwrap_or(other)
+            .to_ascii_uppercase(),
     }
 }
 

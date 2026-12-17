@@ -261,6 +261,15 @@ impl GpuFlowEngine {
     /// Computes exact 1px-resolution vertical scroll motion on GPU in < 0.2 ms with
     /// keyframe-anchored zero-drift accumulation and automatic long-scroll re-anchoring.
     pub fn compute_motion(&mut self) -> Result<MotionVector, CaptureError> {
+        self.compute_motion_with_active_scroll(false)
+    }
+
+    /// During active scroll, emit continuous subpixel keyframe deltas. At rest, retain integer
+    /// hysteresis so cursor shimmer and capture noise cannot move the overlay.
+    pub fn compute_motion_with_active_scroll(
+        &mut self,
+        active_scroll: bool,
+    ) -> Result<MotionVector, CaptureError> {
         let next_idx = 1 - self.curr_sig_idx;
         self.dispatch_build_signatures(next_idx)?;
 
@@ -312,10 +321,14 @@ impl GpuFlowEngine {
                         && (inc_mv.dy - exact_delta).abs() <= 12.0
                     {
                         used_keyframe = true;
-                        let snapped_kf = kf_mv.dy.round();
-                        let emit_dy = snapped_kf - self.accum_from_keyframe;
-                        self.accum_from_keyframe = snapped_kf;
-                        if emit_dy.abs() >= 1.0 {
+                        let next_kf = if active_scroll {
+                            kf_mv.dy
+                        } else {
+                            kf_mv.dy.round()
+                        };
+                        let emit_dy = next_kf - self.accum_from_keyframe;
+                        self.accum_from_keyframe = next_kf;
+                        if emit_dy.abs() >= if active_scroll { 0.01 } else { 1.0 } {
                             final_mv = MotionVector {
                                 dx: 0.0,
                                 dy: emit_dy,
@@ -327,9 +340,15 @@ impl GpuFlowEngine {
                         // Keyframe disagreed with incremental frame-to-frame motion (harmonic jump
                         // or page jump): trust integer-snapped incremental motion and re-anchor.
                         used_keyframe = true;
-                        if inc_mv.source != MotionSource::None && inc_mv.dy.round().abs() >= 1.0 {
+                        if inc_mv.source != MotionSource::None
+                            && inc_mv.dy.abs() >= if active_scroll { 0.01 } else { 0.5 }
+                        {
                             final_mv = MotionVector {
-                                dy: inc_mv.dy.round(),
+                                dy: if active_scroll {
+                                    inc_mv.dy
+                                } else {
+                                    inc_mv.dy.round()
+                                },
                                 ..inc_mv
                             };
                             // SAFETY: Both structured buffers share identical layout and dimensions.
@@ -346,9 +365,11 @@ impl GpuFlowEngine {
                     // sub-pixel estimation noise (eliminating 1px text shimmer/tremble at
                     // 120-240 Hz) while tracking every genuine >= 1px scroll step with 0.00px
                     // cumulative drift against the keyframe anchor!
-                    if let Some((emit_dy, next_accum)) =
-                        quantize_keyframe_step(kf_mv.dy, self.accum_from_keyframe)
-                    {
+                    if let Some((emit_dy, next_accum)) = keyframe_step_for_activity(
+                        kf_mv.dy,
+                        self.accum_from_keyframe,
+                        active_scroll,
+                    ) {
                         self.accum_from_keyframe = next_accum;
                         final_mv = MotionVector {
                             dx: 0.0,
@@ -371,8 +392,12 @@ impl GpuFlowEngine {
                 self.max_dy,
             )?;
             final_mv = aggregate_strip_motion(&inc_samples);
-            if final_mv.source != MotionSource::None && final_mv.dy.round().abs() >= 1.0 {
-                final_mv.dy = final_mv.dy.round();
+            if final_mv.source != MotionSource::None
+                && final_mv.dy.abs() >= if active_scroll { 0.01 } else { 0.5 }
+            {
+                if !active_scroll {
+                    final_mv.dy = final_mv.dy.round();
+                }
                 // SAFETY: Re-anchor keyframe to current frame after large jump / recovered lock.
                 unsafe {
                     self.context
@@ -469,7 +494,8 @@ impl GpuFlowEngine {
                 .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
             self.context.CSSetShaderResources(0, Some(&null_srvs));
 
-            self.context.CopyResource(&self.flow_staging, &self.flow_buf);
+            self.context
+                .CopyResource(&self.flow_staging, &self.flow_buf);
         }
         self.read_flow_samples(self.num_strips as usize)
     }
@@ -616,6 +642,20 @@ pub fn quantize_keyframe_step(kf_dy: f32, accum_from_kf: f32) -> Option<(f32, f3
     }
 }
 
+#[inline]
+fn keyframe_step_for_activity(
+    keyframe_y: f32,
+    accumulated_y: f32,
+    active_scroll: bool,
+) -> Option<(f32, f32)> {
+    if active_scroll {
+        let delta = keyframe_y - accumulated_y;
+        (delta.abs() >= 0.01).then_some((delta, keyframe_y))
+    } else {
+        quantize_keyframe_step(keyframe_y, accumulated_y)
+    }
+}
+
 /// Returns `true` when a strip sample demonstrates an unmistakable, non-aliased scroll peak:
 /// - `zero_sad > 0.015`: strip actually changed at `dy = 0` (strict stationary noise floor),
 /// - `sad < 0.55 * zero_sad`: shifted match decisively beats stationary `dy = 0`,
@@ -738,7 +778,10 @@ pub fn aggregate_strip_motion_keyframe(
         } else {
             moving[moving.len() / 2]
         };
-        let inliers = moving.iter().filter(|&&d| (d - med_dy).abs() <= 2.0).count();
+        let inliers = moving
+            .iter()
+            .filter(|&&d| (d - med_dy).abs() <= 2.0)
+            .count();
         let confidence = (inliers as f32) / (moving.len() as f32);
         if inliers >= min_inliers && confidence >= 0.60 {
             return MotionVector {
@@ -790,7 +833,10 @@ pub fn correlate_strip_signatures_cpu(
 ) -> Vec<StripFlowSample> {
     let (mt, mb) = dynamic_vertical_margins(full_height as u32);
     let y_start = (mt as usize).min(full_height.saturating_sub(32));
-    let y_end = full_height.saturating_sub(mb as usize).max(y_start + 32).min(full_height);
+    let y_end = full_height
+        .saturating_sub(mb as usize)
+        .max(y_start + 32)
+        .min(full_height);
     let mut out = Vec::with_capacity(num_strips);
 
     let eval_sad = |base: usize, dy: i32| -> f32 {
@@ -921,10 +967,8 @@ fn compile_cs(
     let mut shader = None;
     // SAFETY: `blob` contains validated cs_5_0 bytecode from `D3DCompile`.
     unsafe {
-        let bytecode = std::slice::from_raw_parts(
-            blob.GetBufferPointer() as *const u8,
-            blob.GetBufferSize(),
-        );
+        let bytecode =
+            std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
         device.CreateComputeShader(bytecode, None, Some(&mut shader))?;
     }
 
@@ -957,7 +1001,14 @@ fn create_cbuffer(device: &ID3D11Device) -> Result<ID3D11Buffer, CaptureError> {
 fn create_sig_buffer(
     device: &ID3D11Device,
     count: usize,
-) -> Result<(ID3D11Buffer, ID3D11ShaderResourceView, ID3D11UnorderedAccessView), CaptureError> {
+) -> Result<
+    (
+        ID3D11Buffer,
+        ID3D11ShaderResourceView,
+        ID3D11UnorderedAccessView,
+    ),
+    CaptureError,
+> {
     let stride = size_of::<[f32; 4]>() as u32;
     let byte_width = (count.max(1) as u32) * stride;
     let desc = D3D11_BUFFER_DESC {
@@ -982,8 +1033,14 @@ fn create_sig_buffer(
         device.CreateUnorderedAccessView(&buf, None, Some(&mut uav))?;
         Ok((
             buf,
-            srv.ok_or(CaptureError::InvalidDimensions { width: 0, height: 0 })?,
-            uav.ok_or(CaptureError::InvalidDimensions { width: 0, height: 0 })?,
+            srv.ok_or(CaptureError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            })?,
+            uav.ok_or(CaptureError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            })?,
         ))
     }
 }
@@ -1018,13 +1075,22 @@ fn create_structured_rw_and_staging<T>(
     // SAFETY: Matching GPU RWStructuredBuffer and CPU-readable staging mirror.
     unsafe {
         device.CreateBuffer(&rw_desc, None, Some(&mut rw_buf))?;
-        let rw_buf = rw_buf.ok_or(CaptureError::InvalidDimensions { width: 0, height: 0 })?;
+        let rw_buf = rw_buf.ok_or(CaptureError::InvalidDimensions {
+            width: 0,
+            height: 0,
+        })?;
         device.CreateUnorderedAccessView(&rw_buf, None, Some(&mut uav))?;
         device.CreateBuffer(&staging_desc, None, Some(&mut staging_buf))?;
         Ok((
             rw_buf,
-            uav.ok_or(CaptureError::InvalidDimensions { width: 0, height: 0 })?,
-            staging_buf.ok_or(CaptureError::InvalidDimensions { width: 0, height: 0 })?,
+            uav.ok_or(CaptureError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            })?,
+            staging_buf.ok_or(CaptureError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            })?,
         ))
     }
 }
@@ -1050,11 +1116,17 @@ fn create_dynamic_structured_input<T>(
     // SAFETY: Standard dynamic structured SRV buffer creation.
     unsafe {
         device.CreateBuffer(&desc, None, Some(&mut buf))?;
-        let buf = buf.ok_or(CaptureError::InvalidDimensions { width: 0, height: 0 })?;
+        let buf = buf.ok_or(CaptureError::InvalidDimensions {
+            width: 0,
+            height: 0,
+        })?;
         device.CreateShaderResourceView(&buf, None, Some(&mut srv))?;
         Ok((
             buf,
-            srv.ok_or(CaptureError::InvalidDimensions { width: 0, height: 0 })?,
+            srv.ok_or(CaptureError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            })?,
         ))
     }
 }
@@ -1090,12 +1162,12 @@ mod tests {
                 if (6..19).contains(&in_line) {
                     let h0 = ((line_id.wrapping_mul(37) + strip as i32 * 13).rem_euclid(17)) as f32
                         / 24.0;
-                    let h1 = ((line_id.wrapping_mul(53) + in_line * 7).rem_euclid(19)) as f32
-                        / 24.0;
+                    let h1 =
+                        ((line_id.wrapping_mul(53) + in_line * 7).rem_euclid(19)) as f32 / 24.0;
                     let h2 = ((line_id.wrapping_mul(71) + strip as i32 * 5).rem_euclid(23)) as f32
                         / 28.0;
-                    let h3 = ((line_id.wrapping_mul(29) + in_line * 11).rem_euclid(13)) as f32
-                        / 22.0;
+                    let h3 =
+                        ((line_id.wrapping_mul(29) + in_line * 11).rem_euclid(13)) as f32 / 22.0;
                     sig[base + y] = [0.25 + h0, 0.22 + h1, 0.28 + h2, 0.20 + h3];
                 } else {
                     sig[base + y] = [0.95, 0.95, 0.95, 0.95];
@@ -1170,7 +1242,11 @@ mod tests {
 
     #[test]
     fn multi_strip_1px_correlation_is_exact_across_720p_1080p_1440p() {
-        for &(height, shift) in &[(720usize, -37i32), (1080usize, -123i32), (1440usize, -211i32)] {
+        for &(height, shift) in &[
+            (720usize, -37i32),
+            (1080usize, -123i32),
+            (1440usize, -211i32),
+        ] {
             let max_dy = dynamic_max_dy(height as u32);
             assert!(shift.abs() < max_dy);
             let s0 = synth_page_signatures(height, NUM_STRIPS as usize, 0, Some(1));
@@ -1178,7 +1254,11 @@ mod tests {
             let samples =
                 correlate_strip_signatures_cpu(&s0, &s1, height, NUM_STRIPS as usize, 0, max_dy);
             let mv = aggregate_strip_motion(&samples);
-            assert_eq!(mv.source, MotionSource::GpuOpticalFlow, "failed at {height}p");
+            assert_eq!(
+                mv.source,
+                MotionSource::GpuOpticalFlow,
+                "failed at {height}p"
+            );
             assert!(
                 (mv.dy - shift as f32).abs() <= 0.5,
                 "at {height}p expected {shift}, got {}",
@@ -1195,8 +1275,8 @@ mod tests {
 
         // Simulate a long multi-screen smooth scroll including tiny -3,-2,-1px deceleration tails.
         let step_deltas = [
-            -60, -58, -55, -52, -48, -45, -40, -35, -30, -25, -18, -12, -8, -5, -3, -2, -2, -1,
-            -1, -1,
+            -60, -58, -55, -52, -48, -45, -40, -35, -30, -25, -18, -12, -8, -5, -3, -2, -2, -1, -1,
+            -1,
         ];
         let mut true_scroll = 0i32;
         let mut prev_sig = synth_page_signatures(height, NUM_STRIPS as usize, 0, Some(1));
@@ -1207,8 +1287,7 @@ mod tests {
 
         for &delta in &step_deltas {
             true_scroll += delta;
-            let curr_sig =
-                synth_page_signatures(height, NUM_STRIPS as usize, true_scroll, Some(1));
+            let curr_sig = synth_page_signatures(height, NUM_STRIPS as usize, true_scroll, Some(1));
             let inc_samples = correlate_strip_signatures_cpu(
                 &prev_sig,
                 &curr_sig,
@@ -1292,18 +1371,77 @@ mod tests {
             })
             .collect();
         assert_eq!(aggregate_strip_motion(&low_zero_alias).dy, 0.0);
-        assert_eq!(aggregate_strip_motion_keyframe(&low_zero_alias, 0.0).dy, 0.0);
+        assert_eq!(
+            aggregate_strip_motion_keyframe(&low_zero_alias, 0.0).dy,
+            0.0
+        );
 
         // Case 3: 3-column Wikipedia (2 left static + 4 scrolling center + 2 right static) -> MUST lock!
         let wiki_3col = vec![
-            StripFlowSample { dy: 0.0, sad: 0.001, second_sad: 0.15, zero_sad: 0.001, variance: 0.04, ..Default::default() },
-            StripFlowSample { dy: 0.0, sad: 0.002, second_sad: 0.14, zero_sad: 0.002, variance: 0.04, ..Default::default() },
-            StripFlowSample { dy: -64.0, sad: 0.005, second_sad: 0.16, zero_sad: 0.15, variance: 0.06, ..Default::default() },
-            StripFlowSample { dy: -64.1, sad: 0.004, second_sad: 0.17, zero_sad: 0.16, variance: 0.06, ..Default::default() },
-            StripFlowSample { dy: -63.9, sad: 0.005, second_sad: 0.18, zero_sad: 0.17, variance: 0.06, ..Default::default() },
-            StripFlowSample { dy: -64.0, sad: 0.006, second_sad: 0.15, zero_sad: 0.14, variance: 0.05, ..Default::default() },
-            StripFlowSample { dy: 0.0, sad: 0.001, second_sad: 0.15, zero_sad: 0.001, variance: 0.04, ..Default::default() },
-            StripFlowSample { dy: 0.0, sad: 0.002, second_sad: 0.14, zero_sad: 0.002, variance: 0.04, ..Default::default() },
+            StripFlowSample {
+                dy: 0.0,
+                sad: 0.001,
+                second_sad: 0.15,
+                zero_sad: 0.001,
+                variance: 0.04,
+                ..Default::default()
+            },
+            StripFlowSample {
+                dy: 0.0,
+                sad: 0.002,
+                second_sad: 0.14,
+                zero_sad: 0.002,
+                variance: 0.04,
+                ..Default::default()
+            },
+            StripFlowSample {
+                dy: -64.0,
+                sad: 0.005,
+                second_sad: 0.16,
+                zero_sad: 0.15,
+                variance: 0.06,
+                ..Default::default()
+            },
+            StripFlowSample {
+                dy: -64.1,
+                sad: 0.004,
+                second_sad: 0.17,
+                zero_sad: 0.16,
+                variance: 0.06,
+                ..Default::default()
+            },
+            StripFlowSample {
+                dy: -63.9,
+                sad: 0.005,
+                second_sad: 0.18,
+                zero_sad: 0.17,
+                variance: 0.06,
+                ..Default::default()
+            },
+            StripFlowSample {
+                dy: -64.0,
+                sad: 0.006,
+                second_sad: 0.15,
+                zero_sad: 0.14,
+                variance: 0.05,
+                ..Default::default()
+            },
+            StripFlowSample {
+                dy: 0.0,
+                sad: 0.001,
+                second_sad: 0.15,
+                zero_sad: 0.001,
+                variance: 0.04,
+                ..Default::default()
+            },
+            StripFlowSample {
+                dy: 0.0,
+                sad: 0.002,
+                second_sad: 0.14,
+                zero_sad: 0.002,
+                variance: 0.04,
+                ..Default::default()
+            },
         ];
         let mv_wiki = aggregate_strip_motion_keyframe(&wiki_3col, -64.0);
         assert_eq!(mv_wiki.source, MotionSource::GpuOpticalFlow);
@@ -1378,8 +1516,7 @@ mod tests {
 
         for &delta in &deltas {
             true_scroll += delta;
-            let curr_sig =
-                synth_page_signatures(height, NUM_STRIPS as usize, true_scroll, Some(1));
+            let curr_sig = synth_page_signatures(height, NUM_STRIPS as usize, true_scroll, Some(1));
             let pred = accum_from_kf.round() as i32;
             let kf_samples = correlate_strip_signatures_cpu(
                 &kf_sig,
@@ -1403,7 +1540,10 @@ mod tests {
         }
 
         assert!(true_scroll.abs() > 2000);
-        assert!(reanchors >= 7, "expected >= 7 reanchors over 2235px scroll, got {reanchors}");
+        assert!(
+            reanchors >= 7,
+            "expected >= 7 reanchors over 2235px scroll, got {reanchors}"
+        );
         assert!(
             (total_scroll_y - true_scroll as f32).abs() <= 0.5,
             "multi-screen 2235px drift must be <= 0.5px, got est={total_scroll_y} true={true_scroll}"
@@ -1416,7 +1556,10 @@ mod tests {
         let baked_scroll_y = total_scroll_y;
         let eff_oy = total_scroll_y - baked_scroll_y;
         assert!((block_y_after_comp - 358.0).abs() < 1e-4);
-        assert!((eff_oy).abs() < 1e-4, "atomic publish must leave zero residual SetOffsetY");
+        assert!(
+            (eff_oy).abs() < 1e-4,
+            "atomic publish must leave zero residual SetOffsetY"
+        );
     }
 
     #[test]
@@ -1492,5 +1635,29 @@ mod tests {
             total += emit;
         }
         assert!((total - (-60.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn active_keyframe_scroll_emits_acceleration_and_fractional_deceleration_tails() {
+        let mut accumulated = 0.0f32;
+        let mut emitted = Vec::new();
+        for step in [-5.0f32, -120.0, -0.4] {
+            let absolute_y = accumulated + step;
+            let (delta, next) = keyframe_step_for_activity(absolute_y, accumulated, true)
+                .expect("active scroll must emit subpixel motion");
+            emitted.push(delta);
+            accumulated = next;
+        }
+        assert_eq!(emitted[0], -5.0);
+        assert_eq!(emitted[1], -120.0);
+        assert!((emitted[2] + 0.4).abs() < 1e-5);
+        assert_eq!(
+            keyframe_step_for_activity(accumulated, accumulated, true),
+            None
+        );
+        assert_eq!(
+            keyframe_step_for_activity(accumulated + 0.4, accumulated, false),
+            None
+        );
     }
 }

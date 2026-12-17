@@ -174,7 +174,10 @@ fn live_hlsl_optical_flow_and_color_sampler_on_gpu() {
     let (bg, fg) = colors[0];
     eprintln!("[GPU LIVE] sampled bg={bg:?} fg={fg:?}");
     assert!(bg.luminance() < 0.15, "expected dark background luminance");
-    assert!(fg.luminance() > 0.50, "expected bright interior text luminance");
+    assert!(
+        fg.luminance() > 0.50,
+        "expected bright interior text luminance"
+    );
 
     // Verify Fix #3 & #4 on REAL D3D11 GPU:
     // Build a white-paper frame (`#FFFFFF`) containing:
@@ -300,7 +303,9 @@ fn live_winrt_ocr_recognizes_rendered_english_text() {
 
     let bgra = unsafe {
         let mut rt_tex = None;
-        device.CreateTexture2D(&desc, None, Some(&mut rt_tex)).unwrap();
+        device
+            .CreateTexture2D(&desc, None, Some(&mut rt_tex))
+            .unwrap();
         let rt_tex = rt_tex.unwrap();
         let mut stg_tex = None;
         device
@@ -382,7 +387,8 @@ fn live_winrt_ocr_recognizes_rendered_english_text() {
         let mut out = vec![0u8; row_bytes * h as usize];
         let src_ptr = mapped.pData as *const u8;
         for row in 0..h as usize {
-            let src = std::slice::from_raw_parts(src_ptr.add(row * mapped.RowPitch as usize), row_bytes);
+            let src =
+                std::slice::from_raw_parts(src_ptr.add(row * mapped.RowPitch as usize), row_bytes);
             out[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src);
         }
         context.Unmap(&stg_tex, 0);
@@ -415,7 +421,8 @@ fn live_winrt_ocr_recognizes_rendered_english_text() {
 /// initialize cleanly and render Turkish auto-fit overlays on Windows 11.
 #[test]
 fn live_overlay_window_and_dcomp_render() {
-    let win = OverlayWindow::create_primary().expect("OverlayWindow + WDA_EXCLUDEFROMCAPTURE failed");
+    let win =
+        OverlayWindow::create_primary().expect("OverlayWindow + WDA_EXCLUDEFROMCAPTURE failed");
     let (ow, oh) = win.dimensions();
     let renderer = DirectCompositionRenderer::new(win.hwnd(), ow, oh, 9.5, 42.0, 80)
         .expect("DirectCompositionRenderer init failed");
@@ -512,7 +519,12 @@ fn live_manga_webtoon_long_turkish_bubble_fits_without_overflow() {
         ),
         (
             "Screen-corner tight speech bubble",
-            RectF::new((ow as f32 - 110.0).max(20.0), (oh as f32 - 110.0).max(20.0), 96.0, 88.0),
+            RectF::new(
+                (ow as f32 - 110.0).max(20.0),
+                (oh as f32 - 110.0).max(20.0),
+                96.0,
+                88.0,
+            ),
             "Dur! O kapıyı açarsan mühür kırılır ve tüm şehir yok olur!",
         ),
         (
@@ -602,7 +614,9 @@ fn live_dcomp_vsync_multi_frame_sync_stress() {
             .expect("DirectComposition multi-frame VSync render failed");
     }
     let elapsed_ms = t0.elapsed().as_millis();
-    eprintln!("[SYNC LIVE] 24 DirectComposition VSync frames + Commit() completed in {elapsed_ms}ms");
+    eprintln!(
+        "[SYNC LIVE] 24 DirectComposition VSync frames + Commit() completed in {elapsed_ms}ms"
+    );
 }
 
 /// Verifies live PerMonitorV2 physical pixel agreement between `list_monitors()` and `OverlayWindow`.
@@ -660,7 +674,9 @@ fn live_onnx_int8_en_to_tr_benchmark() {
     let active_mb = current_working_set_mb();
     translator.unload_now();
     let idle_mb = current_working_set_mb();
-    eprintln!("[RAM LIVE] active_working_set={active_mb:.1} MB -> post_idle_unload={idle_mb:.1} MB");
+    eprintln!(
+        "[RAM LIVE] active_working_set={active_mb:.1} MB -> post_idle_unload={idle_mb:.1} MB"
+    );
     assert!(
         idle_mb < 64.0,
         "expected idle RAM < 64 MB after unload, got {idle_mb:.1} MB"
@@ -858,10 +874,14 @@ fn live_phase1_phase2_parity_and_benchmarks() {
         };
         let (rt_tex, bgra) = unsafe {
             let mut rt_tex = None;
-            device.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex)).unwrap();
+            device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+                .unwrap();
             let rt_tex = rt_tex.unwrap();
             let mut stg_tex = None;
-            device.CreateTexture2D(&stg_desc, None, Some(&mut stg_tex)).unwrap();
+            device
+                .CreateTexture2D(&stg_desc, None, Some(&mut stg_tex))
+                .unwrap();
             let stg_tex = stg_tex.unwrap();
 
             let dxgi_dev: IDXGIDevice = device.cast().unwrap();
@@ -882,8 +902,7 @@ fn live_phase1_phase2_parity_and_benchmarks() {
                         },
                         dpiX: 96.0,
                         dpiY: 96.0,
-                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET
-                            | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                         ..Default::default()
                     }),
                 )
@@ -981,15 +1000,30 @@ fn live_phase1_phase2_parity_and_benchmarks() {
         }
         let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0 / 5.0;
 
-        let cpu_text: String = cpu_lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
-        let gpu_text: String = gpu_lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
+        let cpu_text: String = cpu_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let gpu_text: String = gpu_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         eprintln!(
             "[BENCH OCR 1280x720] cpu_lockbuffer={cpu_ms:.1}ms vs gpu_zerocopy={gpu_ms:.1}ms lines={} match={}",
             gpu_lines.len(),
             cpu_text == gpu_text
         );
-        assert_eq!(cpu_text, gpu_text, "GPU zero-copy OCR output diverged from CPU LockBuffer path");
-        assert!(gpu_lines.len() >= 4, "expected >= 4 OCR lines, got {}", gpu_lines.len());
+        assert_eq!(
+            cpu_text, gpu_text,
+            "GPU zero-copy OCR output diverged from CPU LockBuffer path"
+        );
+        assert!(
+            gpu_lines.len() >= 4,
+            "expected >= 4 OCR lines, got {}",
+            gpu_lines.len()
+        );
     }
 
     // 4. Batched MarianMT decoding exact parity vs serial batch=1 + speedup benchmark
@@ -1101,9 +1135,12 @@ fn live_phase2b_firefox_int8_vs_legacy_nmt() {
     let base_ram = current_working_set_mb();
 
     // 1. Firefox Translations / Bergamot Student INT8 SSRU
-    let ff_dir = default_app_data_dir().join("models").join("firefox-en-tr-int8");
-    let ff = MarianOnnxTranslator::load(&ff_dir, false, cfg.nmt_intra_threads, cfg.max_decode_tokens)
-        .expect("failed to load firefox-en-tr-int8");
+    let ff_dir = default_app_data_dir()
+        .join("models")
+        .join("firefox-en-tr-int8");
+    let ff =
+        MarianOnnxTranslator::load(&ff_dir, false, cfg.nmt_intra_threads, cfg.max_decode_tokens)
+            .expect("failed to load firefox-en-tr-int8");
     let _ = ff.translate_one("System ready.").expect("ff warmup failed");
     let ff_ram_active = current_working_set_mb();
 
@@ -1123,29 +1160,41 @@ fn live_phase2b_firefox_int8_vs_legacy_nmt() {
     );
     for (i, (src, tr)) in screen_blocks.iter().zip(ff_out.iter()).enumerate() {
         eprintln!("  [FF #{i:02}] {src} => {tr}");
-        assert!(!tr.trim().is_empty(), "empty Firefox INT8 translation for #{i}: {src}");
+        assert!(
+            !tr.trim().is_empty(),
+            "empty Firefox INT8 translation for #{i}: {src}"
+        );
     }
     ff.unload_now();
     let ff_ram_unloaded = current_working_set_mb();
     eprintln!("[PHASE 2B FIREFOX INT8] ram_after_unload={ff_ram_unloaded:.1}MB");
 
     // 2. Legacy opus-mt-tc-big-en-tr (if installed locally)
-    let leg_dir = default_app_data_dir().join("models").join("opus-mt-tc-big-en-tr");
+    let leg_dir = default_app_data_dir()
+        .join("models")
+        .join("opus-mt-tc-big-en-tr");
     if leg_dir.join("decoder_model_merged_q4.onnx").is_file() {
-        let leg = MarianOnnxTranslator::load(&leg_dir, false, cfg.nmt_intra_threads, cfg.max_decode_tokens)
-            .expect("failed to load legacy opus-mt");
-        let _ = leg.translate_one("System ready.").expect("leg warmup failed");
+        let leg = MarianOnnxTranslator::load(
+            &leg_dir,
+            false,
+            cfg.nmt_intra_threads,
+            cfg.max_decode_tokens,
+        )
+        .expect("failed to load legacy opus-mt");
+        let _ = leg
+            .translate_one("System ready.")
+            .expect("leg warmup failed");
         let leg_ram_active = current_working_set_mb();
         let t_leg = Instant::now();
-        let leg_out = leg.translate_batch(&screen_blocks).expect("leg batch failed");
+        let leg_out = leg
+            .translate_batch(&screen_blocks)
+            .expect("leg batch failed");
         let leg_ms = t_leg.elapsed().as_millis();
         let leg_ram_post = current_working_set_mb();
         let speedup = leg_ms as f64 / ff_ms.max(1) as f64;
         eprintln!(
             "[PHASE 2B LEGACY OPUS] 12-block={}ms | ram_active={:.1}MB -> post={:.1}MB | Firefox speedup={speedup:.2}x",
-            leg_ms,
-            leg_ram_active,
-            leg_ram_post,
+            leg_ms, leg_ram_active, leg_ram_post,
         );
         for (i, tr) in leg_out.iter().enumerate() {
             eprintln!("  [OP #{i:02}] => {tr}");
@@ -1193,7 +1242,10 @@ fn live_small_text_upscaled_ocr_and_exact_bbox_roundtrip() {
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
         CPUAccessFlags: 0,
@@ -1216,10 +1268,14 @@ fn live_small_text_upscaled_ocr_and_exact_bbox_roundtrip() {
 
     let bgra = unsafe {
         let mut rt_tex = None;
-        device.CreateTexture2D(&desc, None, Some(&mut rt_tex)).unwrap();
+        device
+            .CreateTexture2D(&desc, None, Some(&mut rt_tex))
+            .unwrap();
         let rt_tex = rt_tex.unwrap();
         let mut stg_tex = None;
-        device.CreateTexture2D(&staging_desc, None, Some(&mut stg_tex)).unwrap();
+        device
+            .CreateTexture2D(&staging_desc, None, Some(&mut stg_tex))
+            .unwrap();
         let stg_tex = stg_tex.unwrap();
 
         let d2d_factory: ID2D1Factory1 =
@@ -1239,20 +1295,32 @@ fn live_small_text_upscaled_ocr_and_exact_bbox_roundtrip() {
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
             ..Default::default()
         };
-        let bmp = d2d_ctx.CreateBitmapFromDxgiSurface(&surface, Some(&props)).unwrap();
+        let bmp = d2d_ctx
+            .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+            .unwrap();
         d2d_ctx.SetTarget(&bmp);
         d2d_ctx.SetDpi(96.0, 96.0);
 
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
         let brush = d2d_ctx
             .CreateSolidColorBrush(
-                &D2D1_COLOR_F { r: 0.06, g: 0.06, b: 0.06, a: 1.0 },
+                &D2D1_COLOR_F {
+                    r: 0.06,
+                    g: 0.06,
+                    b: 0.06,
+                    a: 1.0,
+                },
                 None,
             )
             .unwrap();
 
         d2d_ctx.BeginDraw();
-        d2d_ctx.Clear(Some(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }));
+        d2d_ctx.Clear(Some(&D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        }));
         for &(text, x, y, pt) in &small_lines {
             let fmt = dwrite
                 .CreateTextFormat(
@@ -1278,12 +1346,15 @@ fn live_small_text_upscaled_ocr_and_exact_bbox_roundtrip() {
 
         context.CopyResource(&stg_tex, &rt_tex);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(&stg_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+        context
+            .Map(&stg_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .unwrap();
         let row_bytes = (w * 4) as usize;
         let mut out = vec![0u8; row_bytes * h as usize];
         let src_ptr = mapped.pData as *const u8;
         for row in 0..h as usize {
-            let src = std::slice::from_raw_parts(src_ptr.add(row * mapped.RowPitch as usize), row_bytes);
+            let src =
+                std::slice::from_raw_parts(src_ptr.add(row * mapped.RowPitch as usize), row_bytes);
             out[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src);
         }
         context.Unmap(&stg_tex, 0);
@@ -1428,18 +1499,36 @@ fn live_gutenberg_long_text_subtitles_and_dense_scroll() {
     let subtitle_glitch = "What are you doıng? İt is almost midnight and we must leave now!";
     assert!(should_translate_for_target(subtitle_glitch, "auto", "tr"));
     let cleaned_sub = clean_english_ocr_artifacts(subtitle_glitch, "auto", "tr");
-    assert_eq!(cleaned_sub, "What are you doing? It is almost midnight and we must leave now!");
+    assert_eq!(
+        cleaned_sub,
+        "What are you doing? It is almost midnight and we must leave now!"
+    );
 
-    let ff_dir = default_app_data_dir().join("models").join("firefox-en-tr-int8");
+    let ff_dir = default_app_data_dir()
+        .join("models")
+        .join("firefox-en-tr-int8");
     if ff_dir.join("decoder_model_merged.int8.onnx").is_file() {
         let cfg = AppConfig::default();
-        let tr = MarianOnnxTranslator::load(&ff_dir, false, cfg.nmt_intra_threads, cfg.max_decode_tokens)
-            .expect("failed to load firefox-en-tr-int8");
+        let tr = MarianOnnxTranslator::load(
+            &ff_dir,
+            false,
+            cfg.nmt_intra_threads,
+            cfg.max_decode_tokens,
+        )
+        .expect("failed to load firefox-en-tr-int8");
         let t0 = Instant::now();
-        let tr_para = tr.translate_one(&cleaned_para).expect("long paragraph translation failed");
+        let tr_para = tr
+            .translate_one(&cleaned_para)
+            .expect("long paragraph translation failed");
         let para_ms = t0.elapsed().as_millis();
-        let tr_sub = tr.translate_one(&cleaned_sub).expect("subtitle translation failed");
-        eprintln!("[GUTENBERG LONG NMT] {para_ms}ms | len={} -> {} chars", cleaned_para.len(), tr_para.len());
+        let tr_sub = tr
+            .translate_one(&cleaned_sub)
+            .expect("subtitle translation failed");
+        eprintln!(
+            "[GUTENBERG LONG NMT] {para_ms}ms | len={} -> {} chars",
+            cleaned_para.len(),
+            tr_para.len()
+        );
         eprintln!("  TR_PARA: {tr_para}");
         eprintln!("  TR_SUB : {tr_sub}");
         // Must translate the ENTIRE paragraph (beginning through end, zero 128-token cutoff!).
@@ -1480,7 +1569,10 @@ fn live_gutenberg_long_text_subtitles_and_dense_scroll() {
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: 0,
@@ -1488,7 +1580,9 @@ fn live_gutenberg_long_text_subtitles_and_dense_scroll() {
     };
     let mut frame_tex: Option<ID3D11Texture2D> = None;
     unsafe {
-        device.CreateTexture2D(&desc, None, Some(&mut frame_tex)).unwrap();
+        device
+            .CreateTexture2D(&desc, None, Some(&mut frame_tex))
+            .unwrap();
     }
     let frame_tex = frame_tex.unwrap();
     let mut flow = GpuFlowEngine::new(device, context.clone(), &frame_tex, w, h).unwrap();
@@ -1574,15 +1668,9 @@ fn live_multi_pair_and_2hop_pivot_offline_nmt() {
     let threads = cfg.nmt_intra_threads;
 
     // 1. Existing `en -> tr` 12-block speed & low active RAM verification.
-    let en_tr = MultiPairOfflineTranslator::load_for_pair(
-        &cfg.model_dir,
-        "en",
-        "tr",
-        true,
-        threads,
-        128,
-    )
-    .expect("en-tr pack load failed");
+    let en_tr =
+        MultiPairOfflineTranslator::load_for_pair(&cfg.model_dir, "en", "tr", true, threads, 128)
+            .expect("en-tr pack load failed");
     en_tr.warmup();
     let twelve_blocks: Vec<String> = vec![
         "Settings".into(),
@@ -1599,7 +1687,9 @@ fn live_multi_pair_and_2hop_pivot_offline_nmt() {
         "Thank you for testing Velox Overlay.".into(),
     ];
     let t_entr = Instant::now();
-    let en_tr_out = en_tr.translate_batch(&twelve_blocks).expect("en->tr batch failed");
+    let en_tr_out = en_tr
+        .translate_batch(&twelve_blocks)
+        .expect("en->tr batch failed");
     let entr_ms = t_entr.elapsed().as_millis();
     let entr_ram = current_working_set_mb();
     assert_eq!(en_tr_out.len(), 12);
@@ -1622,15 +1712,9 @@ fn live_multi_pair_and_2hop_pivot_offline_nmt() {
     assert!(is_offline_route_ready(&cfg.model_dir, "de", "en"));
     assert!(is_offline_route_ready(&cfg.model_dir, "en", "es"));
 
-    let de_en = MultiPairOfflineTranslator::load_for_pair(
-        &cfg.model_dir,
-        "de",
-        "en",
-        false,
-        threads,
-        128,
-    )
-    .expect("de-en load failed");
+    let de_en =
+        MultiPairOfflineTranslator::load_for_pair(&cfg.model_dir, "de", "en", false, threads, 128)
+            .expect("de-en load failed");
     let de_tr = de_en
         .translate_one("Bitte speichern Sie Ihre Einstellungen vor dem Schließen.")
         .expect("de->en translate failed");
@@ -1648,15 +1732,9 @@ fn live_multi_pair_and_2hop_pivot_offline_nmt() {
     );
     de_en.unload_now();
 
-    let en_es = MultiPairOfflineTranslator::load_for_pair(
-        &cfg.model_dir,
-        "en",
-        "es",
-        false,
-        threads,
-        128,
-    )
-    .expect("en-es load failed");
+    let en_es =
+        MultiPairOfflineTranslator::load_for_pair(&cfg.model_dir, "en", "es", false, threads, 128)
+            .expect("en-es load failed");
     let es_tr = en_es
         .translate_one("Scroll down to continue reading this document.")
         .expect("en->es translate failed");
@@ -1683,15 +1761,9 @@ fn live_multi_pair_and_2hop_pivot_offline_nmt() {
         }
     );
     assert!(is_offline_route_ready(&cfg.model_dir, "de", "tr"));
-    let de_tr_pivot = MultiPairOfflineTranslator::load_for_pair(
-        &cfg.model_dir,
-        "de",
-        "tr",
-        false,
-        threads,
-        128,
-    )
-    .expect("de->en->tr pivot load failed");
+    let de_tr_pivot =
+        MultiPairOfflineTranslator::load_for_pair(&cfg.model_dir, "de", "tr", false, threads, 128)
+            .expect("de->en->tr pivot load failed");
     let t_piv = Instant::now();
     let piv_batch = de_tr_pivot
         .translate_batch(&[
@@ -1749,15 +1821,9 @@ fn live_opus_int8_and_mixed_ja_tr_pivot() {
         .expect("tr-en SHA-256 verified download failed");
     assert!(is_offline_route_ready(&cfg.model_dir, "tr", "en"));
 
-    let tr_en = MultiPairOfflineTranslator::load_for_pair(
-        &cfg.model_dir,
-        "tr",
-        "en",
-        false,
-        threads,
-        128,
-    )
-    .expect("tr-en load failed");
+    let tr_en =
+        MultiPairOfflineTranslator::load_for_pair(&cfg.model_dir, "tr", "en", false, threads, 128)
+            .expect("tr-en load failed");
     let t0 = Instant::now();
     let en_out = tr_en
         .translate_one("Lütfen pencereyi kapatmadan önce değişiklikleri kaydedin.")
@@ -1788,19 +1854,12 @@ fn live_opus_int8_and_mixed_ja_tr_pivot() {
     );
     ensure_firefox_pair_model(&cfg.model_dir, "ja-en", true, None)
         .expect("ja-en SHA-256 verified download failed");
-    ensure_firefox_pair_model(&cfg.model_dir, "en-tr", true, None)
-        .expect("en-tr pack missing");
+    ensure_firefox_pair_model(&cfg.model_dir, "en-tr", true, None).expect("en-tr pack missing");
     assert!(is_offline_route_ready(&cfg.model_dir, "ja", "tr"));
 
-    let ja_tr = MultiPairOfflineTranslator::load_for_pair(
-        &cfg.model_dir,
-        "ja",
-        "tr",
-        false,
-        threads,
-        128,
-    )
-    .expect("ja->en->tr pivot load failed");
+    let ja_tr =
+        MultiPairOfflineTranslator::load_for_pair(&cfg.model_dir, "ja", "tr", false, threads, 128)
+            .expect("ja->en->tr pivot load failed");
     let t1 = Instant::now();
     let ja_out = ja_tr
         .translate_batch(&[
@@ -1822,7 +1881,10 @@ fn live_opus_int8_and_mixed_ja_tr_pivot() {
     let j0 = ja_out[0].to_lowercase();
     let j1 = ja_out[1].to_lowercase();
     assert!(
-        j0.contains("günaydın") || j0.contains("hava") || j0.contains("bugün") || j0.contains("güzel"),
+        j0.contains("günaydın")
+            || j0.contains("hava")
+            || j0.contains("bugün")
+            || j0.contains("güzel"),
         "unexpected ja->en->tr[0]: '{}'",
         ja_out[0]
     );
@@ -1833,4 +1895,384 @@ fn live_opus_int8_and_mixed_ja_tr_pivot() {
     );
     ja_tr.unload_now();
     assert_eq!(ja_tr.active_pair_count(), 0);
+}
+
+#[test]
+fn live_whisper_onnx_transcribes_real_speech_and_rejects_silence() {
+    use velox_overlay::audio::whisper_onnx::{WhisperModelPaths, WhisperOnnxRecognizer};
+
+    let cfg = AppConfig::default();
+    if !WhisperModelPaths::from_dir(&cfg.audio_model_dir).is_ready() {
+        eprintln!("[WHISPER LIVE] skipping: whisper-tiny model not downloaded");
+        return;
+    }
+
+    let wav_path = std::env::temp_dir().join("velox_whisper_live_test.wav");
+    let ps = format!(
+        "Add-Type -AssemblyName System.Speech; \
+         $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+         $f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); \
+         $s.SetOutputToWaveFile('{}', $f); \
+         $s.Speak('The weather is very nice today. We need to move to the north gate immediately.'); \
+         $s.Dispose();",
+        wav_path.display()
+    );
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .status()
+        .expect("powershell TTS failed");
+    assert!(status.success(), "TTS generation failed");
+
+    let raw = std::fs::read(&wav_path).expect("read wav");
+    let _ = std::fs::remove_file(&wav_path);
+    // Find `data` chunk inside standard RIFF WAV.
+    let data_pos = raw
+        .windows(4)
+        .position(|w| w == b"data")
+        .expect("no data chunk in WAV");
+    let pcm_bytes = &raw[data_pos + 8..];
+    let pcm_16k: Vec<f32> = pcm_bytes
+        .chunks_exact(2)
+        .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+        .collect();
+
+    let rec =
+        WhisperOnnxRecognizer::load(&cfg.audio_model_dir, false, 4).expect("Whisper load failed");
+
+    let (text_en, lang_en) = rec
+        .transcribe_16k_with_lang(&pcm_16k, "en")
+        .expect("Whisper en transcribe failed");
+    let (text_auto, lang_auto) = rec
+        .transcribe_16k_with_lang(&pcm_16k, "auto")
+        .expect("Whisper auto transcribe failed");
+
+    // Test silence & low-amplitude noise/hum (must NOT hallucinate "Thank you."!).
+    let silence = vec![0.0005f32; 16_000 * 2];
+    let (text_sil, lang_sil) = rec
+        .transcribe_16k_with_lang(&silence, "en")
+        .expect("Whisper silence transcribe failed");
+    let hum: Vec<f32> = (0..16_000 * 2)
+        .map(|i| 0.015 * (2.0 * std::f32::consts::PI * 120.0 * i as f32 / 16_000.0).sin())
+        .collect();
+    let (text_hum, lang_hum) = rec
+        .transcribe_16k_with_lang(&hum, "en")
+        .expect("Whisper hum transcribe failed");
+
+    eprintln!("[WHISPER LIVE] en=({text_en:?}, {lang_en:?})");
+    eprintln!("[WHISPER LIVE] auto=({text_auto:?}, {lang_auto:?})");
+    eprintln!("[WHISPER LIVE] silence=({text_sil:?}, {lang_sil:?})");
+    eprintln!("[WHISPER LIVE] hum=({text_hum:?}, {lang_hum:?})");
+
+    let lower = text_en.to_lowercase();
+    assert!(
+        lower.contains("weather") && lower.contains("north gate"),
+        "expected accurate Whisper transcription, got: {text_en:?}"
+    );
+    assert_eq!(lang_auto, Some("en"));
+    assert!(
+        text_sil.trim().is_empty(),
+        "silence must not hallucinate, got: {text_sil:?}"
+    );
+    assert!(
+        text_hum.trim().is_empty(),
+        "120 Hz hum must not hallucinate, got: {text_hum:?}"
+    );
+}
+
+fn render_text_bgra(
+    w: u32,
+    h: u32,
+    font_family: &str,
+    font_size: f32,
+    locale: &str,
+    items: &[(f32, f32, &str)],
+) -> Vec<u8> {
+    let (device, context) = create_d3d11_device();
+    let dxgi_device: IDXGIDevice = device.cast().unwrap();
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..desc
+    };
+    unsafe {
+        let mut rt_tex = None;
+        device
+            .CreateTexture2D(&desc, None, Some(&mut rt_tex))
+            .unwrap();
+        let rt_tex = rt_tex.unwrap();
+        let mut stg_tex = None;
+        device
+            .CreateTexture2D(&staging_desc, None, Some(&mut stg_tex))
+            .unwrap();
+        let stg_tex = stg_tex.unwrap();
+        let d2d_factory: ID2D1Factory1 =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+        let d2d_device = d2d_factory.CreateDevice(&dxgi_device).unwrap();
+        let d2d_ctx = d2d_device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .unwrap();
+        let surface: IDXGISurface = rt_tex.cast().unwrap();
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let bmp = d2d_ctx
+            .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+            .unwrap();
+        d2d_ctx.SetTarget(&bmp);
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let fam_h = windows::core::HSTRING::from(font_family);
+        let loc_h = windows::core::HSTRING::from(locale);
+        let fmt = dwrite
+            .CreateTextFormat(
+                &fam_h,
+                None,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                &loc_h,
+            )
+            .unwrap();
+        let brush = d2d_ctx
+            .CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.05,
+                    g: 0.05,
+                    b: 0.05,
+                    a: 1.0,
+                },
+                None,
+            )
+            .unwrap();
+        d2d_ctx.BeginDraw();
+        d2d_ctx.Clear(Some(&D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        }));
+        for &(x, y, text) in items {
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let layout = dwrite
+                .CreateTextLayout(&utf16, &fmt, (w as f32 - x - 16.0).max(64.0), h as f32)
+                .unwrap();
+            d2d_ctx.DrawTextLayout(
+                Vector2 { x, y },
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        d2d_ctx.EndDraw(None, None).unwrap();
+        context.CopyResource(&stg_tex, &rt_tex);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(&stg_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .unwrap();
+        let row_bytes = (w * 4) as usize;
+        let mut out = vec![0u8; row_bytes * h as usize];
+        let src_ptr = mapped.pData as *const u8;
+        for row in 0..h as usize {
+            let src =
+                std::slice::from_raw_parts(src_ptr.add(row * mapped.RowPitch as usize), row_bytes);
+            out[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src);
+        }
+        context.Unmap(&stg_tex, 0);
+        out
+    }
+}
+
+/// Verifies fast 2.32 MB `PP-OCRv3_mobile_det` + PP-OCRv5 / MangaOCR across multiple scripts
+/// (dense small-font Latin, optional B&W comic manga sample, and vertical Japanese CJK), plus
+/// low-RAM working-set footprint and idle ONNX session eviction.
+#[test]
+fn live_paddle_mobile_det_multi_script_and_low_ram() {
+    use std::time::Duration;
+    use velox_overlay::ocr::OcrBackend;
+    use velox_overlay::ocr::manga_ocr::{MangaOcrBackend, MangaOcrPaths};
+    use velox_overlay::ocr::onnx_ocr::PaddleOnnxOcrBackend;
+
+    let cfg = AppConfig::default();
+
+    // 1. Dense small-font Latin (13px) on a 1920x480 ultrawide-style canvas with dark gutters
+    //    (proving automatic sidebar trimming + fast mobile DBNet + exact coordinate roundtrip).
+    let (w, h) = (1920u32, 420u32);
+    let inner = render_text_bgra(
+        800,
+        h,
+        "Segoe UI",
+        14.0,
+        "en-US",
+        &[
+            (40.0, 48.0, "Chapter Twelve: Beyond the Northern Gate"),
+            (40.0, 92.0, "The quick brown fox jumps over the lazy dog."),
+            (
+                40.0,
+                136.0,
+                "Please confirm settings before closing this window.",
+            ),
+            (
+                40.0,
+                180.0,
+                "Wait! We need to hurry before the express leaves!",
+            ),
+        ],
+    );
+    let mut canvas = vec![20u8; (w * h * 4) as usize];
+    for y in 0..h as usize {
+        for x in 0..800usize {
+            let s = (y * 800 + x) * 4;
+            let d = (y * w as usize + (x + 560)) * 4;
+            canvas[d..d + 4].copy_from_slice(&inner[s..s + 4]);
+        }
+    }
+
+    let t_load = Instant::now();
+    let paddle = PaddleOnnxOcrBackend::load_with_det(&cfg.ocr_model_dir, "en", true, 4, false)
+        .expect("mobile PaddleOCR load failed");
+    let load_ms = t_load.elapsed().as_millis();
+    let ram_loaded_mb = current_working_set_mb();
+
+    let t_rec = Instant::now();
+    let latin_lines = paddle
+        .recognize_bgra(w, h, &canvas)
+        .expect("mobile PaddleOCR Latin recognize failed");
+    let latin_ms = t_rec.elapsed().as_millis();
+    let joined_latin: String = latin_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    eprintln!(
+        "[MOBILE DBNET LATIN] tag={} load={}ms rec={}ms RAM={:.1} MB lines={} text={:?}",
+        paddle.language_tag(),
+        load_ms,
+        latin_ms,
+        ram_loaded_mb,
+        latin_lines.len(),
+        joined_latin
+    );
+    let low = joined_latin.to_lowercase();
+    assert!(
+        low.contains("northern") && low.contains("brown fox") && low.contains("express"),
+        "mobile DBNet missed small dense Latin lines: {joined_latin:?}"
+    );
+    // Verify sidebar crop coordinates mapped back to x >= 560 accurately.
+    assert!(
+        latin_lines
+            .iter()
+            .all(|l| l.rect.x >= 540.0 && l.rect.right() <= 1380.0),
+        "sidebar-trimmed boxes must map back to exact physical coordinates: {:?}",
+        latin_lines.iter().map(|l| l.rect).collect::<Vec<_>>()
+    );
+
+    // 2. Tightly stacked comic-style ALL-CAPS multi-line bubble (neutral synthetic text,
+    //    verifying horizontal valley splitting and unclipped edge characters).
+    let stacked_bgra = render_text_bgra(
+        480,
+        240,
+        "Comic Sans MS",
+        18.0,
+        "en-US",
+        &[
+            (120.0, 32.0, "SYSTEM ALERT!"),
+            (110.0, 56.0, "WE MUST MOVE"),
+            (115.0, 80.0, "TO THE NORTH"),
+            (125.0, 104.0, "GATE RIGHT NOW!"),
+        ],
+    );
+    let t_stack = Instant::now();
+    let stack_lines = paddle
+        .recognize_bgra(480, 240, &stacked_bgra)
+        .expect("mobile PaddleOCR stacked bubble failed");
+    let joined_stack: String = stack_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    eprintln!(
+        "[MOBILE DBNET STACKED] {}ms lines={} text={:?}",
+        t_stack.elapsed().as_millis(),
+        stack_lines.len(),
+        joined_stack
+    );
+    let low_s = joined_stack.to_lowercase();
+    assert!(
+        low_s.contains("system") && low_s.contains("north") && low_s.contains("gate"),
+        "mobile DBNet missed tightly stacked bubble lines: {joined_stack:?}"
+    );
+
+    // Verify idle session eviction drops active session cleanly.
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        paddle.maybe_unload_if_idle(Duration::from_millis(10)),
+        "PaddleOCR must unload ONNX sessions cleanly on idle"
+    );
+    let ram_evicted_mb = current_working_set_mb();
+    eprintln!(
+        "[MOBILE DBNET EVICT] RAM after idle unload = {:.1} MB (was {:.1} MB)",
+        ram_evicted_mb, ram_loaded_mb
+    );
+
+    // 2. Japanese CJK MangaOCR verification with shared 2.32 MB mobile DBNet.
+    if MangaOcrPaths::from_dir_with_det(&cfg.ocr_model_dir, false).is_ready() {
+        let ja_bgra = render_text_bgra(
+            640,
+            240,
+            "Yu Gothic UI",
+            28.0,
+            "ja-JP",
+            &[
+                (60.0, 48.0, "おはようございます"),
+                (60.0, 118.0, "今日はいい天気ですね"),
+            ],
+        );
+        let manga = MangaOcrBackend::load_with_det(&cfg.ocr_model_dir, false, 4, false)
+            .expect("MangaOCR with mobile DBNet load failed");
+        let t_ja = Instant::now();
+        let ja_lines = manga
+            .recognize_bgra(640, 240, &ja_bgra)
+            .expect("MangaOCR recognize failed");
+        let ja_ms = t_ja.elapsed().as_millis();
+        let joined_ja: String = ja_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[MOBILE DBNET JA/MANGAOCR] {}ms lines={} text={:?}",
+            ja_ms,
+            ja_lines.len(),
+            joined_ja
+        );
+        assert!(
+            joined_ja.contains("おはよう") || joined_ja.contains("天気"),
+            "expected MangaOCR + mobile DBNet to read Japanese text, got: {joined_ja:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(manga.maybe_unload_if_idle(Duration::from_millis(10)));
+    }
 }

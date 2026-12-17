@@ -152,7 +152,8 @@ pub fn select_best_winrt_ocr_tag(
 
 /// Computes an adaptive, never-downscaling upsample factor for `Windows.Media.Ocr`:
 /// - Native 4K / high-DPI full viewports (`dpi_scale > 1.25 && max_dim >= 2400`) stay at `1.0x`.
-/// - Targeted ROIs / dirty strips / `Ctrl+Alt+S` regions upscale up to `2.0x`.
+/// - Small targeted ROIs / dirty strips upscale up to `2.0x`; larger selected regions use `1.45x`
+///   to avoid multiplying megapixel OCR work for little accuracy gain.
 /// - Standard-DPI (`<= 1080p` / `dpi_scale <= 1.25`) viewport scans upscale to `1.75x`.
 ///
 /// Always capped strictly inside `max_image_dim` (including `2 * OCR_BORDER_PAD_PX`).
@@ -168,7 +169,7 @@ pub fn compute_adaptive_ocr_scale(
     if max_side == 0 {
         return 1.0;
     }
-    let desired = if is_targeted_roi {
+    let desired = if is_targeted_roi && max_side <= 512 {
         2.0f32
     } else if dpi_scale > 1.25 && max_side >= 2400 {
         1.0f32
@@ -430,9 +431,12 @@ impl WinRtOcrBackend {
         let installed = list_installed_ocr_languages();
         let installed_tags: Vec<String> = installed.iter().map(|l| l.tag.clone()).collect();
 
-        if let Some((chosen_tag, exact_pref)) =
-            select_best_winrt_ocr_tag(source_lang, target_lang, preferred_fallback, &installed_tags)
-            && let Ok(lang) = Language::CreateLanguage(&HSTRING::from(chosen_tag.as_str()))
+        if let Some((chosen_tag, exact_pref)) = select_best_winrt_ocr_tag(
+            source_lang,
+            target_lang,
+            preferred_fallback,
+            &installed_tags,
+        ) && let Ok(lang) = Language::CreateLanguage(&HSTRING::from(chosen_tag.as_str()))
             && OcrEngine::IsLanguageSupported(&lang).unwrap_or(false)
             && let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang)
         {
@@ -574,7 +578,8 @@ impl WinRtOcrBackend {
                 let stride = plane.Stride as usize;
                 let row_bytes = (width as usize) * 4;
                 let start_offset = plane.StartIndex as usize;
-                let needed = start_offset + (height as usize).saturating_sub(1) * stride + row_bytes;
+                let needed =
+                    start_offset + (height as usize).saturating_sub(1) * stride + row_bytes;
                 if ptr.is_null() || needed > cap as usize {
                     return Err(windows::core::Error::from_hresult(
                         windows::Win32::Foundation::E_FAIL,
@@ -636,26 +641,18 @@ impl WinRtOcrBackend {
                 let stride = plane.Stride as usize;
                 let row_bytes = (out_w as usize) * 4;
                 let start_offset = plane.StartIndex as usize;
-                let needed =
-                    start_offset + (out_h as usize).saturating_sub(1) * stride + row_bytes;
+                let needed = start_offset + (out_h as usize).saturating_sub(1) * stride + row_bytes;
                 if ptr.is_null() || needed > cap as usize {
                     return Err(windows::core::Error::from_hresult(
                         windows::Win32::Foundation::E_FAIL,
                     ));
                 }
-                let dst_slice =
-                    std::slice::from_raw_parts_mut(ptr.add(start_offset), cap as usize - start_offset);
+                let dst_slice = std::slice::from_raw_parts_mut(
+                    ptr.add(start_offset),
+                    cap as usize - start_offset,
+                );
                 upscale_and_pad_bgra_into(
-                    src_w,
-                    src_h,
-                    src_bgra,
-                    out_w,
-                    out_h,
-                    up_w,
-                    up_h,
-                    pad_px,
-                    dst_slice,
-                    stride,
+                    src_w, src_h, src_bgra, out_w, out_h, up_w, up_h, pad_px, dst_slice, stride,
                 );
             }
         }
@@ -820,7 +817,8 @@ mod tests {
     #[test]
     fn adaptive_scale_never_downscales_and_inverse_maps_to_subpixel_exactness() {
         // Targeted ROI upscales 2.0x; standard 1080p upscales 1.45x; native 4K high-DPI stays 1.0x.
-        assert!((compute_adaptive_ocr_scale(800, 400, 1.0, true, 4096) - 2.0).abs() < 1e-3);
+        assert!((compute_adaptive_ocr_scale(400, 300, 1.0, true, 4096) - 2.0).abs() < 1e-3);
+        assert!((compute_adaptive_ocr_scale(800, 400, 1.0, true, 4096) - 1.45).abs() < 1e-3);
         assert!((compute_adaptive_ocr_scale(1920, 1080, 1.0, false, 4096) - 1.45).abs() < 1e-3);
         assert!((compute_adaptive_ocr_scale(3840, 2160, 1.5, false, 4096) - 1.0).abs() < 1e-3);
         // Never downscales even if input exceeds max_image_dim.

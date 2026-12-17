@@ -16,13 +16,12 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_SCROLLINGEND, EVENT_SYSTEM_SCROLLINGSTART,
-    GetForegroundWindow, GetMessageW, GetWindowRect, HWND_MESSAGE, MSG, OBJID_WINDOW,
-    PostThreadMessageW, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-    RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, RegisterClassW,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_INPUT, WM_QUIT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_SYSTEM_SCROLLINGEND, EVENT_SYSTEM_SCROLLINGSTART, GetForegroundWindow, GetMessageW,
+    GetWindowRect, HWND_MESSAGE, MSG, OBJID_WINDOW, PostThreadMessageW, RI_MOUSE_HWHEEL,
+    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
+    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_INPUT, WM_QUIT, WNDCLASSW,
 };
 use windows::core::w;
 
@@ -233,7 +232,9 @@ impl WinEventMotionMonitor {
 
                 let raw_hwnd = create_raw_input_sink_window();
                 if raw_hwnd.is_none() {
-                    tracing::warn!("passive Raw Input scroll sink unavailable; falling back to optical flow");
+                    tracing::warn!(
+                        "passive Raw Input scroll sink unavailable; falling back to optical flow"
+                    );
                 }
 
                 // SAFETY: Installs out-of-context WinEvent hooks for window drag and native
@@ -379,6 +380,13 @@ impl WinEventMotionMonitor {
     /// Disarms middle-click autoscroll state (e.g. on foreground window/tab switch or pause).
     pub fn disarm_autoscroll(&self) {
         AUTOSCROLL_ARMED.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn current_tick_ms() -> u64 {
+        // SAFETY: Thread-safe monotonic Win32 millisecond timer.
+        unsafe { GetTickCount64() }
     }
 }
 

@@ -8,14 +8,14 @@ use velox_overlay::ocr::OcrBackend;
 use velox_overlay::ocr::winrt::WinRtOcrBackend;
 use velox_overlay::translate::Translator;
 use velox_overlay::translate::byok::{ByokSecretStore, ContextAwareByokTranslator};
-use velox_overlay::translate::downloader::ensure_en_tr_model;
+use velox_overlay::translate::downloader::{ensure_en_tr_model, is_offline_route_ready};
 use velox_overlay::translate::marian_onnx::{MarianOnnxTranslator, current_working_set_mb};
 use velox_overlay::translate::ultra_lite::UltraLiteTranslator;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
         .init();
 
@@ -48,6 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             i += 2;
         } else if args[i] == "--subtitle-mode" || args[i] == "--game-mode" {
             cfg.subtitle_mode = true;
+            i += 1;
+        } else if args[i] == "--visible-in-capture" {
+            cfg.visible_in_capture = true;
             i += 1;
         } else if args[i] == "--audio-captions" || args[i] == "--whisper" {
             cfg.audio_caption_mode = true;
@@ -100,11 +103,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 velox_overlay::translate::downloader::ModelPaths::from_dir(&cfg.model_dir);
             println!("Active translator mode    : {:?}", cfg.translator_mode);
             println!("WinRT OCR active language : {}", ocr.language_tag());
-            println!("Preferred en-US installed : {}", ocr.is_preferred_installed());
+            println!(
+                "Preferred en-US installed : {}",
+                ocr.is_preferred_installed()
+            );
             println!("Model directory           : {}", cfg.model_dir.display());
             println!("Offline ONNX model ready  : {}", model_paths.all_present());
             println!("Idle RAM unload (offline) : {}s", cfg.idle_unload_secs);
-            println!("Current process RAM       : {:.1} MB", current_working_set_mb());
+            println!(
+                "Current process RAM       : {:.1} MB",
+                current_working_set_mb()
+            );
             Ok(())
         }
         Some("--translate") => {
@@ -121,8 +130,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let inf_ms = t_inf.elapsed().as_millis();
                     let ram = current_working_set_mb();
                     println!("[{} -> {}] SRC: {text}", cfg.source_lang, cfg.target_lang);
-                    println!("[{} -> {}] OUT: {translated}", cfg.source_lang, cfg.target_lang);
-                    println!("(mode: ultra-lite | inference: {inf_ms} ms | total RAM: {ram:.1} MB)");
+                    println!(
+                        "[{} -> {}] OUT: {translated}",
+                        cfg.source_lang, cfg.target_lang
+                    );
+                    println!(
+                        "(mode: ultra-lite | inference: {inf_ms} ms | total RAM: {ram:.1} MB)"
+                    );
                 }
                 TranslatorMode::Byok => {
                     let key = ByokSecretStore::get_key(cfg.byok_provider);
@@ -141,7 +155,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let inf_ms = t_inf.elapsed().as_millis();
                     let ram = current_working_set_mb();
                     println!("[{} -> {}] SRC: {text}", cfg.source_lang, cfg.target_lang);
-                    println!("[{} -> {}] OUT: {translated}", cfg.source_lang, cfg.target_lang);
+                    println!(
+                        "[{} -> {}] OUT: {translated}",
+                        cfg.source_lang, cfg.target_lang
+                    );
                     println!(
                         "(mode: {} | inference: {inf_ms} ms | total RAM: {ram:.1} MB)",
                         translator.model_name()
@@ -181,6 +198,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         _ => {
+            if cfg.translator_mode == TranslatorMode::Offline {
+                let supported = is_offline_pair_supported(&cfg.source_lang, &cfg.target_lang);
+                let installed =
+                    is_offline_route_ready(&cfg.model_dir, &cfg.source_lang, &cfg.target_lang);
+                if !supported {
+                    eprintln!(
+                        "Offline translation is unavailable for {} -> {}. No text will be sent online automatically; choose Ultra-Lite or BYOK Ollama in the Control Center.",
+                        cfg.source_lang, cfg.target_lang
+                    );
+                } else if !installed && !cfg.auto_download_model {
+                    eprintln!(
+                        "Offline model for {} -> {} is missing. Download it in the Control Center, explicitly enable auto-download, or choose `--mode ultra-lite`.",
+                        cfg.source_lang, cfg.target_lang
+                    );
+                }
+            }
             run_overlay_app(cfg)?;
             Ok(())
         }

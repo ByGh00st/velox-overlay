@@ -106,10 +106,18 @@ pub fn select_screen_region(monitor_index: u32) -> Result<Option<RectF>, RenderE
         return Ok(None);
     }
 
-    let x0 = START_X.load(Ordering::Acquire).min(CURR_X.load(Ordering::Acquire));
-    let y0 = START_Y.load(Ordering::Acquire).min(CURR_Y.load(Ordering::Acquire));
-    let x1 = START_X.load(Ordering::Acquire).max(CURR_X.load(Ordering::Acquire));
-    let y1 = START_Y.load(Ordering::Acquire).max(CURR_Y.load(Ordering::Acquire));
+    let x0 = START_X
+        .load(Ordering::Acquire)
+        .min(CURR_X.load(Ordering::Acquire));
+    let y0 = START_Y
+        .load(Ordering::Acquire)
+        .min(CURR_Y.load(Ordering::Acquire));
+    let x1 = START_X
+        .load(Ordering::Acquire)
+        .max(CURR_X.load(Ordering::Acquire));
+    let y1 = START_Y
+        .load(Ordering::Acquire)
+        .max(CURR_Y.load(Ordering::Acquire));
 
     let rect = RectF::new(
         x0.max(0) as f32,
@@ -212,10 +220,18 @@ unsafe extern "system" fn selector_wnd_proc(
                 let _ = DeleteObject(HGDIOBJ(bg_brush.0));
 
                 if DRAGGING.load(Ordering::Acquire) {
-                    let x0 = START_X.load(Ordering::Acquire).min(CURR_X.load(Ordering::Acquire));
-                    let y0 = START_Y.load(Ordering::Acquire).min(CURR_Y.load(Ordering::Acquire));
-                    let x1 = START_X.load(Ordering::Acquire).max(CURR_X.load(Ordering::Acquire));
-                    let y1 = START_Y.load(Ordering::Acquire).max(CURR_Y.load(Ordering::Acquire));
+                    let x0 = START_X
+                        .load(Ordering::Acquire)
+                        .min(CURR_X.load(Ordering::Acquire));
+                    let y0 = START_Y
+                        .load(Ordering::Acquire)
+                        .min(CURR_Y.load(Ordering::Acquire));
+                    let x1 = START_X
+                        .load(Ordering::Acquire)
+                        .max(CURR_X.load(Ordering::Acquire));
+                    let y1 = START_Y
+                        .load(Ordering::Acquire)
+                        .max(CURR_Y.load(Ordering::Acquire));
 
                     // Royal blue border (#3B82F6 -> BGR 0x00F6823B) with bright tint fill
                     let pen = CreatePen(PS_SOLID, 3, COLORREF(0x00F6823B));

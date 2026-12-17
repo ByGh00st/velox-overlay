@@ -55,6 +55,7 @@ import type {
 type NavTab = "overview" | "media" | "languages" | "settings";
 type ThemeMode = "light" | "dark";
 type HotkeyField = keyof HotkeyConfig;
+type ReadingProfile = "web" | "manga" | "subtitle" | "audio";
 
 const DEFAULT_HOTKEYS: HotkeyConfig = {
   toggle: "Ctrl+Alt+T",
@@ -85,6 +86,7 @@ const INITIAL_STATUS: EngineStatus = {
   active_engine: "Beklemede",
   offline_model_ready: false,
   offline_pair_supported: true,
+  session_online_fallback: false,
   offline_route_kind: "direct",
   offline_route_label: "Firefox INT8 (en → tr)",
   offline_missing_pairs: [],
@@ -118,6 +120,46 @@ const BYOK_DEFAULTS: Record<ByokProvider, { model: string; endpoint: string }> =
 };
 
 const OLLAMA_PRESETS = ["qwen2.5:3b", "gemma3:4b", "llama3.2:3b", "mistral:7b"] as const;
+
+function readingProfileFor(config: AppConfig): ReadingProfile {
+  if (config.audio_caption_mode) return "audio";
+  if (config.subtitle_mode) return "subtitle";
+  if (config.manga_mode) return "manga";
+  return "web";
+}
+
+function ReadingModeSelector({
+  value,
+  isEn,
+  onChange,
+}: {
+  value: ReadingProfile;
+  isEn: boolean;
+  onChange: (profile: ReadingProfile) => void;
+}) {
+  const profiles: { id: ReadingProfile; en: string; tr: string }[] = [
+    { id: "web", en: "Web & Reading", tr: "Web & Okuma" },
+    { id: "manga", en: "Manga / Comic", tr: "Manga & Çizgi Roman" },
+    { id: "subtitle", en: "Subtitles", tr: "Altyazı" },
+    { id: "audio", en: "Audio Captions", tr: "Sesli Altyazı" },
+  ];
+  return (
+    <div className="quick-mode-pills" role="radiogroup" aria-label={isEn ? "Reading mode" : "Okuma modu"}>
+      {profiles.map((profile) => (
+        <button
+          key={profile.id}
+          type="button"
+          role="radio"
+          aria-checked={value === profile.id}
+          className={`mode-pill ${value === profile.id ? "on" : ""}`}
+          onClick={() => onChange(profile.id)}
+        >
+          <span>{isEn ? profile.en : profile.tr}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
 
 function formatRecordedHotkey(e: KeyboardEvent): string | null {
   const key = e.key;
@@ -163,6 +205,7 @@ export default function App() {
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [installingLang, setInstallingLang] = useState<string | null>(null);
   const [downloadingModel, setDownloadingModel] = useState(false);
+  const [choosingOnlineFallback, setChoosingOnlineFallback] = useState(false);
   const [downloadingPairId, setDownloadingPairId] = useState<string | null>(null);
   const [deletingPairId, setDeletingPairId] = useState<string | null>(null);
   const [offlinePairs, setOfflinePairs] = useState<OfflinePairInfo[]>([]);
@@ -277,6 +320,33 @@ export default function App() {
 
   const uiLang: UiLang = config ? (config.ui_lang === "en" ? "en" : "tr") : localUiLang;
   const isEn = uiLang === "en";
+  const readingProfile = config ? readingProfileFor(config) : "web";
+
+  const selectReadingProfile = useCallback(
+    (profile: ReadingProfile) => {
+      if (!config) return;
+      const shared = { ...config, manga_mode: false, subtitle_mode: false, audio_caption_mode: false };
+      switch (profile) {
+        case "web":
+          void persistConfig({ ...shared, ocr_engine: "win_rt" });
+          break;
+        case "manga":
+          void persistConfig({
+            ...shared,
+            manga_mode: true,
+            ocr_engine: config.ocr_engine === "manga_ocr" ? "manga_ocr" : "paddle_onnx",
+          });
+          break;
+        case "subtitle":
+          void persistConfig({ ...shared, subtitle_mode: true, ocr_engine: "win_rt" });
+          break;
+        case "audio":
+          void persistConfig({ ...shared, audio_caption_mode: true, ocr_engine: "win_rt" });
+          break;
+      }
+    },
+    [config, persistConfig],
+  );
 
   const handleSetUiLang = useCallback(
     (nextLang: UiLang) => {
@@ -436,7 +506,13 @@ export default function App() {
         }
         setDownloadingOcr(false);
       }
-      void persistConfig({ ...config, ocr_engine: engine });
+      void persistConfig({
+        ...config,
+        ocr_engine: engine,
+        manga_mode: engine !== "win_rt",
+        subtitle_mode: false,
+        audio_caption_mode: false,
+      });
     },
     [config, persistConfig, status.manga_ocr_ready, status.paddle_ocr_ready],
   );
@@ -473,6 +549,50 @@ export default function App() {
       setPackProgress(null);
     }
   }, []);
+
+  const handleDownloadOfflineRoute = useCallback(async () => {
+    setDownloadingModel(true);
+    setPackProgress(null);
+    setErrorMsg(null);
+    try {
+      await veloxApi.downloadOfflineModel();
+      const [pairs, st] = await Promise.all([veloxApi.listOfflinePairs(), veloxApi.getStatus()]);
+      setOfflinePairs(pairs);
+      setStatus(st);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingModel(false);
+      setPackProgress(null);
+    }
+  }, []);
+
+  const handleUseOnlineFallbackForSession = useCallback(async () => {
+    setChoosingOnlineFallback(true);
+    setErrorMsg(null);
+    try {
+      setStatus(await veloxApi.useOnlineFallbackForSession());
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setChoosingOnlineFallback(false);
+    }
+  }, []);
+
+  const handleSwitchToUltraLite = useCallback(() => {
+    if (config) void persistConfig({ ...config, translator_mode: "ultra_lite" });
+  }, [config, persistConfig]);
+
+  const handleSwitchToOllama = useCallback(() => {
+    if (!config) return;
+    void persistConfig({
+      ...config,
+      translator_mode: "byok",
+      byok_provider: "ollama",
+      byok_model: BYOK_DEFAULTS.ollama.model,
+      byok_endpoint: BYOK_DEFAULTS.ollama.endpoint,
+    });
+  }, [config, persistConfig]);
 
   const handleDeleteOfflinePair = useCallback(async (pairId: string) => {
     setDeletingPairId(pairId);
@@ -613,6 +733,24 @@ export default function App() {
           : "Canlı Çeviri Aktif";
 
   const visibleError = errorMsg ?? status.last_error;
+  const offlineMissingMb = status.offline_missing_pairs.reduce(
+    (sum, pairId) =>
+      sum + (offlinePairs.find((pair) => pair.pair_id === pairId)?.approx_mb ?? 0),
+    0,
+  );
+  const needsOfflineRouteChoice = Boolean(
+    config?.translator_mode === "offline" &&
+      !status.offline_model_ready &&
+      !status.offline_pair_supported &&
+      !status.session_online_fallback,
+  );
+  const needsOfflineDownloadChoice = Boolean(
+    config?.translator_mode === "offline" &&
+      !status.offline_model_ready &&
+      status.offline_pair_supported &&
+      !status.session_online_fallback &&
+      !config.auto_download_model,
+  );
 
   const missingWinRtOcr = useMemo(() => {
     if (!config || config.ocr_engine !== "win_rt" || config.audio_caption_mode || !catalog) {
@@ -740,6 +878,91 @@ export default function App() {
           </div>
         )}
 
+        {needsOfflineDownloadChoice && (
+          <div className="warn-banner" role="alert">
+            <div className="warn-banner-body">
+              <AlertTriangle size={17} className="warn-banner-icon" />
+              <div>
+                <strong>
+                  {isEn
+                    ? `${config!.source_lang.toUpperCase()} → ${config!.target_lang.toUpperCase()} offline model is missing (${offlineMissingMb > 0 ? `~${offlineMissingMb.toFixed(0)} MB` : "size unavailable"}). Would you like me to download it?`
+                    : `${config!.source_lang.toUpperCase()} → ${config!.target_lang.toUpperCase()} için çevrimdışı model yüklü değil (${offlineMissingMb > 0 ? `~${offlineMissingMb.toFixed(0)} MB` : "boyut bilinmiyor"}). İndirmemi ister misin?`}
+                </strong>
+                {packProgress && (
+                  <div className="warn-banner-sub">
+                    {packProgress.pair_id}: {packProgress.file_name} ({Math.round(packProgress.percent)}%)
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="warn-banner-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={downloadingModel || downloadingPairId !== null}
+                onClick={() => void handleDownloadOfflineRoute()}
+              >
+                <Download size={14} />
+                <span>
+                  {downloadingModel
+                    ? isEn
+                      ? "Downloading..."
+                      : "İndiriliyor..."
+                    : isEn
+                      ? "Download Model"
+                      : "Modeli İndir"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={choosingOnlineFallback}
+                onClick={() => void handleUseOnlineFallbackForSession()}
+              >
+                {choosingOnlineFallback
+                  ? "..."
+                  : isEn
+                    ? "Continue Online"
+                    : "Çevrimiçi Devam Et"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {needsOfflineRouteChoice && (
+          <div className="warn-banner" role="alert">
+            <div className="warn-banner-body">
+              <AlertTriangle size={17} className="warn-banner-icon" />
+              <div>
+                <strong>
+                  {isEn
+                    ? `No offline pack supports ${config!.source_lang.toUpperCase()} → ${config!.target_lang.toUpperCase()}. Choose a translation method.`
+                    : `${config!.source_lang.toUpperCase()} → ${config!.target_lang.toUpperCase()} çifti için çevrimdışı model paketi yok. Bir yöntem seçin.`}
+                </strong>
+              </div>
+            </div>
+            <div className="warn-banner-actions">
+              <button type="button" className="btn-secondary" onClick={handleSwitchToUltraLite}>
+                {isEn ? "Use Ultra-Lite" : "Ultra-Lite Kullan"}
+              </button>
+              <button type="button" className="btn-secondary" onClick={handleSwitchToOllama}>
+                {isEn ? "Use BYOK Ollama" : "BYOK Ollama Kullan"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {config?.translator_mode === "offline" && status.session_online_fallback && (
+          <div className="info-banner" role="status">
+            <Info size={16} />
+            <span>
+              {isEn
+                ? "Ultra-Lite online translation was chosen for this session. Your saved Local-First / Offline preference is unchanged."
+                : "Bu oturum için Ultra-Lite çevrimiçi çeviri seçildi. Kayıtlı Yerel Öncelikli / Çevrimdışı tercihin değişmedi."}
+            </span>
+          </div>
+        )}
+
         {missingWinRtOcr && (
           <div className="warn-banner" role="status">
             <div className="warn-banner-body">
@@ -860,11 +1083,11 @@ export default function App() {
                                 }`
                               : status.offline_pair_supported
                                 ? isEn
-                                  ? `${status.offline_route_label} available to download (Online fallback active until downloaded).`
-                                  : `${status.offline_route_label} indirilebilir (indirilene kadar çevrimiçi yedek kullanılır).`
+                                  ? `${status.offline_route_label} is missing; choose whether to download or go online.`
+                                  : `${status.offline_route_label} eksik; indirme veya çevrimiçi devam seçimini yapın.`
                                 : isEn
-                                  ? "Online fallback active for this language pair."
-                                  : "Bu dil çifti için çevrimiçi yedek aktif."
+                                  ? "No offline route. Choose Ultra-Lite or BYOK Ollama above."
+                                  : "Çevrimdışı rota yok. Yukarıdan Ultra-Lite veya BYOK Ollama seçin."
                             : isEn
                               ? "Pick your languages and press Start."
                               : "Dilleri seçip Başlat'a basın."}
@@ -1019,39 +1242,11 @@ export default function App() {
                     ))}
                   </div>
 
-                  <div className="quick-mode-pills">
-                    <button
-                      type="button"
-                      className={`mode-pill ${config.subtitle_mode ? "on" : ""}`}
-                      onClick={() =>
-                        void persistConfig({ ...config, subtitle_mode: !config.subtitle_mode })
-                      }
-                    >
-                      <Film size={14} />
-                      <span>{isEn ? "Subtitle Mode" : "Altyazı Modu"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`mode-pill ${config.audio_caption_mode ? "on" : ""}`}
-                      onClick={() =>
-                        void persistConfig({
-                          ...config,
-                          audio_caption_mode: !config.audio_caption_mode,
-                        })
-                      }
-                    >
-                      <Headphones size={14} />
-                      <span>{isEn ? "Audio Captions" : "Sesli Altyazı"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`mode-pill ${config.manga_mode ? "on" : ""}`}
-                      onClick={() => void persistConfig({ ...config, manga_mode: !config.manga_mode })}
-                    >
-                      <BookOpen size={14} />
-                      <span>{isEn ? "Manga Bubbles" : "Manga Balonları"}</span>
-                    </button>
-                  </div>
+                  <ReadingModeSelector
+                    value={readingProfile}
+                    isEn={isEn}
+                    onChange={selectReadingProfile}
+                  />
 
                   {config.audio_caption_mode && (
                     <div className="field" style={{ marginTop: 12 }}>
@@ -1198,11 +1393,11 @@ export default function App() {
                               }`
                             : status.offline_pair_supported
                               ? isEn
-                                ? `${status.offline_route_label} • pack available (~34–110 MB)`
-                                : `${status.offline_route_label} • paket indirilebilir (~34–110 MB)`
+                                ? `${status.offline_route_label} • model download requires your choice`
+                                : `${status.offline_route_label} • model indirmek için seçimin gerekir`
                               : isEn
-                                ? "32 INT8 packs + 240 EN-pivot pairs • online fallback"
-                                : "32 INT8 paket + 240 EN köprü çifti • çevrimiçi yedek",
+                                ? "32 packs • 272 supported translation pairs"
+                                : "32 paket • 272 desteklenen çeviri çifti",
                         },
                         {
                           id: "ultra_lite" as TranslatorMode,
@@ -1240,8 +1435,8 @@ export default function App() {
                           {packProgress
                             ? `${packProgress.pair_id}: ${packProgress.file_name} (${Math.round(packProgress.percent)}%)`
                             : isEn
-                              ? `Offline pack available (${status.offline_missing_pairs.join(" + ")}). Online fallback is used until downloaded.`
-                              : `Çevrimdışı paket indirilebilir (${status.offline_missing_pairs.join(" + ")}). İndirilene kadar çevrimiçi yedek kullanılır.`}
+                              ? `Missing offline pack: ${status.offline_missing_pairs.join(" + ")}. Choose Download Model above or enable automatic downloads.`
+                              : `Eksik çevrimdışı paket: ${status.offline_missing_pairs.join(" + ")}. Yukarıdan Modeli İndir'i seç veya otomatik indirmeyi aç.`}
                         </span>
                         <button
                           type="button"
@@ -1287,8 +1482,8 @@ export default function App() {
                       <Info size={16} />
                       <span>
                         {isEn
-                          ? `Online fallback active for ${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()} (outside the 32 direct + 240 EN-pivot offline INT8 pairs).`
-                          : `${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()} çifti çevrimdışı INT8 paketi dışında; otomatik çevrimiçi yedek aktif.`}
+                          ? `No offline route exists for ${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()}. Choose Ultra-Lite or BYOK Ollama in the banner above.`
+                          : `${config.source_lang.toUpperCase()} → ${config.target_lang.toUpperCase()} çifti için çevrimdışı rota yok. Yukarıdaki banttan Ultra-Lite veya BYOK Ollama seç.`}
                       </span>
                     </div>
                   )}
@@ -1536,9 +1731,7 @@ export default function App() {
                       <input
                         type="checkbox"
                         checked={config.subtitle_mode}
-                        onChange={(e) =>
-                          void persistConfig({ ...config, subtitle_mode: e.target.checked })
-                        }
+                        onChange={(e) => selectReadingProfile(e.target.checked ? "subtitle" : "web")}
                       />
                     </label>
 
@@ -1577,9 +1770,7 @@ export default function App() {
                         <input
                           type="checkbox"
                           checked={config.audio_caption_mode}
-                          onChange={(e) =>
-                            void persistConfig({ ...config, audio_caption_mode: e.target.checked })
-                          }
+                          onChange={(e) => selectReadingProfile(e.target.checked ? "audio" : "web")}
                         />
                       </div>
                     </label>
@@ -1670,7 +1861,7 @@ export default function App() {
                       <input
                         type="checkbox"
                         checked={config.manga_mode}
-                        onChange={(e) => void persistConfig({ ...config, manga_mode: e.target.checked })}
+                        onChange={(e) => selectReadingProfile(e.target.checked ? "manga" : "web")}
                       />
                     </label>
                   </div>
@@ -1828,7 +2019,13 @@ export default function App() {
                       <div>
                         <strong>PaddleOCR PP-OCRv5 ({status.paddle_ocr_pack})</strong>
                         <div className="hero-desc">
-                          {isEn ? "Multi-language stylized & game font OCR" : "Çok dilli stilize & oyun fontu OCR paketi"}
+                          {isEn
+                            ? config.paddle_high_accuracy_det
+                              ? "High-accuracy PP-OCRv5 server detector (84 MB) + multi-script recognizer"
+                              : "Official PP-OCRv5 mobile detector (4.6 MB, low RAM, 10× faster) + multi-script recognizer"
+                            : config.paddle_high_accuracy_det
+                              ? "Yüksek doğruluklu PP-OCRv5 sunucu algılayıcı (84 MB) + çok dilli tanıyıcı"
+                              : "Resmi PP-OCRv5 mobil algılayıcı (4.6 MB, düşük RAM, 10× hızlı) + çok dilli tanıyıcı"}
                         </div>
                       </div>
                       {status.paddle_ocr_ready ? (
@@ -1853,6 +2050,34 @@ export default function App() {
                           <span>{downloadingOcr ? "..." : isEn ? "Download" : "İndir"}</span>
                         </button>
                       )}
+                    </div>
+
+                    <div className="lang-table-row">
+                      <div>
+                        <strong>
+                          {isEn
+                            ? "High-Accuracy Detection (PP-OCRv5 Server, 84 MB)"
+                            : "Yüksek Doğruluklu Algılama (PP-OCRv5 Server, 84 MB)"}
+                        </strong>
+                        <div className="hero-desc">
+                          {isEn
+                            ? "Off (Recommended): official 4.6 MB PP-OCRv5 mobile DBNet across all scripts (handwriting, vertical, CJK, Latin, Arabic). On: heavier 84 MB server DBNet."
+                            : "Kapalı (Önerilen): tüm dillerde resmi 4.6 MB PP-OCRv5 mobil DBNet (el yazısı, dikey, CJK, Latin, Arapça). Açık: 84 MB ağır sunucu modeli."}
+                        </div>
+                      </div>
+                      <label className="switch-row" style={{ margin: 0 }}>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(config.paddle_high_accuracy_det)}
+                          onChange={(e) => {
+                            const nextVal = e.target.checked;
+                            void persistConfig({
+                              ...config,
+                              paddle_high_accuracy_det: nextVal,
+                            }).then(() => veloxApi.getStatus().then(setStatus));
+                          }}
+                        />
+                      </label>
                     </div>
 
                     <div className="lang-table-row">
@@ -2169,6 +2394,77 @@ export default function App() {
 
             {tab === "settings" && (
               <div className="stack">
+                <section className="card">
+                  <h2 className="section-title">{isEn ? "Reading Mode" : "Okuma Modu"}</h2>
+                  <p className="hero-desc">
+                    {isEn
+                      ? "Choose a profile; OCR and layout behavior update together. Web & Reading is the default."
+                      : "Bir profil seçin; OCR ve yerleşim ayarları birlikte değişir. Varsayılan profil Web & Okuma'dır."}
+                  </p>
+                  <ReadingModeSelector
+                    value={readingProfile}
+                    isEn={isEn}
+                    onChange={selectReadingProfile}
+                  />
+                </section>
+                <section className="card">
+                  <h2 className="section-title">
+                    {isEn ? "Offline Model Downloads" : "Çevrimdışı Model İndirmeleri"}
+                  </h2>
+                  {config.translator_mode === "offline" ? (
+                    <label className="toggle-row toggle-row--choice">
+                      <input
+                        type="checkbox"
+                        checked={config.auto_download_model}
+                        onChange={(e) =>
+                          void persistConfig({ ...config, auto_download_model: e.target.checked })
+                        }
+                      />
+                      <span className="toggle-copy">
+                        <strong>
+                          {isEn
+                            ? "Automatically download missing offline models"
+                            : "Eksik çevrimdışı modelleri otomatik indir"}
+                        </strong>
+                        <span className="helper-text">
+                          {isEn
+                            ? "When enabled, supported missing packs download when the overlay starts."
+                            : "Açıldığında desteklenen eksik paketler katman başlarken indirilir."}
+                        </span>
+                      </span>
+                    </label>
+                  ) : (
+                    <p className="hero-desc">
+                      {isEn
+                        ? "Select Local-First / Offline mode to configure automatic model downloads."
+                        : "Otomatik model indirme ayarını görmek için Yerel Öncelikli / Çevrimdışı modu seçin."}
+                    </p>
+                  )}
+                </section>
+
+                <section className="card">
+                  <h2 className="section-title">
+                    {isEn ? "Diagnostics" : "Tanılama"}
+                  </h2>
+                  <label className="toggle-row toggle-row--choice">
+                    <input
+                      type="checkbox"
+                      checked={config.diagnostic_logs_enabled}
+                      onChange={(e) =>
+                        void persistConfig({ ...config, diagnostic_logs_enabled: e.target.checked })
+                      }
+                    />
+                    <span className="toggle-copy">
+                      <strong>{isEn ? "Diagnostic Logs" : "Tanılama Logları"}</strong>
+                      <span className="helper-text">
+                        {isEn
+                          ? "Off by default. When enabled, detailed logs are written to %LOCALAPPDATA%\\velox-overlay\\velox.log and rotated when they reach 4 MB (3 backups)."
+                          : "Varsayılan olarak kapalıdır. Açıldığında ayrıntılı kayıtlar %LOCALAPPDATA%\\velox-overlay\\velox.log dosyasına yazılır; 4 MB olunca döndürülür (3 yedek)."}
+                      </span>
+                    </span>
+                  </label>
+                </section>
+
                 <section className="card">
                   <div className="card-header-row">
                     <div>

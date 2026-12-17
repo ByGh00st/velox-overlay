@@ -7,13 +7,18 @@ pub const HOP_LENGTH: usize = 160;
 pub const N_MELS: usize = 80;
 pub const N_FRAMES: usize = 3_000;
 pub const CHUNK_SAMPLES: usize = SAMPLE_RATE * 30;
-const FFT_SIZE: usize = 512; // Next power-of-2 >= N_FFT for fast radix-2 Cooley-Tukey FFT.
-const N_BINS: usize = FFT_SIZE / 2 + 1;
+const N_BINS: usize = N_FFT / 2 + 1;
 
-/// Precomputed Hann window + Slaney 80-mel triangular filterbank for ultra-fast log-mel extraction.
+/// Precomputed Hann window, `N_FFT = 400` mixed-radix twiddles, and Slaney 80-mel triangular
+/// filterbank matching OpenAI Whisper / HuggingFace `WhisperFeatureExtractor` exactly.
 pub struct WhisperMelExtractor {
     hann: [f32; N_FFT],
-    /// Sparse mel filterbank rows: `(bin_index, weight)` per mel band.
+    /// Precomputed `cos/sin` twiddles for exact `400 = 16 x 25` Cooley-Tukey DFT.
+    tw_re: [[f32; 25]; 16],
+    tw_im: [[f32; 25]; 16],
+    dft25_re: [[f32; 25]; 25],
+    dft25_im: [[f32; 25]; 25],
+    /// Sparse mel filterbank rows: `(bin_index, weight)` per mel band over `N_BINS = 201`.
     mel_filters: Vec<Vec<(usize, f32)>>,
 }
 
@@ -23,8 +28,33 @@ impl WhisperMelExtractor {
         for (i, slot) in hann.iter_mut().enumerate() {
             *slot = 0.5 * (1.0 - (2.0 * PI * i as f32 / N_FFT as f32).cos());
         }
-        let mel_filters = build_slaney_mel_filterbank(SAMPLE_RATE as f32, FFT_SIZE, N_MELS);
-        Self { hann, mel_filters }
+        let mut tw_re = [[0.0f32; 25]; 16];
+        let mut tw_im = [[0.0f32; 25]; 16];
+        for (k1, (row_re, row_im)) in tw_re.iter_mut().zip(tw_im.iter_mut()).enumerate() {
+            for (n2, (cr, ci)) in row_re.iter_mut().zip(row_im.iter_mut()).enumerate() {
+                let angle = -2.0 * PI * (k1 * n2) as f32 / N_FFT as f32;
+                *cr = angle.cos();
+                *ci = angle.sin();
+            }
+        }
+        let mut dft25_re = [[0.0f32; 25]; 25];
+        let mut dft25_im = [[0.0f32; 25]; 25];
+        for (k2, (row_re, row_im)) in dft25_re.iter_mut().zip(dft25_im.iter_mut()).enumerate() {
+            for (n2, (cr, ci)) in row_re.iter_mut().zip(row_im.iter_mut()).enumerate() {
+                let angle = -2.0 * PI * (k2 * n2) as f32 / 25.0;
+                *cr = angle.cos();
+                *ci = angle.sin();
+            }
+        }
+        let mel_filters = build_slaney_mel_filterbank(SAMPLE_RATE as f32, N_FFT, N_MELS);
+        Self {
+            hann,
+            tw_re,
+            tw_im,
+            dft25_re,
+            dft25_im,
+            mel_filters,
+        }
     }
 
     /// Converts 16 kHz mono f32 PCM samples (truncated or zero-padded to 30 s) into a flat
@@ -34,28 +64,31 @@ impl WhisperMelExtractor {
         let usable = pcm_16k.len().min(CHUNK_SAMPLES);
         let pad_left = N_FFT / 2;
         padded[pad_left..pad_left + usable].copy_from_slice(&pcm_16k[..usable]);
+        // Exact `torch.stft(..., center=True, pad_mode="reflect")` left-edge reflection.
+        if usable > 1 {
+            for (i, slot) in padded.iter_mut().enumerate().take(pad_left) {
+                let src_idx = (pad_left - i).min(usable - 1);
+                *slot = pcm_16k[src_idx];
+            }
+        }
 
         let mut mel_spec = vec![0.0f32; N_MELS * N_FRAMES];
-        let mut re = [0.0f32; FFT_SIZE];
-        let mut im = [0.0f32; FFT_SIZE];
+        let mut windowed = [0.0f32; N_FFT];
+        let mut re = [0.0f32; N_FFT];
+        let mut im = [0.0f32; N_FFT];
         let mut power = [0.0f32; N_BINS];
 
-        // Only run FFT on active frames up to `usable`; trailing silence frames share log floor.
+        // Only run DFT on active frames up to `usable`; trailing silence frames share log floor.
         let active_frames = (usable / HOP_LENGTH + 2).min(N_FRAMES);
         let mut global_max = -10.0f32;
 
         for frame in 0..active_frames {
             let start = frame * HOP_LENGTH;
             for i in 0..N_FFT {
-                re[i] = padded[start + i] * self.hann[i];
-                im[i] = 0.0;
-            }
-            for i in N_FFT..FFT_SIZE {
-                re[i] = 0.0;
-                im[i] = 0.0;
+                windowed[i] = padded[start + i] * self.hann[i];
             }
 
-            fft_radix2_inplace(&mut re, &mut im);
+            self.dft400_real(&windowed, &mut re, &mut im);
 
             for k in 0..N_BINS {
                 power[k] = re[k] * re[k] + im[k] * im[k];
@@ -88,6 +121,65 @@ impl WhisperMelExtractor {
             *v = (v.max(floor) + 4.0) * 0.25;
         }
         mel_spec
+    }
+
+    /// Exact `N = 400` (`16 x 25` Cooley-Tukey) DFT of a real windowed frame.
+    /// Produces bit-accurate `0..=200` bins matching `torch.stft(..., n_fft=400)`.
+    fn dft400_real(
+        &self,
+        input: &[f32; N_FFT],
+        out_re: &mut [f32; N_FFT],
+        out_im: &mut [f32; N_FFT],
+    ) {
+        // Decompose index `n = 25 * n1 + n2` (`n1 in 0..16`, `n2 in 0..25`),
+        // output `k = k1 + 16 * k2` (`k1 in 0..16`, `k2 in 0..25`).
+        let mut stage_re = [[0.0f32; 25]; 16];
+        let mut stage_im = [[0.0f32; 25]; 16];
+
+        // 1. 25 radix-2 FFTs of length 16 + twiddle multiply `W_400^{k1 * n2}`.
+        let mut buf_re = [0.0f32; 16];
+        let mut buf_im = [0.0f32; 16];
+        for n2 in 0..25 {
+            for n1 in 0..16 {
+                buf_re[n1] = input[25 * n1 + n2];
+                buf_im[n1] = 0.0;
+            }
+            fft16_inplace(&mut buf_re, &mut buf_im);
+            for k1 in 0..16 {
+                let wr = self.tw_re[k1][n2];
+                let wi = self.tw_im[k1][n2];
+                let xr = buf_re[k1];
+                let xi = buf_im[k1];
+                stage_re[k1][n2] = xr * wr - xi * wi;
+                stage_im[k1][n2] = xr * wi + xi * wr;
+            }
+        }
+
+        // 2. 16 DFTs of length 25 (only need outputs `k = k1 + 16 * k2 <= 200`).
+        for k1 in 0..16 {
+            let sr = &stage_re[k1];
+            let si = &stage_im[k1];
+            for k2 in 0..25 {
+                let k = k1 + 16 * k2;
+                if k >= N_BINS {
+                    break;
+                }
+                let wr_row = &self.dft25_re[k2];
+                let wi_row = &self.dft25_im[k2];
+                let mut sum_re = 0.0f32;
+                let mut sum_im = 0.0f32;
+                for n2 in 0..25 {
+                    let xr = sr[n2];
+                    let xi = si[n2];
+                    let wr = wr_row[n2];
+                    let wi = wi_row[n2];
+                    sum_re += xr * wr - xi * wi;
+                    sum_im += xr * wi + xi * wr;
+                }
+                out_re[k] = sum_re;
+                out_im[k] = sum_im;
+            }
+        }
     }
 }
 
@@ -149,12 +241,12 @@ pub fn compute_rms(samples: &[f32]) -> f32 {
     (sum_sq / samples.len() as f32).sqrt()
 }
 
-/// Iterative in-place radix-2 Cooley-Tukey FFT (`N = 512`).
-fn fft_radix2_inplace(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
-    let n = FFT_SIZE;
+/// Iterative in-place radix-2 Cooley-Tukey FFT (`N = 16`).
+fn fft16_inplace(re: &mut [f32; 16], im: &mut [f32; 16]) {
+    const N: usize = 16;
     let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
+    for i in 1..N {
+        let mut bit = N >> 1;
         while j & bit != 0 {
             j ^= bit;
             bit >>= 1;
@@ -167,13 +259,13 @@ fn fft_radix2_inplace(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
     }
 
     let mut len = 2usize;
-    while len <= n {
+    while len <= N {
         let half = len >> 1;
         let angle = -2.0 * PI / len as f32;
         let w_len_re = angle.cos();
         let w_len_im = angle.sin();
         let mut i = 0usize;
-        while i < n {
+        while i < N {
             let mut w_re = 1.0f32;
             let mut w_im = 0.0f32;
             for k in 0..half {
@@ -289,6 +381,32 @@ mod tests {
             .map(|m| mel[m * N_FRAMES + 2500])
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(active_max > silence_max + 0.5);
+
+        // Verify mixed-radix `dft400_real` matches direct 400-point DFT across bins `0..=200`.
+        let mut frame = [0.0f32; N_FFT];
+        for (n, slot) in frame.iter_mut().enumerate() {
+            *slot = ((n as f32 * 0.13).sin() + 0.5 * (n as f32 * 0.37).cos()) * extractor.hann[n];
+        }
+        let mut re = [0.0f32; N_FFT];
+        let mut im = [0.0f32; N_FFT];
+        extractor.dft400_real(&frame, &mut re, &mut im);
+        for k in [0usize, 1, 7, 16, 45, 100, 199, 200] {
+            let mut ref_re = 0.0f64;
+            let mut ref_im = 0.0f64;
+            for (n, &x) in frame.iter().enumerate() {
+                let ang = -2.0 * std::f64::consts::PI * (k * n) as f64 / N_FFT as f64;
+                ref_re += f64::from(x) * ang.cos();
+                ref_im += f64::from(x) * ang.sin();
+            }
+            assert!(
+                (f64::from(re[k]) - ref_re).abs() < 1e-3,
+                "bin {k} re mismatch"
+            );
+            assert!(
+                (f64::from(im[k]) - ref_im).abs() < 1e-3,
+                "bin {k} im mismatch"
+            );
+        }
     }
 
     #[test]

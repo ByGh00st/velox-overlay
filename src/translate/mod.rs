@@ -70,8 +70,24 @@ impl CachedTranslator {
             self.telemetry
                 .last_nmt_ms
                 .store(elapsed_ms, std::sync::atomic::Ordering::Relaxed);
+            if translated.len() != misses.len() {
+                tracing::warn!(
+                    requested = misses.len(),
+                    returned = translated.len(),
+                    "translator batch returned a mismatched result count; retrying missing entries individually"
+                );
+            }
 
-            for ((idx, src), tr) in misses.into_iter().zip(translated) {
+            for (position, (idx, src)) in misses.into_iter().enumerate() {
+                let mut tr = translated.get(position).cloned().unwrap_or_default();
+                if tr.trim().is_empty() {
+                    tracing::debug!(
+                        input_index = idx,
+                        input_chars = src.chars().count(),
+                        "translator batch returned empty text; retrying single input"
+                    );
+                    tr = self.inner.translate_one(&src)?;
+                }
                 self.cache.insert(&src, tr.clone());
                 results[idx] = Some(tr);
             }
@@ -94,5 +110,42 @@ impl CachedTranslator {
     pub fn translate_batch_cached(&self, texts: &[String]) -> Result<Vec<String>, TranslateError> {
         let (results, misses) = self.split_cached(texts);
         self.finish_misses(results, misses)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ShortBatchTranslator;
+
+    impl Translator for ShortBatchTranslator {
+        fn model_name(&self) -> &str {
+            "short-batch-test"
+        }
+
+        fn translate_one(&self, text: &str) -> Result<String, TranslateError> {
+            Ok(format!("single:{text}"))
+        }
+
+        fn translate_batch(&self, texts: &[String]) -> Result<Vec<String>, TranslateError> {
+            Ok(texts
+                .first()
+                .map(|text| vec![format!("batch:{text}")])
+                .unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn cached_translator_retries_missing_batch_slots_instead_of_dropping_paragraphs() {
+        let translator = CachedTranslator::new(
+            Arc::new(ShortBatchTranslator),
+            Arc::new(TranslationCache::new(32)),
+            Arc::new(TelemetryCounters::default()),
+        );
+        let output = translator
+            .translate_batch_cached(&["first paragraph".into(), "second paragraph".into()])
+            .unwrap();
+        assert_eq!(output, ["batch:first paragraph", "single:second paragraph"]);
     }
 }

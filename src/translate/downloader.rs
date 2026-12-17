@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use ureq::ResponseExt;
 
 use crate::error::TranslateError;
 
@@ -12,8 +13,7 @@ const FIREFOX_HF_REPO_BASE: &str =
 const XENOVA_HF_BASE: &str = "https://huggingface.co/Xenova";
 const LEGACY_HF_REPO_BASE: &str =
     "https://huggingface.co/onnx-community/opus-mt-tc-big-en-tr/resolve/main";
-const CHROME_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelFormat {
@@ -936,7 +936,10 @@ pub fn ensure_firefox_pair_model(
                 format!("{FIREFOX_HF_REPO_BASE}/{}/{remote_rel}", spec.pair_id)
             }
             ModelFormat::OpusMtInt8 | ModelFormat::LegacyOpusMtQ4 => {
-                format!("{XENOVA_HF_BASE}/opus-mt-{}/resolve/main/{remote_rel}", spec.pair_id)
+                format!(
+                    "{XENOVA_HF_BASE}/opus-mt-{}/resolve/main/{remote_rel}",
+                    spec.pair_id
+                )
             }
         };
         tracing::info!(
@@ -1058,11 +1061,34 @@ pub(crate) fn download_verified_atomic_with_progress(
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     let config = ureq::Agent::config_builder()
-        .tls_config(tls)
+        .tls_config(tls.clone())
         .timeout_global(Some(std::time::Duration::from_secs(300)))
         .user_agent(CHROME_USER_AGENT)
         .build();
     let agent: ureq::Agent = config.into();
+
+    // When no pinned SHA-256 was provided, probe `HEAD` without following redirects so we
+    // capture HuggingFace's authoritative LFS SHA-256 (`X-Linked-ETag`) BEFORE redirecting
+    // to Xet CDN (`cdn.hf.co/xet-bridge`), whose final `ETag` is a 64-hex BLAKE3 `X-Xet-Hash`
+    // rather than SHA-256.
+    let pre_redirect_sha256 = if pinned_sha256.is_none() {
+        let head_cfg = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .timeout_global(Some(std::time::Duration::from_secs(20)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .user_agent(CHROME_USER_AGENT)
+            .build();
+        let head_agent: ureq::Agent = head_cfg.into();
+        head_agent.head(url).call().ok().and_then(|resp| {
+            resp.headers()
+                .get("x-linked-etag")
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_sha256_etag)
+        })
+    } else {
+        None
+    };
 
     let response = agent
         .get(url)
@@ -1079,13 +1105,21 @@ pub(crate) fn download_verified_atomic_with_progress(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    // Prefer pinned digest; otherwise honor HuggingFace LFS SHA-256 in `X-Linked-Etag` / `ETag`.
-    let header_sha256 = response
-        .headers()
-        .get("x-linked-etag")
-        .or_else(|| response.headers().get("etag"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(extract_sha256_etag);
+    // Prefer pinned digest, then pre-redirect `X-Linked-ETag`, then final `X-Linked-ETag`.
+    // Never treat a bare Xet CDN `ETag` (64-hex BLAKE3 `X-Xet-Hash`) as SHA-256.
+    let header_sha256 = pre_redirect_sha256.or_else(|| {
+        let has_xet = response.headers().contains_key("x-xet-hash")
+            || response.get_uri().to_string().contains("xet-bridge");
+        let h = response.headers().get("x-linked-etag").or_else(|| {
+            if has_xet {
+                None
+            } else {
+                response.headers().get("etag")
+            }
+        });
+        h.and_then(|v| v.to_str().ok())
+            .and_then(extract_sha256_etag)
+    });
     let expected_sha256 = pinned_sha256
         .map(|s| s.to_ascii_lowercase())
         .or(header_sha256);

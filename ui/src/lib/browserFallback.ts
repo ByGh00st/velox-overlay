@@ -45,6 +45,7 @@ function defaultBrowserConfig(): AppConfig {
   return {
     translator_mode: "offline",
     ocr_engine: "win_rt",
+    paddle_high_accuracy_det: false,
     manga_mode: false,
     subtitle_mode: false,
     audio_caption_mode: false,
@@ -88,7 +89,8 @@ function defaultBrowserConfig(): AppConfig {
     model_dir: "%LOCALAPPDATA%/velox-overlay/models/opus-mt-tc-big-en-tr",
     ocr_model_dir: "%LOCALAPPDATA%/velox-overlay/ocr-models",
     audio_model_dir: "%LOCALAPPDATA%/velox-overlay/audio-models",
-    auto_download_model: true,
+    auto_download_model: false,
+    diagnostic_logs_enabled: false,
     preferred_ocr_lang: "en-US",
     block_ttl_ms: 15000,
   };
@@ -98,6 +100,7 @@ const runtimeState = {
   running: false,
   visible: true,
   paused: false,
+  sessionOnlineFallback: false,
   lastNmtMs: 0,
   cacheHits: 0,
   cacheMisses: 0,
@@ -121,6 +124,14 @@ function loadConfig(): AppConfig {
 }
 
 function saveConfigLocal(cfg: AppConfig): AppConfig {
+  const previous = loadConfig();
+  if (
+    cfg.translator_mode !== previous.translator_mode ||
+    cfg.source_lang !== previous.source_lang ||
+    cfg.target_lang !== previous.target_lang
+  ) {
+    runtimeState.sessionOnlineFallback = false;
+  }
   try {
     window.localStorage.setItem(STORAGE_CFG_KEY, JSON.stringify(cfg));
   } catch (err: unknown) {
@@ -219,7 +230,9 @@ function buildStatus(cfg: AppConfig): EngineStatus {
     render_fps: runtimeState.running ? 60 : 0,
     active_ocr_lang: cfg.preferred_ocr_lang || "en-US",
     active_engine: runtimeState.running
-      ? cfg.translator_mode === "ultra_lite"
+      ? runtimeState.sessionOnlineFallback && cfg.translator_mode === "offline"
+        ? `ultra-lite (${cfg.source_lang}->${cfg.target_lang})`
+        : cfg.translator_mode === "ultra_lite"
         ? `ultra-lite (${cfg.source_lang}->${cfg.target_lang})`
         : cfg.translator_mode === "offline"
           ? routeReady
@@ -229,6 +242,7 @@ function buildStatus(cfg: AppConfig): EngineStatus {
       : "Beklemede",
     offline_model_ready: routeReady,
     offline_pair_supported: routeKind !== "unsupported",
+    session_online_fallback: runtimeState.sessionOnlineFallback,
     offline_route_kind: routeKind,
     offline_route_label: routeLabel,
     offline_missing_pairs: missing,
@@ -255,6 +269,11 @@ export const browserFallbackApi = {
   },
   stopOverlay: async (): Promise<EngineStatus> => {
     runtimeState.running = false;
+    runtimeState.sessionOnlineFallback = false;
+    return buildStatus(loadConfig());
+  },
+  useOnlineFallbackForSession: async (): Promise<EngineStatus> => {
+    runtimeState.sessionOnlineFallback = true;
     return buildStatus(loadConfig());
   },
   toggleVisible: async (): Promise<EngineStatus> => {
@@ -282,6 +301,18 @@ export const browserFallbackApi = {
     const src = sourceLang ?? cfg.source_lang;
     const dst = targetLang ?? cfg.target_lang;
     const t0 = performance.now();
+
+    if (cfg.translator_mode === "offline" && !runtimeState.sessionOnlineFallback) {
+      const pairReady = browserOfflinePairs.some(
+        (pair) => pair.pair_id === `${src}-${dst}` && pair.installed,
+      );
+      if (!pairReady) {
+        throw new Error(
+          "Offline model missing. Choose Ultra-Lite or BYOK in the Control Center before using online translation.",
+        );
+      }
+      throw new Error("Browser preview cannot run local ONNX models; use the desktop app.");
+    }
 
     try {
       const url = `/__velox_translate?client=gtx&sl=${encodeURIComponent(src)}&tl=${encodeURIComponent(dst)}&dt=t`;

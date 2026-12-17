@@ -76,6 +76,11 @@ pub struct AppConfig {
     /// Active OCR engine (`win_rt` default or `paddle_onnx` for manga/stylized fonts).
     #[serde(default)]
     pub ocr_engine: OcrEngineMode,
+    /// When `false` (default), PaddleOCR & MangaOCR use fast 2.32 MB `PP-OCRv3_mobile_det`
+    /// across all scripts (~10-15× faster, ~5× lower RAM). When `true`, uses 84 MB
+    /// `PP-OCRv5_server_det` for maximum recall on dense/noisy scans.
+    #[serde(default)]
+    pub paddle_high_accuracy_det: bool,
     /// Enables vertical right-to-left Manga speech-bubble clustering and bubble widening.
     #[serde(default)]
     pub manga_mode: bool,
@@ -168,8 +173,11 @@ pub struct AppConfig {
     /// Directory storing optional local Whisper-Tiny ONNX audio captioning weights.
     #[serde(default = "default_audio_model_dir")]
     pub audio_model_dir: PathBuf,
-    /// Whether to auto-download the EN->TR ONNX model if missing.
+    /// Whether the user has explicitly opted in to automatic offline model downloads.
     pub auto_download_model: bool,
+    /// Write verbose runtime diagnostics to a bounded rotating file when explicitly enabled.
+    #[serde(default)]
+    pub diagnostic_logs_enabled: bool,
     /// Preferred OCR BCP-47 language tag (auto-falls back to profile language if missing).
     pub preferred_ocr_lang: String,
     /// Maximum time-to-live (ms) for an unrefreshed block before expiring.
@@ -187,6 +195,7 @@ impl Default for AppConfig {
         Self {
             translator_mode: TranslatorMode::Offline,
             ocr_engine: OcrEngineMode::WinRt,
+            paddle_high_accuracy_det: false,
             manga_mode: false,
             subtitle_mode: false,
             audio_caption_mode: false,
@@ -221,7 +230,8 @@ impl Default for AppConfig {
             model_dir: base_dir.join("models").join("firefox-en-tr-int8"),
             ocr_model_dir: default_ocr_model_dir(),
             audio_model_dir: default_audio_model_dir(),
-            auto_download_model: true,
+            auto_download_model: false,
+            diagnostic_logs_enabled: false,
             preferred_ocr_lang: "en-US".to_string(),
             block_ttl_ms: 15_000,
         }

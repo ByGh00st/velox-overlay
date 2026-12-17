@@ -70,12 +70,21 @@ pub fn merge_lines_to_blocks_with_colors(
         return Vec::new();
     }
 
+    let mut dropped_empty = 0usize;
+    let mut dropped_icon_noise = 0usize;
+    let mut dropped_invalid_rect = 0usize;
+    let mut language_guard_drops = 0usize;
     let items: Vec<(String, RectF, Option<RgbaColor>, bool)> = lines
         .iter()
         .enumerate()
         .filter_map(|(i, line)| {
             let raw = line.text.trim();
-            if raw.is_empty() || (!has_cjk_chars(raw) && is_isolated_ui_icon_garbage(raw)) {
+            if raw.is_empty() {
+                dropped_empty += 1;
+                return None;
+            }
+            if !has_cjk_chars(raw) && is_isolated_ui_icon_garbage(raw) {
+                dropped_icon_noise += 1;
                 return None;
             }
             let (stripped, had_ui_marker) = strip_ui_icon_prefixes_with_flag(raw);
@@ -83,18 +92,31 @@ pub fn merge_lines_to_blocks_with_colors(
             if trimmed.is_empty()
                 || (!has_cjk_chars(trimmed) && is_isolated_ui_icon_garbage(trimmed))
             {
+                dropped_icon_noise += 1;
                 return None;
             }
             let rect = line.rect.translated(roi_offset_x, roi_offset_y);
             if !rect.is_valid() {
+                dropped_invalid_rect += 1;
                 return None;
             }
             let color = line_colors.and_then(|cs| cs.get(i).copied().flatten());
             Some((trimmed.to_string(), rect, color, had_ui_marker))
         })
         .collect();
+    let accepted_lines = items.len();
 
     if items.is_empty() {
+        tracing::info!(
+            input_lines = lines.len(),
+            accepted_lines = 0,
+            dropped_empty,
+            dropped_icon_noise,
+            dropped_invalid_rect,
+            language_guard_drops,
+            output_blocks = 0,
+            "OCR merger diagnostics"
+        );
         return Vec::new();
     }
 
@@ -124,6 +146,7 @@ pub fn merge_lines_to_blocks_with_colors(
             vertical_items,
             source_lang,
             target_lang,
+            &mut language_guard_drops,
         ));
     }
     if !horizontal_items.is_empty() {
@@ -132,8 +155,21 @@ pub fn merge_lines_to_blocks_with_colors(
             source_lang,
             target_lang,
             manga_mode,
+            &mut language_guard_drops,
         ));
     }
+    tracing::info!(
+        input_lines = lines.len(),
+        accepted_lines,
+        dropped_empty,
+        dropped_icon_noise,
+        dropped_invalid_rect,
+        language_guard_drops,
+        output_blocks = blocks.len(),
+        source_lang,
+        target_lang,
+        "OCR merger diagnostics"
+    );
     blocks
 }
 
@@ -159,6 +195,7 @@ fn merge_vertical_manga_columns(
     mut columns: Vec<(String, RectF)>,
     source_lang: &str,
     target_lang: &str,
+    language_guard_drops: &mut usize,
 ) -> Vec<TextBlock> {
     // Sort right-to-left (highest X first), then top-to-bottom.
     columns.sort_by(|a, b| {
@@ -197,9 +234,8 @@ fn merge_vertical_manga_columns(
             }
 
             // Vertical overlap or top-edge alignment within the same speech bubble.
-            let vert_overlap = (rect.bottom().min(bubble.rect.bottom())
-                - rect.y.max(bubble.rect.y))
-            .max(0.0);
+            let vert_overlap =
+                (rect.bottom().min(bubble.rect.bottom()) - rect.y.max(bubble.rect.y)).max(0.0);
             let min_h = rect.height.min(bubble.rect.height).max(1.0);
             let overlap_ratio = vert_overlap / min_h;
             let top_diff = (rect.y - bubble.rect.y).abs();
@@ -237,6 +273,7 @@ fn merge_vertical_manga_columns(
             // CJK vertical columns join without spaces for accurate Japanese/Chinese NMT.
             let merged: String = b.cols.iter().map(|s| s.trim()).collect();
             if !should_translate_for_target(&merged, source_lang, target_lang) {
+                *language_guard_drops += 1;
                 return None;
             }
             let (source_hash, normalized) = TranslationCache::hash_text(&merged);
@@ -274,12 +311,26 @@ fn merge_horizontal_lines(
     source_lang: &str,
     target_lang: &str,
     manga_mode: bool,
+    language_guard_drops: &mut usize,
 ) -> Vec<TextBlock> {
-    // Sort top-to-bottom, then left-to-right.
+    let is_rtl_source = source_lang.eq_ignore_ascii_case("ar")
+        || sorted.iter().any(|(t, _, _, _)| {
+            t.chars()
+                .any(|c| char_script(c) == Some(ScriptFamily::Arabic))
+        });
+    // Sort top-to-bottom; on same visual row sort right-to-left for Arabic/RTL scripts and
+    // left-to-right for LTR scripts (Latin, Cyrillic, CJK horizontal, Greek, Devanagari).
     sorted.sort_by(|a, b| {
-        a.1.y
-            .total_cmp(&b.1.y)
-            .then_with(|| a.1.x.total_cmp(&b.1.x))
+        let row_tol = a.1.height.min(b.1.height) * 0.45;
+        if (a.1.y - b.1.y).abs() <= row_tol {
+            if is_rtl_source {
+                b.1.x.total_cmp(&a.1.x)
+            } else {
+                a.1.x.total_cmp(&b.1.x)
+            }
+        } else {
+            a.1.y.total_cmp(&b.1.y)
+        }
     });
 
     struct Cluster {
@@ -287,17 +338,14 @@ fn merge_horizontal_lines(
         rect: RectF,
         last_line_rect: RectF,
         height_sum: f32,
-        fg_color: Option<RgbaColor>,
         is_non_prose: bool,
     }
 
     let mut clusters: Vec<Cluster> = Vec::with_capacity(sorted.len());
 
-    for (text, rect, line_color, had_ui_marker) in sorted {
+    for (text, rect, _line_color, had_ui_marker) in sorted {
         let line_is_non_prose = !manga_mode
-            && (had_ui_marker
-                || is_code_or_repo_identifier(&text)
-                || is_card_metadata_row(&text));
+            && (had_ui_marker || is_code_or_repo_identifier(&text) || is_card_metadata_row(&text));
         let mut best_cluster: Option<usize> = None;
         let mut best_score = f32::MAX;
 
@@ -310,9 +358,9 @@ fn merge_horizontal_lines(
             let avg_h = cluster.height_sum / cluster.lines.len() as f32;
             let ref_h = avg_h.max(rect.height).max(8.0);
 
-            // Prevent cross-style over-merging on cards/headings: reject >30% height jumps
-            // against both cluster mean height and immediately preceding line height.
-            let max_h_ratio = if manga_mode { 1.45 } else { 1.30 };
+            // Web prose groups only lines with nearly identical glyph height. Manga bubbles
+            // tolerate larger perspective/lettering differences.
+            let max_h_ratio = if manga_mode { 1.45 } else { 1.18 };
             let h_ratio_avg = (avg_h / rect.height.max(1.0)).max(rect.height / avg_h.max(1.0));
             let prev_h = cluster.last_line_rect.height.max(1.0);
             let h_ratio_prev = (prev_h / rect.height.max(1.0)).max(rect.height / prev_h);
@@ -323,36 +371,29 @@ fn merge_horizontal_lines(
             // Detect ALL-CAPS comic/webtoon speech-bubble lines automatically even when `manga_mode`
             // is off so centered multi-line English manhua/webtoon bubbles stay intact instead of
             // splitting mid-sentence on anti-aliased ink variance, 5-line cap, or 1.25x leading.
-            let is_comic_caps_pair = looks_like_comic_all_caps(&text)
+            let is_comic_caps_pair = manga_mode
+                && looks_like_comic_all_caps(&text)
                 && cluster
                     .lines
                     .last()
                     .is_some_and(|l| looks_like_comic_all_caps(l));
 
-            // Never merge lines with strongly different sampled foreground ink colors (e.g.
-            // blue GitHub link/title vs dark body text vs muted gray metadata), while keeping
-            // anti-aliased ALL-CAPS comic speech-bubble lines together.
-            if !is_comic_caps_pair
-                && let (Some(ca), Some(cb)) = (cluster.fg_color, line_color)
-                && foreground_colors_differ_strongly(ca, cb)
+            let line_cap = if manga_mode || is_comic_caps_pair {
+                8
+            } else {
+                12
+            };
+            let cluster_chars: usize = cluster.lines.iter().map(String::len).sum();
+            if !manga_mode && (cluster.lines.len() >= line_cap || cluster_chars + text.len() > 560)
             {
                 continue;
             }
 
-            let line_cap = if manga_mode || is_comic_caps_pair { 8 } else { 5 };
-            let cluster_chars: usize = cluster.lines.iter().map(String::len).sum();
-            if !manga_mode && (cluster.lines.len() >= line_cap || cluster_chars + text.len() > 560) {
-                continue;
-            }
-
-            // Manga/webtoon English speech bubbles often have generous vertical leading (1.0-1.25x
-            // cap height) and centered wrapping; keep standard UI/web vertical gap tight (0.92x).
+            // Web paragraphs use tight leading; manga bubbles allow generous vertical spacing.
             let max_v_gap = if manga_mode {
                 ref_h * 1.35
-            } else if is_comic_caps_pair {
-                ref_h * 1.25
             } else {
-                ref_h * 0.92
+                ref_h * 0.45
             };
             let v_gap = rect.y - cluster.last_line_rect.bottom();
             if v_gap < -ref_h * 0.4 || v_gap > max_v_gap {
@@ -364,19 +405,18 @@ fn merge_horizontal_lines(
             }
 
             let left_diff = (rect.x - cluster.rect.x).abs();
-            let horiz_overlap = (rect.right().min(cluster.rect.right())
-                - rect.x.max(cluster.rect.x))
-            .max(0.0);
+            let horiz_overlap =
+                (rect.right().min(cluster.rect.right()) - rect.x.max(cluster.rect.x)).max(0.0);
             let min_w = rect.width.min(cluster.rect.width).max(1.0);
             let overlap_ratio = horiz_overlap / min_w;
 
             let left_aligned = left_diff <= ref_h * 2.2;
             let rect_cx = rect.x + rect.width * 0.5;
             let cluster_cx = cluster.rect.x + cluster.rect.width * 0.5;
-            let center_aligned = (rect_cx - cluster_cx).abs() <= ref_h * 3.8 && overlap_ratio >= 0.25;
+            let center_aligned =
+                (rect_cx - cluster_cx).abs() <= ref_h * 3.8 && overlap_ratio >= 0.25;
             let centered_or_overlapping =
-                (overlap_ratio >= 0.35 && left_diff <= cluster.rect.width * 0.55)
-                    || center_aligned;
+                (overlap_ratio >= 0.35 && left_diff <= cluster.rect.width * 0.55) || center_aligned;
 
             if !(left_aligned || centered_or_overlapping) {
                 continue;
@@ -409,7 +449,6 @@ fn merge_horizontal_lines(
                 rect,
                 last_line_rect: rect,
                 height_sum: rect.height,
-                fg_color: line_color,
                 is_non_prose: line_is_non_prose,
             });
         }
@@ -430,8 +469,13 @@ fn merge_horizontal_lines(
             } else {
                 raw_merged
             };
-            let normalized_case = normalize_comic_all_caps(&pre_cleaned);
+            let normalized_case = if manga_mode {
+                normalize_comic_all_caps(&pre_cleaned)
+            } else {
+                pre_cleaned
+            };
             if !should_translate_for_target(&normalized_case, source_lang, target_lang) {
+                *language_guard_drops += 1;
                 return None;
             }
             let cleaned = clean_english_ocr_artifacts(&normalized_case, source_lang, target_lang);
@@ -600,7 +644,11 @@ pub fn should_translate_for_target(text: &str, source_lang: &str, target_lang: &
         return false;
     }
 
-    let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count().max(1);
+    let non_ws = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count()
+        .max(1);
     if (total_letters as f32 / non_ws as f32) < 0.30 {
         return false;
     }
@@ -620,25 +668,6 @@ pub fn should_translate_for_target(text: &str, source_lang: &str, target_lang: &
     }
 
     true
-}
-
-#[inline]
-fn foreground_colors_differ_strongly(a: RgbaColor, b: RgbaColor) -> bool {
-    let l1_rgb = (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs();
-    let chroma_a = a.r.max(a.g).max(a.b) - a.r.min(a.g).min(a.b);
-    let chroma_b = b.r.max(b.g).max(b.b) - b.r.min(b.g).min(b.b);
-    if (chroma_a - chroma_b).abs() >= 0.22 {
-        return true;
-    }
-    // When both lines are neutral grayscale (e.g. anti-aliased dark text on white paper),
-    // require a clear luminance step (`l1_rgb >= 0.66`, ~0.22 per channel) so anti-aliasing
-    // variance never splits a single paragraph or comic bubble while still separating dark body
-    // copy from muted gray metadata.
-    if chroma_a < 0.12 && chroma_b < 0.12 {
-        l1_rgb >= 0.66
-    } else {
-        l1_rgb >= 0.36
-    }
 }
 
 /// Strips leading OCR-misread UI radio/checkbox/bullet icon prefixes (`"O Standard"`, `"C) Large"`,
@@ -704,9 +733,24 @@ pub fn is_isolated_ui_icon_garbage(trimmed: &str) -> bool {
     let mut parts = trimmed.split_whitespace();
     if let (Some(first), Some(second), None) = (parts.next(), parts.next(), parts.next()) {
         let first_is_icon = first.chars().count() <= 2
-            && first
-                .chars()
-                .all(|c| matches!(c, 'O' | 'o' | 'C' | 'c' | 'Y' | 'v' | 'V' | 'ç' | ';' | ')' | '*' | '•' | '☆' | '★'));
+            && first.chars().all(|c| {
+                matches!(
+                    c,
+                    'O' | 'o'
+                        | 'C'
+                        | 'c'
+                        | 'Y'
+                        | 'v'
+                        | 'V'
+                        | 'ç'
+                        | ';'
+                        | ')'
+                        | '*'
+                        | '•'
+                        | '☆'
+                        | '★'
+                )
+            });
         let second_is_metric = second
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | 'k' | 'K' | 'm' | 'M' | '+'));
@@ -756,8 +800,25 @@ pub fn is_code_or_repo_identifier(trimmed: &str) -> bool {
             && !stem.is_empty()
             && matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "cpp" | "hpp" | "c" | "h"
-                    | "json" | "toml" | "yaml" | "yml" | "md" | "hlsl" | "onnx" | "exe" | "dll"
+                "rs" | "ts"
+                    | "tsx"
+                    | "js"
+                    | "jsx"
+                    | "py"
+                    | "go"
+                    | "cpp"
+                    | "hpp"
+                    | "c"
+                    | "h"
+                    | "json"
+                    | "toml"
+                    | "yaml"
+                    | "yml"
+                    | "md"
+                    | "hlsl"
+                    | "onnx"
+                    | "exe"
+                    | "dll"
             )
         {
             return true;
@@ -973,12 +1034,58 @@ mod tests {
             "I am Li Yi! I didn't take 1 item."
         );
         // Already-Turkish ASCII UI labels must NOT be sent to EN->TR translator.
-        assert!(!should_translate_for_target("Anasayfa Kurumsal Mevzuat", "auto", "tr"));
+        assert!(!should_translate_for_target(
+            "Anasayfa Kurumsal Mevzuat",
+            "auto",
+            "tr"
+        ));
         assert!(!should_translate_for_target(
             "Kamuoyu Duyurusu (Veri Ihlali Bildirimi) — Hotels.com L.P.",
             "auto",
             "tr"
         ));
+        assert!(should_translate_for_target(
+            "Eliminated sub-pixel jitter across scrolling browser windows.",
+            "en",
+            "tr"
+        ));
+        assert!(should_translate_for_target(
+            "Added Windows 10 and Windows 11 support for display capture.",
+            "en",
+            "tr"
+        ));
+    }
+
+    #[test]
+    fn web_paragraph_merging_ignores_inline_ink_color_changes_and_keeps_sidebar_items_separate() {
+        let prose = vec![
+            mk_line("Eliminated sub-pixel jitter", 260.0, 120.0, 190.0, 18.0),
+            mk_line(
+                "across scrolling browser windows.",
+                260.0,
+                140.0,
+                230.0,
+                18.0,
+            ),
+        ];
+        let colors = vec![
+            Some(RgbaColor::new(0.08, 0.32, 0.86, 1.0)),
+            Some(RgbaColor::new(0.18, 0.18, 0.18, 1.0)),
+        ];
+        let prose_blocks =
+            merge_lines_to_blocks_with_colors(&prose, Some(&colors), 0.0, 0.0, "en", "tr", false);
+        assert_eq!(prose_blocks.len(), 1);
+        assert_eq!(prose_blocks[0].line_count, 2);
+
+        let sidebar = vec![
+            mk_line("Explore", 40.0, 100.0, 76.0, 18.0),
+            mk_line("History", 40.0, 128.0, 70.0, 18.0),
+            mk_line("My apps", 40.0, 156.0, 78.0, 18.0),
+            mk_line("Gallery", 40.0, 184.0, 68.0, 18.0),
+        ];
+        let sidebar_blocks =
+            merge_lines_to_blocks_with_options(&sidebar, 0.0, 0.0, "en", "tr", false);
+        assert_eq!(sidebar_blocks.len(), sidebar.len());
     }
 
     #[test]
@@ -1001,16 +1108,19 @@ mod tests {
         assert_eq!(normalize_comic_all_caps(normal), normal);
 
         // ALL-CAPS manga bubbles read via Windows `OCR: tr` fallback (`İ`/`ı` glitches + wider
-        // comic leading) must still merge, repair `İ`/`ı`, and normalize to clean sentence case
-        // even when `manga_mode` is off.
+        // comic leading) must still merge, repair `İ`/`ı`, and normalize in Manga mode.
         let lines = vec![
             mk_line("YOUNG MASTER", 560.0, 420.0, 140.0, 20.0),
             mk_line("YUN, WE FOUND IT FIRST,", 510.0, 443.0, 240.0, 20.0),
             mk_line("AND NONE OF US SAW", 530.0, 466.0, 200.0, 20.0),
             mk_line("YOU FİGHT IT.", 565.0, 489.0, 130.0, 20.0),
         ];
-        let blocks = merge_lines_to_blocks_with_options(&lines, 0.0, 0.0, "en", "tr", false);
-        assert_eq!(blocks.len(), 1, "centered comic bubble must merge into 1 block: {blocks:?}");
+        let blocks = merge_lines_to_blocks_with_options(&lines, 0.0, 0.0, "en", "tr", true);
+        assert_eq!(
+            blocks.len(),
+            1,
+            "centered comic bubble must merge into 1 block: {blocks:?}"
+        );
         assert_eq!(
             blocks[0].source_text,
             "Young master yun, we found it first, and none of us saw you fight it."
@@ -1052,7 +1162,7 @@ mod tests {
             0.0,
             "en",
             "tr",
-            false,
+            true,
         );
         assert_eq!(
             merged_bubbles.len(),
@@ -1084,7 +1194,13 @@ mod tests {
                 460.0,
                 14.0,
             ),
-            mk_line("running fast locally on consumer CPUs.", 100.0, 144.0, 320.0, 14.0),
+            mk_line(
+                "running fast locally on consumer CPUs.",
+                100.0,
+                144.0,
+                320.0,
+                14.0,
+            ),
             mk_line("O Python 12,345 1,234", 100.0, 162.0, 220.0, 12.0),
             mk_line("ç;", 50.0, 100.0, 14.0, 14.0),
             mk_line("Y 1,234", 350.0, 162.0, 60.0, 12.0),
@@ -1102,15 +1218,8 @@ mod tests {
             None,
         ];
 
-        let blocks = merge_lines_to_blocks_with_colors(
-            &lines,
-            Some(&colors),
-            0.0,
-            0.0,
-            "en",
-            "tr",
-            false,
-        );
+        let blocks =
+            merge_lines_to_blocks_with_colors(&lines, Some(&colors), 0.0, 0.0, "en", "tr", false);
         // Repo slug `openai / whisper-tiny`, `ç;`, and `Y 1,234` are filtered out;
         // body prose stays cleanly separate from metadata and radio labels have icon prefixes stripped.
         assert!(
@@ -1119,7 +1228,9 @@ mod tests {
             "expected merged 2-line body prose without swallowing title or metadata; got: {blocks:?}"
         );
         assert!(
-            !blocks.iter().any(|b| b.source_text.contains("whisper-tiny")),
+            !blocks
+                .iter()
+                .any(|b| b.source_text.contains("whisper-tiny")),
             "repo slug must stay untranslated; got: {blocks:?}"
         );
         assert!(
@@ -1133,6 +1244,36 @@ mod tests {
         assert!(
             blocks.iter().any(|b| b.source_text == "Large"),
             "leading radio icon `C) ` must be stripped cleanly; got: {blocks:?}"
+        );
+    }
+
+    #[test]
+    fn sorts_arabic_rtl_same_row_segments_right_to_left() {
+        let lines = vec![
+            OcrLine {
+                text: "العالم".to_string(),
+                rect: RectF::new(100.0, 40.0, 70.0, 22.0),
+                words: Vec::new(),
+            },
+            OcrLine {
+                text: "مرحبا".to_string(),
+                rect: RectF::new(190.0, 41.0, 70.0, 22.0),
+                words: Vec::new(),
+            },
+        ];
+        let blocks = merge_lines_to_blocks_with_colors(&lines, None, 0.0, 0.0, "ar", "en", false);
+        assert!(!blocks.is_empty());
+        // Rightmost Arabic token (`مرحبا` at x=190) must precede leftmost (`العالم` at x=100).
+        let joined: String = blocks
+            .iter()
+            .map(|b| b.source_text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let p1 = joined.find("مرحبا").expect("missing first RTL word");
+        let p2 = joined.find("العالم").expect("missing second RTL word");
+        assert!(
+            p1 < p2,
+            "expected RTL order مرحبا before العالم, got: {joined:?}"
         );
     }
 }

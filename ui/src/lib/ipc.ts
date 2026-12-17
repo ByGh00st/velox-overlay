@@ -47,6 +47,10 @@ export const veloxApi = {
     isTauriRuntime() ? call<EngineStatus>("start_overlay") : browserFallbackApi.startOverlay(),
   stopOverlay: (): Promise<EngineStatus> =>
     isTauriRuntime() ? call<EngineStatus>("stop_overlay") : browserFallbackApi.stopOverlay(),
+  useOnlineFallbackForSession: (): Promise<EngineStatus> =>
+    isTauriRuntime()
+      ? call<EngineStatus>("use_online_fallback_for_session")
+      : browserFallbackApi.useOnlineFallbackForSession(),
   toggleVisible: (): Promise<EngineStatus> =>
     isTauriRuntime() ? call<EngineStatus>("toggle_visible") : browserFallbackApi.toggleVisible(),
   togglePaused: (): Promise<EngineStatus> =>

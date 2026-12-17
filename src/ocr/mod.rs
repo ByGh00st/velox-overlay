@@ -3,6 +3,8 @@ pub mod merger;
 pub mod onnx_ocr;
 pub mod winrt;
 
+use std::time::Duration;
+
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 
 use crate::error::OcrError;
@@ -43,5 +45,11 @@ pub trait OcrBackend: Send + Sync {
         _is_targeted_roi: bool,
     ) -> Result<Vec<OcrLine>, OcrError> {
         self.recognize_bgra(width, height, bgra_pixels)
+    }
+
+    /// Optional idle session eviction for local ONNX OCR engines (PaddleOCR / MangaOCR)
+    /// to reclaim working-set RAM during long reading pauses.
+    fn maybe_unload_if_idle(&self, _idle_limit: Duration) -> bool {
+        false
     }
 }

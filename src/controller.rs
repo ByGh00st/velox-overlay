@@ -20,8 +20,10 @@ use crate::error::AppError;
 use crate::hardware::{HardwareProfile, apply_hardware_profile, detect_hardware_profile};
 use crate::lang::is_offline_pair_supported;
 use crate::ocr::OcrBackend;
-use crate::ocr::manga_ocr::{MangaOcrPaths, ensure_manga_ocr_model};
-use crate::ocr::onnx_ocr::{PaddlePackPaths, ensure_paddle_ocr_pack, paddle_pack_for_lang};
+use crate::ocr::manga_ocr::{MangaOcrPaths, ensure_manga_ocr_model_with_det};
+use crate::ocr::onnx_ocr::{
+    PaddlePackPaths, ensure_paddle_ocr_pack_with_det, paddle_pack_for_lang,
+};
 use crate::ocr::winrt::WinRtOcrBackend;
 use crate::overlay::region_selector::select_screen_region;
 use crate::translate::Translator;
@@ -54,6 +56,7 @@ pub struct EngineStatusDto {
     pub active_engine: String,
     pub offline_model_ready: bool,
     pub offline_pair_supported: bool,
+    pub session_online_fallback: bool,
     pub offline_route_kind: String,
     pub offline_route_label: String,
     pub offline_missing_pairs: Vec<String>,
@@ -92,6 +95,7 @@ pub struct OverlayController {
     active_ocr_lang: Arc<RwLock<String>>,
     active_engine: Arc<RwLock<String>>,
     last_error: Arc<RwLock<Option<String>>>,
+    session_online_fallback: AtomicBool,
     engine_thread: Mutex<Option<JoinHandle<()>>>,
     model_download_lock: Mutex<()>,
     /// Bounded preview cache holding at most 1 active route (max 1 pair for Direct, 2 for Pivot).
@@ -127,6 +131,7 @@ impl OverlayController {
             active_ocr_lang: Arc::new(RwLock::new(initial_ocr)),
             active_engine: Arc::new(RwLock::new("Beklemede".to_string())),
             last_error: Arc::new(RwLock::new(None)),
+            session_online_fallback: AtomicBool::new(false),
             engine_thread: Mutex::new(None),
             model_download_lock: Mutex::new(()),
             preview_offline_cache: Mutex::new(None),
@@ -144,7 +149,8 @@ impl OverlayController {
     }
 
     pub fn update_config(&self, mut next: AppConfig) -> Result<AppConfig, AppError> {
-        let previous_monitor = self.config.read().monitor_index;
+        let previous = self.config.read().clone();
+        let previous_monitor = previous.monitor_index;
         let was_running = self.running.load(Ordering::Acquire);
         let was_visible = self.visible.load(Ordering::Acquire);
         let was_paused = self.paused.load(Ordering::Acquire);
@@ -154,6 +160,12 @@ impl OverlayController {
             next.capture_region = None;
         }
         next.sanitize();
+        if next.translator_mode != previous.translator_mode
+            || next.source_lang != previous.source_lang
+            || next.target_lang != previous.target_lang
+        {
+            self.session_online_fallback.store(false, Ordering::Release);
+        }
         next.save()?;
         *self.active_region.write() = next.capture_region.map(CaptureRegion::to_rect_f);
         self.subtitle_mode
@@ -166,7 +178,7 @@ impl OverlayController {
         }
 
         if was_running {
-            self.stop();
+            self.stop_engine();
             self.start_with_state(was_visible, was_paused)?;
         }
         Ok(next)
@@ -192,7 +204,12 @@ impl OverlayController {
             prev_preview.unload_now();
         }
 
-        let cfg = self.config.read().clone();
+        let mut cfg = self.config.read().clone();
+        if self.session_online_fallback.load(Ordering::Acquire)
+            && cfg.translator_mode == TranslatorMode::Offline
+        {
+            cfg.translator_mode = TranslatorMode::UltraLite;
+        }
         self.running.store(true, Ordering::Release);
         self.visible.store(visible, Ordering::Release);
         self.paused.store(paused, Ordering::Release);
@@ -254,12 +271,30 @@ impl OverlayController {
     }
 
     pub fn stop(&self) {
+        self.session_online_fallback.store(false, Ordering::Release);
+        self.stop_engine();
+    }
+
+    fn stop_engine(&self) {
         self.running.store(false, Ordering::Release);
         if let Some(handle) = self.engine_thread.lock().take() {
             let _ = handle.join();
         }
         *self.active_engine.write() = "Beklemede".to_string();
         self.telemetry.active_blocks.store(0, Ordering::Relaxed);
+    }
+
+    /// Applies the user's explicit one-session choice to use Ultra-Lite while preserving the
+    /// saved Offline preference. The override remains until Stop or a route/mode change.
+    pub fn use_online_fallback_for_session(&self) -> Result<(), AppError> {
+        self.session_online_fallback.store(true, Ordering::Release);
+        if self.running.load(Ordering::Acquire) {
+            let visible = self.visible.load(Ordering::Acquire);
+            let paused = self.paused.load(Ordering::Acquire);
+            self.stop_engine();
+            self.start_with_state(visible, paused)?;
+        }
+        Ok(())
     }
 
     pub fn toggle_visible(&self) -> bool {
@@ -300,7 +335,11 @@ impl OverlayController {
                     Some(ModelFormat::OpusMtInt8) => "Opus-MT INT8",
                     _ => "Firefox INT8",
                 };
-                ("direct".to_string(), format!("{prefix} ({s} → {d})"), missing)
+                (
+                    "direct".to_string(),
+                    format!("{prefix} ({s} → {d})"),
+                    missing,
+                )
             }
             OfflineRoute::Pivot { hop1, hop2 } => {
                 let s = hop1.split('-').next().unwrap_or(&cfg.source_lang);
@@ -312,11 +351,10 @@ impl OverlayController {
                 if !is_firefox_pair_installed(&root, hop2) {
                     missing.push(hop2.clone());
                 }
-                let both_firefox = find_firefox_pair(hop1).is_some_and(|p| {
-                    p.format == ModelFormat::FirefoxBergamotInt8
-                }) && find_firefox_pair(hop2).is_some_and(|p| {
-                    p.format == ModelFormat::FirefoxBergamotInt8
-                });
+                let both_firefox = find_firefox_pair(hop1)
+                    .is_some_and(|p| p.format == ModelFormat::FirefoxBergamotInt8)
+                    && find_firefox_pair(hop2)
+                        .is_some_and(|p| p.format == ModelFormat::FirefoxBergamotInt8);
                 let prefix = if both_firefox {
                     "Firefox INT8 Pivot"
                 } else {
@@ -335,8 +373,15 @@ impl OverlayController {
             ),
         };
         let paddle_pack = paddle_pack_for_lang(&cfg.source_lang);
-        let paddle_ready = PaddlePackPaths::for_pack(&cfg.ocr_model_dir, paddle_pack).is_ready();
-        let manga_ready = MangaOcrPaths::from_dir(&cfg.ocr_model_dir).is_ready();
+        let paddle_ready = PaddlePackPaths::for_pack_with_det(
+            &cfg.ocr_model_dir,
+            paddle_pack,
+            cfg.paddle_high_accuracy_det,
+        )
+        .is_ready();
+        let manga_ready =
+            MangaOcrPaths::from_dir_with_det(&cfg.ocr_model_dir, cfg.paddle_high_accuracy_det)
+                .is_ready();
         let whisper_ready = WhisperModelPaths::from_dir(&cfg.audio_model_dir).is_ready();
         let autostart = is_autostart_enabled();
         let active_region = self.active_region.read().map(CaptureRegion::from_rect_f);
@@ -360,6 +405,7 @@ impl OverlayController {
             active_engine: self.active_engine.read().clone(),
             offline_model_ready: offline_ready,
             offline_pair_supported: offline_pair,
+            session_online_fallback: self.session_online_fallback.load(Ordering::Acquire),
             offline_route_kind,
             offline_route_label,
             offline_missing_pairs,
@@ -389,15 +435,28 @@ impl OverlayController {
             TranslatorMode::Offline => {
                 let route = resolve_offline_route(src, dst);
                 let ready = is_offline_route_ready(&cfg.model_dir, src, dst);
-                if !route.is_supported() || !ready {
-                    let lite = UltraLiteTranslator::new(src, dst);
-                    let out = lite.translate_one(text)?;
-                    let suffix = if route.is_supported() {
-                        "offline pack available"
-                    } else {
-                        "online fallback"
-                    };
-                    (out, format!("{} ({suffix})", lite.model_name()))
+                if !route.is_supported() {
+                    return Err(AppError::Config(format!(
+                        "No offline pack supports {src} -> {dst}. Choose Ultra-Lite or BYOK Ollama first."
+                    )));
+                }
+                if !ready && !cfg.auto_download_model {
+                    return Err(AppError::Config(format!(
+                        "Offline pack for {src} -> {dst} is missing. Download it or enable automatic offline downloads first."
+                    )));
+                }
+                if !ready && cfg.auto_download_model {
+                    let loaded = Arc::new(MultiPairOfflineTranslator::load_for_pair(
+                        &cfg.model_dir,
+                        src,
+                        dst,
+                        true,
+                        cfg.nmt_intra_threads,
+                        cfg.max_decode_tokens,
+                    )?);
+                    let out = loaded.translate_one(text)?;
+                    let label = loaded.model_name().to_string();
+                    (out, label)
                 } else {
                     let cache_key = format!(
                         "{}->{}:{}",
@@ -419,7 +478,7 @@ impl OverlayController {
                                 &cfg.model_dir,
                                 src,
                                 dst,
-                                false,
+                                cfg.auto_download_model,
                                 cfg.nmt_intra_threads,
                                 cfg.max_decode_tokens,
                             )?);
@@ -488,7 +547,8 @@ impl OverlayController {
             && cfg.translator_mode == TranslatorMode::Offline
             && is_offline_route_ready(&cfg.model_dir, &cfg.source_lang, &cfg.target_lang)
         {
-            self.stop();
+            self.session_online_fallback.store(false, Ordering::Release);
+            self.stop_engine();
             let _ = self.start_with_state(was_visible, was_paused);
         }
         list_firefox_pair_statuses(&cfg.model_dir)
@@ -510,8 +570,10 @@ impl OverlayController {
             .map(ToString::to_string)
             .collect();
         if required.is_empty() {
-            ensure_en_tr_model(&cfg.model_dir, true)?;
-            return Ok(vec!["en-tr".to_string()]);
+            return Err(AppError::Config(format!(
+                "no offline translation route is available for {} -> {}",
+                cfg.source_lang, cfg.target_lang
+            )));
         }
         for pair_id in &required {
             ensure_firefox_pair_model(&cfg.model_dir, pair_id, true, on_progress)?;
@@ -522,9 +584,12 @@ impl OverlayController {
         let was_running = self.running.load(Ordering::Acquire);
         let was_visible = self.visible.load(Ordering::Acquire);
         let was_paused = self.paused.load(Ordering::Acquire);
-        if was_running && cfg.translator_mode == TranslatorMode::Offline {
-            self.stop();
-            let _ = self.start_with_state(was_visible, was_paused);
+        if cfg.translator_mode == TranslatorMode::Offline {
+            self.session_online_fallback.store(false, Ordering::Release);
+            if was_running {
+                self.stop_engine();
+            }
+            self.start_with_state(was_visible, was_paused)?;
         }
         Ok(required)
     }
@@ -546,7 +611,7 @@ impl OverlayController {
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(pair_id));
         if active_uses_pair {
-            self.stop();
+            self.stop_engine();
         }
         let deleted = delete_firefox_pair_model(&cfg.model_dir, pair_id)?;
         if active_uses_pair {
@@ -563,7 +628,12 @@ impl OverlayController {
     pub fn download_paddle_ocr_pack(&self) -> Result<String, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
-        let paths = ensure_paddle_ocr_pack(&cfg.ocr_model_dir, &cfg.source_lang, true)?;
+        let paths = ensure_paddle_ocr_pack_with_det(
+            &cfg.ocr_model_dir,
+            &cfg.source_lang,
+            true,
+            cfg.paddle_high_accuracy_det,
+        )?;
         Ok(paths.pack_name)
     }
 
@@ -572,7 +642,12 @@ impl OverlayController {
     pub fn install_language_pack(&self, lang_code: &str) -> Result<String, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
-        let paths = ensure_paddle_ocr_pack(&cfg.ocr_model_dir, lang_code, true)?;
+        let paths = ensure_paddle_ocr_pack_with_det(
+            &cfg.ocr_model_dir,
+            lang_code,
+            true,
+            cfg.paddle_high_accuracy_det,
+        )?;
         if lang_code.eq_ignore_ascii_case("en") || lang_code.eq_ignore_ascii_case("tr") {
             let _ = ensure_en_tr_model(&cfg.model_dir, true)?;
         }
@@ -584,7 +659,12 @@ impl OverlayController {
     pub fn setup_local_english_to_turkish(&self) -> Result<EngineStatusDto, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let mut cfg = self.config.read().clone();
-        ensure_paddle_ocr_pack(&cfg.ocr_model_dir, "en", true)?;
+        ensure_paddle_ocr_pack_with_det(
+            &cfg.ocr_model_dir,
+            "en",
+            true,
+            cfg.paddle_high_accuracy_det,
+        )?;
         ensure_en_tr_model(&cfg.model_dir, true)?;
 
         configure_local_english_to_turkish(&mut cfg);
@@ -596,7 +676,11 @@ impl OverlayController {
     pub fn download_manga_ocr_model(&self) -> Result<String, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
-        let paths = ensure_manga_ocr_model(&cfg.ocr_model_dir, true)?;
+        let paths = ensure_manga_ocr_model_with_det(
+            &cfg.ocr_model_dir,
+            true,
+            cfg.paddle_high_accuracy_det,
+        )?;
         Ok(paths.encoder_onnx.display().to_string())
     }
 
@@ -619,7 +703,7 @@ impl OverlayController {
         let was_paused = self.paused.load(Ordering::Acquire);
         let active_audio = was_running && self.audio_caption_mode.load(Ordering::Acquire);
         if active_audio {
-            self.stop();
+            self.stop_engine();
         }
         let deleted = delete_whisper_model(&cfg.audio_model_dir)?;
         if active_audio {

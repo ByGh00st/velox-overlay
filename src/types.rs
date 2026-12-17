@@ -376,7 +376,9 @@ mod tests {
         assert!(offscreen.clamp_to_bounds(1920.0, 1080.0).is_none());
 
         let partial = RectF::new(1870.0, 10.0, 100.0, 20.0);
-        let clamped = partial.clamp_to_bounds(1920.0, 1080.0).expect("partial visible");
+        let clamped = partial
+            .clamp_to_bounds(1920.0, 1080.0)
+            .expect("partial visible");
         assert!((clamped.width - 50.0).abs() < 1e-4);
     }
 

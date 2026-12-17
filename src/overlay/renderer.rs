@@ -9,12 +9,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DeviceContext,
+    ID2D1Factory1, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
@@ -26,10 +26,10 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-    IDWriteTextLayout,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -192,7 +192,15 @@ impl DirectCompositionRenderer {
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
         // SAFETY: Creates DXGI factory and premultiplied-alpha composition swap chain
         // mounted under a 2-visual DirectComposition tree (`root[static clip] -> scroll[offset]`).
-        let (dxgi_factory, swap_chain, dcomp_device, dcomp_target, dcomp_root_visual, dcomp_clip, dcomp_visual) = unsafe {
+        let (
+            dxgi_factory,
+            swap_chain,
+            dcomp_device,
+            dcomp_target,
+            dcomp_root_visual,
+            dcomp_clip,
+            dcomp_visual,
+        ) = unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width.max(1),
@@ -210,7 +218,8 @@ impl DirectCompositionRenderer {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: DXGI_SWAP_CHAIN_FLAG(0).0 as u32,
             };
-            let swap_chain = factory.CreateSwapChainForComposition(&dxgi_device, &swap_desc, None)?;
+            let swap_chain =
+                factory.CreateSwapChainForComposition(&dxgi_device, &swap_desc, None)?;
 
             let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
             let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
@@ -399,18 +408,16 @@ impl DirectCompositionRenderer {
             // DirectComposition swap chains are always composited tear-free by DWM;
             // `Present(0, 0)` avoids extra VSync queue latency across 60-240+ Hz monitors.
             let present_hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
-            if present_hr != DXGI_STATUS_OCCLUDED
-                && present_hr != DXGI_ERROR_WAS_STILL_DRAWING
-            {
+            if present_hr != DXGI_STATUS_OCCLUDED && present_hr != DXGI_ERROR_WAS_STILL_DRAWING {
                 present_hr.ok()?;
             }
             // Atomically set integer-snapped hardware scroll offset in the same Commit() as the
             // fresh frame so DirectWrite glyphs stay razor-sharp with zero half-pixel shimmer.
             let sx = offset_x.round();
             let sy = offset_y.round();
-            let _ = self.dcomp_visual.SetOffsetX2(sx);
-            let _ = self.dcomp_visual.SetOffsetY2(sy);
-            let _ = self.dcomp_device.Commit();
+            self.dcomp_visual.SetOffsetX2(sx)?;
+            self.dcomp_visual.SetOffsetY2(sy)?;
+            self.dcomp_device.Commit()?;
             *self.last_offset_px.borrow_mut() = (sx as i32, sy as i32);
         }
         Ok(())
@@ -454,10 +461,89 @@ impl DirectCompositionRenderer {
             return;
         }
 
+        // Dedicated centered cinema-subtitle pill for Live Local Audio Captions (`id >= 900_000`)
+        // so spoken subtitles sit snugly centered at the bottom instead of top-left in a wide box.
+        if block.id >= 900_000 {
+            let max_text_w = (block.rect.width - 40.0).max(240.0);
+            let max_text_h = (block.rect.height.max(88.0) - 16.0).max(48.0);
+            let mut chosen_layout = None;
+            for sz in [24.0f32, 21.0, 18.0, 15.5] {
+                if let Ok(lay) = self.create_text_layout(
+                    &block.translated_text,
+                    max_text_w,
+                    max_text_h,
+                    sz,
+                    true,
+                    false,
+                ) {
+                    let (_, mh) = measure_layout_extents(&lay);
+                    chosen_layout = Some(lay);
+                    if mh <= max_text_h {
+                        break;
+                    }
+                }
+            }
+            if let Some(layout) = chosen_layout {
+                let (mw, mh) = measure_layout_extents(&layout);
+                let pad_x = 22.0f32;
+                let pad_y = 10.0f32;
+                let pill_w = (mw + pad_x * 2.0).clamp(180.0, block.rect.width);
+                let pill_h = (mh + pad_y * 2.0).clamp(40.0, max_text_h + pad_y * 2.0);
+                let cx = block.rect.x + block.rect.width * 0.5;
+                let left = (cx - pill_w * 0.5)
+                    .clamp(8.0, (screen_w - pill_w - 8.0).max(8.0))
+                    .round();
+                let bottom = (block.rect.y + block.rect.height)
+                    .min(screen_h - 16.0)
+                    .round();
+                let top = (bottom - pill_h).max(8.0).round();
+                let bg_rect = D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + pill_w.round(),
+                    bottom: top + pill_h.round(),
+                };
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: bg_rect,
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                };
+                let bg = to_d2d_color(RgbaColor::new(0.05, 0.06, 0.09, 0.88), 1.0);
+                let fg = to_d2d_color(block.fg_color, 1.0);
+                // SAFETY: Caller guarantees active `BeginDraw` / `EndDraw` block on UI thread.
+                unsafe {
+                    self.brush.SetColor(&bg);
+                    self.d2d_ctx.FillRoundedRectangle(&rounded, &self.brush);
+                    self.brush.SetColor(&D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.14,
+                    });
+                    self.d2d_ctx
+                        .DrawRoundedRectangle(&rounded, &self.brush, 1.0, None);
+                    self.brush.SetColor(&fg);
+                    // Re-center `layout` (whose maxWidth is `max_text_w`) horizontally inside `pill_w`.
+                    let text_origin_x = left + (pill_w - max_text_w) * 0.5;
+                    let text_origin_y = top + (pill_h - max_text_h) * 0.5;
+                    self.d2d_ctx.DrawTextLayout(
+                        Vector2 {
+                            x: text_origin_x,
+                            y: text_origin_y,
+                        },
+                        &layout,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            }
+            return;
+        }
+
         let age_ms = now_ms.saturating_sub(block.created_at_ms);
         let fade = (0.65 + 0.35 * (age_ms as f32 / self.fade_in_ms as f32)).clamp(0.65, 1.0);
 
-        let Ok((fitted_rect, layout)) = self.get_or_fit_cached_layout(
+        let (fitted_rect, layout) = match self.get_or_fit_cached_layout(
             &block.translated_text,
             block.rect,
             block.avg_line_height,
@@ -465,8 +551,19 @@ impl DirectCompositionRenderer {
             screen_h,
             max_right,
             max_bottom,
-        ) else {
-            return;
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(
+                    block_id = block.id,
+                    text_len = block.translated_text.len(),
+                    width = block.rect.width,
+                    height = block.rect.height,
+                    %error,
+                    "overlay block text layout failed"
+                );
+                return;
+            }
         };
 
         let bg_rect = D2D_RECT_F {
@@ -550,7 +647,9 @@ impl DirectCompositionRenderer {
             });
             self.d2d_ctx.FillRoundedRectangle(&rounded, &self.brush);
 
-            if let Ok(layout) = self.create_text_layout(label, pill_w - 12.0, pill_h, 12.0, true, false) {
+            if let Ok(layout) =
+                self.create_text_layout(label, pill_w - 12.0, pill_h, 12.0, true, false)
+            {
                 self.brush.SetColor(&D2D1_COLOR_F {
                     r: 0.98,
                     g: 0.78,
@@ -607,8 +706,12 @@ impl DirectCompositionRenderer {
             } else {
                 expand_rect_anchored_clamped(
                     base_box,
-                    cached.box_width.min((max_right - base_box.x).max(base_box.width)),
-                    cached.box_height.min((max_bottom - base_box.y).max(base_box.height)),
+                    cached
+                        .box_width
+                        .min((max_right - base_box.x).max(base_box.width)),
+                    cached
+                        .box_height
+                        .min((max_bottom - base_box.y).max(base_box.height)),
                     screen_w,
                     screen_h,
                 )
@@ -682,8 +785,12 @@ impl DirectCompositionRenderer {
         let is_multiline = raw_rect.height > avg_line_height * 1.55;
         // Match the browser/app's native glyph height (`0.90 * ocr_line_height`), shrinking down to
         // `effective_min` inside the exact original rect BEFORE ever expanding box dimensions.
-        let effective_min = (avg_line_height * 0.68).clamp(7.0, self.min_font_size);
-        let initial_size = (avg_line_height * 0.90).clamp(effective_min, self.max_font_size);
+        let font_cap = source_font_size_cap(avg_line_height, self.max_font_size);
+        let effective_min = (avg_line_height * 0.68)
+            .max(1.0)
+            .min(self.min_font_size)
+            .min(font_cap);
+        let initial_size = (avg_line_height * 0.90).max(effective_min).min(font_cap);
 
         let (font_size, layout) = self.fit_text_layout_with_min(
             text,
@@ -705,27 +812,24 @@ impl DirectCompositionRenderer {
             let max_avail_w = (max_right - base_box.x)
                 .min(screen_w - base_box.x - 4.0)
                 .max(base_box.width);
-            let max_avail_h = (max_bottom - base_box.y)
-                .min(screen_h - base_box.y - 4.0)
-                .max(base_box.height);
-            let target_w = (base_box.width * 1.35).min(max_avail_w).max(base_box.width);
+            let target_w = max_avail_w.max(base_box.width);
             let probe_w = (target_w - pad_x * 2.0).max(16.0);
-            let probe_h = (max_avail_h - pad_y * 2.0).max(box_h);
+            // A single source line must never create a tall empty mask just because its
+            // translation wraps. Expand horizontally within the neighbor budget instead.
+            let probe_h = box_h;
             let (fit_sz, probe_layout) = self.fit_text_layout_with_min(
                 text,
                 probe_w,
                 probe_h,
-                6.8,
                 effective_min,
+                initial_size,
                 is_multiline,
             )?;
             let (measured_w, measured_h) = measure_layout_extents(&probe_layout);
             let final_w = (measured_w + pad_x * 2.0 + 3.0)
                 .max(base_box.width)
                 .min(target_w);
-            let final_h = (measured_h + pad_y * 2.0 + 2.0)
-                .max(base_box.height)
-                .min(max_avail_h);
+            let final_h = fitted_mask_height(base_box.height, measured_h, false, base_box.height);
             let expanded_box =
                 expand_rect_anchored_clamped(base_box, final_w, final_h, screen_w, screen_h);
             let final_layout = self.create_text_layout(
@@ -749,7 +853,7 @@ impl DirectCompositionRenderer {
             text,
             probe_text_w,
             (screen_h - 16.0).max(box_h),
-            self.min_font_size,
+            font_cap,
             false,
             false,
         )?;
@@ -757,9 +861,12 @@ impl DirectCompositionRenderer {
         let final_w = (measured_w + pad_x * 2.0 + 4.0)
             .max(base_box.width)
             .min(target_w);
-        let final_h = (measured_h + pad_y * 2.0 + 4.0)
-            .max(base_box.height)
-            .min((screen_h - 12.0).max(base_box.height));
+        let final_h = fitted_mask_height(
+            base_box.height,
+            measured_h + pad_y * 2.0 + 4.0,
+            true,
+            (screen_h - 12.0).max(base_box.height),
+        );
 
         let expanded_box =
             expand_rect_centered_clamped(base_box, final_w, final_h, screen_w, screen_h);
@@ -767,11 +874,11 @@ impl DirectCompositionRenderer {
             text,
             (expanded_box.width - pad_x * 2.0).max(16.0),
             (expanded_box.height - pad_y * 2.0).max(10.0),
-            self.min_font_size,
+            font_cap,
             false,
             false,
         )?;
-        Ok((expanded_box, self.min_font_size, final_layout))
+        Ok((expanded_box, font_cap, final_layout))
     }
 
     /// Binary searches the largest readable font size in `[min_size, initial_size]`
@@ -822,7 +929,7 @@ impl DirectCompositionRenderer {
         semi_bold: bool,
         is_multiline: bool,
     ) -> Result<IDWriteTextLayout, RenderError> {
-        let quantized_size_x2 = (font_size * 2.0).round().max(1.0) as u32;
+        let quantized_size_x2 = (font_size * 2.0).floor().max(1.0) as u32;
         let actual_size = (quantized_size_x2 as f32) * 0.5;
         let fmt_key = (quantized_size_x2, semi_bold, is_multiline);
 
@@ -865,7 +972,9 @@ impl DirectCompositionRenderer {
                 }
                 format
             };
-            self.format_cache.borrow_mut().insert(fmt_key, created.clone());
+            self.format_cache
+                .borrow_mut()
+                .insert(fmt_key, created.clone());
             created
         };
 
@@ -975,10 +1084,25 @@ pub(crate) fn compute_neighbor_bounds(
 
 #[inline]
 fn box_padding_for_height(raw_h: f32) -> (f32, f32) {
-    if raw_h < 20.0 {
-        (2.0, 1.0)
+    if raw_h < 20.0 { (2.0, 1.0) } else { (2.5, 1.0) }
+}
+
+#[inline]
+fn source_font_size_cap(source_line_height: f32, configured_max: f32) -> f32 {
+    configured_max.min(source_line_height.max(1.0) * 1.05)
+}
+
+#[inline]
+fn fitted_mask_height(
+    source_union_height: f32,
+    translated_layout_height: f32,
+    allow_expand: bool,
+    max: f32,
+) -> f32 {
+    if allow_expand {
+        source_union_height.max(translated_layout_height).min(max)
     } else {
-        (2.5, 1.0)
+        source_union_height
     }
 }
 
@@ -1065,6 +1189,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_font_ceiling_tracks_source_glyph_height_and_mask_stays_on_translated_union() {
+        let font_cap = source_font_size_cap(13.0, 42.0);
+        assert!(font_cap <= 13.0 * 1.05);
+        assert_eq!(font_cap, 13.65);
+        assert_eq!(source_font_size_cap(13.0, 12.0), 12.0);
+        assert_eq!(fitted_mask_height(18.0, 92.0, false, 500.0), 18.0);
+    }
+
+    #[test]
     fn bubble_expansion_stays_inside_screen_edges_near_corner() {
         // Narrow manga bubble sitting close to the right/bottom edge of a 1920x1080 screen.
         let edge_bubble = RectF::new(1800.0, 960.0, 100.0, 90.0);
@@ -1079,8 +1212,16 @@ mod tests {
     fn small_horizontal_text_stays_anchored_left_top_without_shifting_over_neighbors() {
         let small_line = RectF::new(140.0, 320.0, 110.0, 13.0);
         let expanded = expand_rect_anchored_clamped(small_line, 152.0, 16.0, 1920.0, 1080.0);
-        assert!((expanded.x - 140.0).abs() < 1e-3, "x must stay anchored at 140.0, got {}", expanded.x);
-        assert!((expanded.y - 320.0).abs() < 1e-3, "y must stay anchored at 320.0, got {}", expanded.y);
+        assert!(
+            (expanded.x - 140.0).abs() < 1e-3,
+            "x must stay anchored at 140.0, got {}",
+            expanded.x
+        );
+        assert!(
+            (expanded.y - 320.0).abs() < 1e-3,
+            "y must stay anchored at 320.0, got {}",
+            expanded.y
+        );
         assert!((expanded.width - 152.0).abs() < 1e-3);
     }
 
@@ -1134,6 +1275,14 @@ mod tests {
             wave1_bounds[0].1 <= rect_b.y - 1.9,
             "Block A must be bounded above Block B even on Wave 1"
         );
+    }
+
+    #[test]
+    fn horizontal_neighbor_expansion_keeps_four_pixel_gap() {
+        let left = RectF::new(100.0, 200.0, 100.0, 24.0);
+        let right = RectF::new(220.0, 200.0, 100.0, 24.0);
+        let limits = compute_rect_neighbor_limits(&[left, right], 1920.0, 1080.0);
+        assert!(left.x + limits[0].0 <= right.x - 4.0 + f32::EPSILON);
     }
 
     #[test]

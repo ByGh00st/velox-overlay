@@ -57,17 +57,19 @@ impl UltraLiteTranslator {
         match self
             .agent
             .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
+            .header(
+                "Content-Type",
+                "application/x-www-form-urlencoded;charset=UTF-8",
+            )
             .send(&form_body)
         {
             Ok(mut resp) => {
-                let body =
-                    resp.body_mut()
-                        .read_to_string()
-                        .map_err(|e| TranslateError::DownloadFailed {
-                            url: "translate.googleapis.com".to_string(),
-                            reason: e.to_string(),
-                        })?;
+                let body = resp.body_mut().read_to_string().map_err(|e| {
+                    TranslateError::DownloadFailed {
+                        url: "translate.googleapis.com".to_string(),
+                        reason: e.to_string(),
+                    }
+                })?;
                 parse_gtx_response(&body)
             }
             Err(ureq::Error::StatusCode(429)) => {
@@ -93,14 +95,14 @@ impl UltraLiteTranslator {
                 "https://api.mymemory.translated.net/get?q={encoded}&langpair={src}|{}",
                 self.target_lang
             );
-            let mut resp = self
-                .agent
-                .get(&url)
-                .call()
-                .map_err(|e| TranslateError::DownloadFailed {
-                    url: "api.mymemory.translated.net".to_string(),
-                    reason: e.to_string(),
-                })?;
+            let mut resp =
+                self.agent
+                    .get(&url)
+                    .call()
+                    .map_err(|e| TranslateError::DownloadFailed {
+                        url: "api.mymemory.translated.net".to_string(),
+                        reason: e.to_string(),
+                    })?;
             let body =
                 resp.body_mut()
                     .read_to_string()
@@ -242,7 +244,10 @@ fn parse_gtx_response(body: &str) -> Result<String, TranslateError> {
 fn parse_mymemory_response(body: &str) -> Result<String, TranslateError> {
     let json: Value = serde_json::from_str(body)
         .map_err(|e| TranslateError::Tokenizer(format!("invalid mymemory JSON: {e}")))?;
-    let status = json.get("responseStatus").and_then(Value::as_u64).unwrap_or(200);
+    let status = json
+        .get("responseStatus")
+        .and_then(Value::as_u64)
+        .unwrap_or(200);
     let translated = json
         .get("responseData")
         .and_then(|d| d.get("translatedText"))
@@ -292,7 +297,8 @@ mod tests {
 
     #[test]
     fn splits_batch_delimiters_with_whitespace_or_case_drift() {
-        let out = split_batch_tolerant("Birinci [[[ VX9 ]]] İkinci\n[[[vx9]]]\nÜçüncü [not marker]");
+        let out =
+            split_batch_tolerant("Birinci [[[ VX9 ]]] İkinci\n[[[vx9]]]\nÜçüncü [not marker]");
         assert_eq!(out, vec!["Birinci", "İkinci", "Üçüncü [not marker]"]);
     }
 

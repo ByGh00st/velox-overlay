@@ -828,6 +828,25 @@ input[type="range"] {
   cursor: pointer;
 }
 
+.toggle-row--choice {
+  justify-content: flex-start;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.toggle-row--choice > input[type="checkbox"] {
+  flex: 0 0 auto;
+  margin: 2px 0 0;
+}
+
+.toggle-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
 .toggle-title {
   display: flex;
   align-items: center;

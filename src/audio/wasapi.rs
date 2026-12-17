@@ -88,8 +88,7 @@ pub fn list_audio_target_windows() -> Vec<AudioTargetWindow> {
             }
             let mut class_buf = [0u16; 64];
             let class_len = GetClassNameW(hwnd, &mut class_buf).max(0) as usize;
-            let class_name =
-                String::from_utf16_lossy(&class_buf[..class_len.min(class_buf.len())]);
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len.min(class_buf.len())]);
             if matches!(
                 class_name.as_str(),
                 "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
@@ -374,7 +373,11 @@ unsafe fn list_render_audio_devices_inner() -> Vec<AudioDeviceInfo> {
                 is_default,
             });
         }
-        out.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)));
+        out.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         out
     }
 }
@@ -395,29 +398,40 @@ enum SampleFormat {
     Int32,
 }
 
-/// Lightweight RMS-energy Voice Activity Detector (VAD) that segments continuous 16 kHz mono
-/// system audio into clean speech utterances for low-latency live subtitle transcription.
+/// Adaptive RMS-energy Voice Activity Detector (VAD) with a 200 ms pre-roll ring buffer and
+/// noise-floor tracking that segments continuous 16 kHz mono system audio into clean speech
+/// utterances without clipping opening syllables or spamming hallucinations on movie music.
 pub struct VadChunker {
     speech_rms_threshold: f32,
+    noise_floor_rms: f32,
     min_utterance_samples: usize,
+    min_voiced_samples: usize,
     max_utterance_samples: usize,
     silence_flush_samples: usize,
+    pre_roll_cap: usize,
+    pre_roll: Vec<f32>,
     buffer: Vec<f32>,
     in_speech: bool,
+    voiced_samples: usize,
     trailing_silence_samples: usize,
 }
 
 impl VadChunker {
     pub fn new() -> Self {
         Self {
-            // 0.006 RMS (~ -44 dBFS) reliably triggers on normal 25-60% Windows desktop/YouTube
-            // speech volume while staying above quiet background hum.
-            speech_rms_threshold: 0.006,
-            min_utterance_samples: SAMPLE_RATE * 35 / 100, // 0.35 s
-            max_utterance_samples: SAMPLE_RATE * 9 / 2,    // 4.5 s streaming cap for snappier captions
+            // Base 0.010 RMS (~ -40 dBFS) floor; dynamically raised above ambient movie soundtracks
+            // via `noise_floor_rms` so background hum doesn't block pause detection.
+            speech_rms_threshold: 0.010,
+            noise_floor_rms: 0.004,
+            min_utterance_samples: SAMPLE_RATE * 45 / 100, // 0.45 s total utterance minimum
+            min_voiced_samples: SAMPLE_RATE * 30 / 100,    // 0.30 s actual voiced speech minimum
+            max_utterance_samples: SAMPLE_RATE * 55 / 10,  // 5.5 s streaming cap
             silence_flush_samples: SAMPLE_RATE * 45 / 100, // 0.45 s pause flush
-            buffer: Vec::with_capacity(SAMPLE_RATE * 5),
+            pre_roll_cap: SAMPLE_RATE / 5, // 200 ms pre-roll protects opening syllable
+            pre_roll: Vec::with_capacity(SAMPLE_RATE / 4),
+            buffer: Vec::with_capacity(SAMPLE_RATE * 6),
             in_speech: false,
+            voiced_samples: 0,
             trailing_silence_samples: 0,
         }
     }
@@ -429,17 +443,45 @@ impl VadChunker {
             return None;
         }
         let rms = compute_rms(samples_16k);
-        let is_voice = rms >= self.speech_rms_threshold;
+        // Adaptive speech threshold: stays responsive on quiet speech while adapting gently
+        // above steady movie background hum/music (clamped so loud dialogue never deafens VAD).
+        let dyn_threshold = self
+            .speech_rms_threshold
+            .max((self.noise_floor_rms * 2.2).min(0.045));
+        let is_voice = rms >= dyn_threshold;
 
         if is_voice {
-            self.in_speech = true;
+            if !self.in_speech {
+                self.in_speech = true;
+                self.voiced_samples = 0;
+                self.trailing_silence_samples = 0;
+                if !self.pre_roll.is_empty() {
+                    self.buffer.extend_from_slice(&self.pre_roll);
+                    self.pre_roll.clear();
+                }
+            }
             self.trailing_silence_samples = 0;
+            self.voiced_samples += samples_16k.len();
             self.buffer.extend_from_slice(samples_16k);
+            // Very slow upward drift during continuous music so 4-5s sustained background music
+            // eventually lets softer dips flush cleanly instead of sticking forever.
+            if self.buffer.len() > SAMPLE_RATE * 2 {
+                self.noise_floor_rms = (self.noise_floor_rms * 0.995 + rms * 0.005).min(0.025);
+            }
             if self.buffer.len() >= self.max_utterance_samples {
                 return self.take_if_valid();
             }
             return None;
         }
+
+        // Update noise floor estimate during non-speech segments (faster decay downward).
+        let alpha = if rms < self.noise_floor_rms {
+            0.12
+        } else {
+            0.03
+        };
+        self.noise_floor_rms =
+            (self.noise_floor_rms * (1.0 - alpha) + rms * alpha).clamp(0.002, 0.025);
 
         if self.in_speech {
             self.buffer.extend_from_slice(samples_16k);
@@ -447,20 +489,30 @@ impl VadChunker {
             if self.trailing_silence_samples >= self.silence_flush_samples {
                 return self.take_if_valid();
             }
+        } else {
+            self.pre_roll.extend_from_slice(samples_16k);
+            if self.pre_roll.len() > self.pre_roll_cap {
+                let excess = self.pre_roll.len() - self.pre_roll_cap;
+                self.pre_roll.drain(..excess);
+            }
         }
         None
     }
 
     fn reset(&mut self) {
         self.buffer.clear();
+        self.pre_roll.clear();
         self.in_speech = false;
+        self.voiced_samples = 0;
         self.trailing_silence_samples = 0;
     }
 
     fn take_if_valid(&mut self) -> Option<Vec<f32>> {
         self.in_speech = false;
         self.trailing_silence_samples = 0;
-        if self.buffer.len() >= self.min_utterance_samples {
+        let voiced = self.voiced_samples;
+        self.voiced_samples = 0;
+        if self.buffer.len() >= self.min_utterance_samples && voiced >= self.min_voiced_samples {
             let out = std::mem::take(&mut self.buffer);
             self.buffer.reserve(SAMPLE_RATE * 2);
             Some(out)
@@ -598,8 +650,7 @@ fn capture_loop_inner(
                 None,
             );
             CoTaskMemFree(Some(mix_ptr.cast()));
-            init_res
-                .map_err(|e| AppError::Config(format!("WASAPI loopback init failed: {e}")))?;
+            init_res.map_err(|e| AppError::Config(format!("WASAPI loopback init failed: {e}")))?;
             let format_tag = wf.wFormatTag;
             let bits_per_sample = wf.wBitsPerSample;
             let sample_fmt = sample_fmt.ok_or_else(|| {
@@ -616,7 +667,13 @@ fn capture_loop_inner(
                 .Start()
                 .map_err(|e| AppError::Config(format!("WASAPI Start failed: {e}")))?;
 
-            (audio_client, capture_client, channels, sample_rate, sample_fmt)
+            (
+                audio_client,
+                capture_client,
+                channels,
+                sample_rate,
+                sample_fmt,
+            )
         }
     };
 
@@ -683,9 +740,8 @@ fn capture_loop_inner(
                         SampleFormat::Int32 => {
                             let src =
                                 std::slice::from_raw_parts(data_ptr as *const i32, total_samples);
-                            f32_scratch.extend(
-                                src.iter().map(|&s| (s as f64 / 2_147_483_648.0) as f32),
-                            );
+                            f32_scratch
+                                .extend(src.iter().map(|&s| (s as f64 / 2_147_483_648.0) as f32));
                         }
                     }
                 }
@@ -781,8 +837,8 @@ mod tests {
                 break;
             }
         }
-        let u = flushed.expect("expected streaming flush at 4.5s cap");
-        assert!(u.len() >= SAMPLE_RATE * 4 && u.len() <= SAMPLE_RATE * 5);
+        let u = flushed.expect("expected streaming flush at 5.5s cap");
+        assert!(u.len() >= SAMPLE_RATE * 5 && u.len() <= SAMPLE_RATE * 6);
     }
 
     #[test]
@@ -800,13 +856,10 @@ mod tests {
     fn enumerates_target_windows_and_activates_process_isolated_loopback() {
         let windows = list_audio_target_windows();
         // Verify process-tree isolated WASAPI activation on this Windows 10/11 workstation.
-        let target_pid = windows
-            .first()
-            .map(|w| w.pid)
-            .unwrap_or_else(|| {
-                // SAFETY: `GetCurrentProcessId` is always safe.
-                unsafe { GetCurrentProcessId() }
-            });
+        let target_pid = windows.first().map(|w| w.pid).unwrap_or_else(|| {
+            // SAFETY: `GetCurrentProcessId` is always safe.
+            unsafe { GetCurrentProcessId() }
+        });
         // SAFETY: Balanced COM init/uninit for live WASAPI Process Loopback activation test.
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -818,7 +871,10 @@ mod tests {
                 assert_eq!(fmt, SampleFormat::Float32);
                 let _ = client.Stop();
             } else {
-                panic!("process-isolated WASAPI loopback activation failed: {:?}", res.err());
+                panic!(
+                    "process-isolated WASAPI loopback activation failed: {:?}",
+                    res.err()
+                );
             }
             if need_uninit {
                 CoUninitialize();

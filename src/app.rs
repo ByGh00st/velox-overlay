@@ -423,8 +423,8 @@ pub fn run_overlay_with_signals(
         }
 
         if cfg.visible_in_capture {
-            let want_cloak = cloak_for_ocr.load(Ordering::Acquire)
-                || cloak_for_scroll.load(Ordering::Acquire);
+            let want_cloak =
+                cloak_for_ocr.load(Ordering::Acquire) || cloak_for_scroll.load(Ordering::Acquire);
             if want_cloak != currently_cloaked {
                 window.set_capture_visible(!want_cloak);
                 currently_cloaked = want_cloak;
@@ -566,8 +566,7 @@ pub fn run_overlay_with_signals(
                 || live_audio_block
                     .as_ref()
                     .is_some_and(|b| now.saturating_sub(b.created_at_ms) < cfg.fade_in_ms));
-        let subtitle_or_audio =
-            subtitle_mode.load(Ordering::Acquire) || live_audio_block.is_some();
+        let subtitle_or_audio = subtitle_mode.load(Ordering::Acquire) || live_audio_block.is_some();
         let clip_rect = if subtitle_or_audio || !base_scene.enabled {
             None
         } else {
@@ -597,6 +596,26 @@ pub fn run_overlay_with_signals(
             };
             if let Err(err) = render_res {
                 tracing::error!(error = %err, "DirectComposition render error");
+            } else {
+                let clip = clip_rect.unwrap_or(RectF::new(0.0, 0.0, win_w as f32, win_h as f32));
+                tracing::info!(
+                    generation = base_scene.generation,
+                    scene_blocks = base_scene.blocks.len(),
+                    nonempty_blocks = base_scene
+                        .blocks
+                        .iter()
+                        .filter(|b| !b.translated_text.trim().is_empty())
+                        .count(),
+                    visible_in_clip = base_scene
+                        .blocks
+                        .iter()
+                        .filter(|b| {
+                            !b.translated_text.trim().is_empty()
+                                && b.rect.intersection(clip).is_some()
+                        })
+                        .count(),
+                    "live trace: renderer presented scene"
+                );
             }
             last_rendered_gen = composite_gen;
             last_scroll_seq = scroll_seq;
@@ -718,8 +737,8 @@ fn capture_and_track_loop(
 
     // Supports 60 Hz (16ms), 120 Hz (8ms), 144 Hz (6ms), and 240 Hz (4ms) DXGI acquisition cadence.
     let frame_timeout_ms = (1000 / cfg.target_fps.max(15)).clamp(4, 33);
-    let monitor_dpi_scale = monitor_descriptor_for_index(cfg.monitor_index)
-        .map_or(1.0, |m| m.dpi_scale);
+    let monitor_dpi_scale =
+        monitor_descriptor_for_index(cfg.monitor_index).map_or(1.0, |m| m.dpi_scale);
     let mut generation = 0u64;
     let mut total_scroll_x = 0.0f32;
     let mut total_scroll_y = 0.0f32;
@@ -728,7 +747,11 @@ fn capture_and_track_loop(
     let mut prev_paused = false;
     let mut last_fg_check: Option<Instant> = None;
     let mut cached_content_rect: Option<RectF> = None;
-    let mut suppress_self_dirty_until_ms = 0u64;
+    let mut ignore_present_dirty_until_ms = 0u64;
+    let mut prev_clean_frame: Option<CleanFrameSignature> = None;
+    let mut clean_frame_idle = false;
+    let mut last_dirty_activity_ms = 0u64;
+    let mut pending_context_pixel_check = false;
     let mut last_autoscroll_motion_ms = 0u64;
     let mut scroll_cloak_active = false;
     // Tracks whether `gpu_flow`'s keyframe signature was captured from a clean overlay-free frame
@@ -745,6 +768,9 @@ fn capture_and_track_loop(
         let is_paused = paused.load(Ordering::Acquire);
         let is_subtitle_mode = subtitle_mode.load(Ordering::Acquire);
         let is_audio_mode = audio_caption_mode.load(Ordering::Acquire);
+        let is_scroll_reconciling = tracker.is_scrolling()
+            || win_event_monitor.is_user_scrolling_recently(750)
+            || win_event_monitor.is_autoscroll_active();
         tracker.set_subtitle_mode(is_subtitle_mode);
 
         let user_region = *active_region.read();
@@ -752,15 +778,76 @@ fn capture_and_track_loop(
         if force_rescan.swap(false, Ordering::AcqRel) {
             abort_epoch.fetch_add(1, Ordering::Release);
             active_job_scroll = None;
-            tracker.clear_blocks();
+            if !cfg.visible_in_capture {
+                tracker.clear_blocks();
+            }
             tracker.force_full_rescan();
+        }
+
+        // Check page ownership BEFORE consuming asynchronous OCR/NMT results. If a window or
+        // browser tab changed while NMT was busy, bumping the epoch here prevents the old job
+        // from painting into the newly focused page during this same loop iteration.
+        if last_context_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(40)) {
+            last_context_check = Some(Instant::now());
+            let (fg_hwnd, fg_title, fg_minimized) = read_foreground_window_context();
+            let previous_fg_hwnd = context_tracker.last_hwnd;
+            let switched = context_tracker.check_window_switch(fg_hwnd, &fg_title, fg_minimized);
+            if switched
+                && (!tracker.blocks().is_empty()
+                    || total_scroll_y.abs() >= 0.5
+                    || active_job_scroll.is_some()
+                    || ocr_busy.load(Ordering::Acquire))
+            {
+                if cfg.visible_in_capture && previous_fg_hwnd == fg_hwnd {
+                    abort_epoch.fetch_add(1, Ordering::Release);
+                    active_job_scroll = None;
+                    pending_context_pixel_check = true;
+                    tracing::info!("foreground title changed; scheduling full OCR reconciliation");
+                } else {
+                    abort_epoch.fetch_add(1, Ordering::Release);
+                    win_event_monitor.disarm_autoscroll();
+                    active_job_scroll = None;
+                    tracker.clear_blocks();
+                    tracker.force_full_rescan();
+                    pending_context_pixel_check = false;
+                    clean_frame_idle = false;
+                    prev_clean_frame = None;
+                    total_scroll_x = 0.0;
+                    total_scroll_y = 0.0;
+                    if let Some(ref mut flow) = gpu_flow
+                        && flow.sync_reference_frame().is_ok()
+                    {
+                        gpu_keyframe_is_clean = true;
+                    }
+                    publish_scene_atomic(
+                        &scene_slot,
+                        &scroll_visual_offset,
+                        &render_wake,
+                        &mut generation,
+                        is_enabled,
+                        is_paused,
+                        width,
+                        height,
+                        now_ms,
+                        0.0,
+                        0.0,
+                        &[],
+                    );
+                    tracing::info!(
+                        previous_hwnd = previous_fg_hwnd,
+                        current_hwnd = fg_hwnd,
+                        "foreground context changed; aborted old scan and cleared stale overlay"
+                    );
+                }
+            }
         }
 
         // Ingest completed OCR + NMT scan results with coordinate compensation for minor
         // scroll tails (so completed translations land accurately instead of being discarded).
         let mut received_new_scan = false;
         let cur_abort_epoch = abort_epoch.load(Ordering::Acquire);
-        let (vp_top, vp_bot) = cached_content_rect.map_or((0.0, height as f32), |cr| (cr.y, cr.bottom()));
+        let (vp_top, vp_bot) =
+            cached_content_rect.map_or((0.0, height as f32), |cr| (cr.y, cr.bottom()));
         while let Ok(mut scan_res) = res_rx.try_recv() {
             if scan_res.abort_epoch != cur_abort_epoch {
                 // Aborted due to a large jump / PageDown / manual rescan.
@@ -802,16 +889,27 @@ fn capture_and_track_loop(
             received_new_scan = true;
             if scan_res.is_final_wave {
                 active_job_scroll = None;
-                tracker.reconcile_scan_results_with_comp(
-                    now_ms,
-                    scan_res.roi,
-                    scan_res.blocks,
-                    comp_shift_l1,
-                );
+                if scan_res.roi.is_some() && is_scroll_reconciling {
+                    // Edge-strip results append/upsert only during scroll. Existing visible
+                    // blocks have already moved with the compositor and may only leave via the
+                    // tracker's viewport clipping path.
+                    tracker.append_scroll_strip_blocks(now_ms, scan_res.blocks);
+                } else {
+                    tracker.reconcile_scan_results_with_comp(
+                        now_ms,
+                        scan_res.roi,
+                        scan_res.blocks,
+                        comp_shift_l1,
+                    );
+                }
             } else {
                 // Intermediate wave: upsert newly translated blocks without flashing/wiping
                 // already-visible blocks on screen.
-                tracker.upsert_wave_blocks(now_ms, scan_res.blocks);
+                if is_scroll_reconciling {
+                    tracker.append_scroll_strip_blocks(now_ms, scan_res.blocks);
+                } else {
+                    tracker.upsert_wave_blocks(now_ms, scan_res.blocks);
+                }
             }
             if is_subtitle_mode {
                 let cinema_bg = RgbaColor::new(0.04, 0.05, 0.08, cfg.mask_opacity);
@@ -826,7 +924,9 @@ fn capture_and_track_loop(
                 }
                 if scan_res.is_final_wave
                     && !tracker.is_scrolling()
-                    && (!cfg.visible_in_capture || scroll_cloak_active || tracker.blocks().is_empty())
+                    && (!cfg.visible_in_capture
+                        || scroll_cloak_active
+                        || tracker.blocks().is_empty())
                 {
                     flow.reanchor_keyframe_to_current();
                     gpu_keyframe_is_clean = true;
@@ -904,53 +1004,6 @@ fn capture_and_track_loop(
             continue;
         }
 
-        // Instant Context-Switch Clear (~25 Hz): detect foreground window switch, browser tab /
-        // URL title change, or window minimization and immediately clear stale boxes + reset
-        // SetOffsetY(0.0) so old-page overlays NEVER float over a newly opened tab or app.
-        let mut context_cleared = false;
-        if last_context_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(40)) {
-            last_context_check = Some(Instant::now());
-            let (fg_hwnd, fg_title, fg_minimized) = read_foreground_window_context();
-            let switched =
-                context_tracker.check_window_switch(fg_hwnd, &fg_title, fg_minimized);
-            if switched && (!tracker.blocks().is_empty() || total_scroll_y.abs() >= 0.5) {
-                abort_epoch.fetch_add(1, Ordering::Release);
-                win_event_monitor.disarm_autoscroll();
-                active_job_scroll = None;
-                tracker.clear_blocks();
-                tracker.force_full_rescan();
-                total_scroll_x = 0.0;
-                total_scroll_y = 0.0;
-                if let Some(ref mut flow) = gpu_flow {
-                    if !cfg.visible_in_capture || scroll_cloak_active {
-                        if flow.sync_reference_frame().is_ok() {
-                            gpu_keyframe_is_clean = true;
-                        }
-                    } else {
-                        gpu_keyframe_is_clean = false;
-                    }
-                }
-                publish_scene_atomic(
-                    &scene_slot,
-                    &scroll_visual_offset,
-                    &render_wake,
-                    &mut generation,
-                    is_enabled,
-                    is_paused,
-                    width,
-                    height,
-                    now_ms,
-                    0.0,
-                    0.0,
-                    &[],
-                );
-                if cfg.visible_in_capture {
-                    suppress_self_dirty_until_ms = now_ms.saturating_add(300);
-                }
-                context_cleared = true;
-            }
-        }
-
         // Refresh active foreground scrollable content viewport (~4 Hz) so browser chrome and
         // taskbar are excluded from OCR, 1px strip flow correlation, and DirectComposition clip.
         if last_fg_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
@@ -967,6 +1020,9 @@ fn capture_and_track_loop(
                 .and_then(|r| r.clamp_to_bounds(width as f32, height as f32))
                 .or(cached_content_rect);
             *viewport_clip_slot.lock() = active_clip;
+            tracker.set_client_viewport_area(
+                active_clip.map_or((width as f32) * (height as f32), RectF::area),
+            );
             if let Some(ref mut flow) = gpu_flow
                 && let Some(cr) = active_clip
             {
@@ -985,8 +1041,10 @@ fn capture_and_track_loop(
         // curves (~450-650 ms), touchpad inertia tails, AND active middle-click autoscroll (`⇕`)
         // so optical flow never cuts off during continuous reading-speed scrolling.
         let autoscroll_active = win_event_monitor.is_autoscroll_active();
-        let user_scroll_active =
-            win_event_monitor.is_user_scrolling_recently(750) || autoscroll_active;
+        let user_scroll_active = is_scroll_reconciling;
+        let active_scroll_motion = tracker.is_scrolling()
+            || autoscroll_active
+            || win_event_monitor.is_user_scrolling_recently(100);
         let user_scroll_cloak_hold = win_event_monitor.is_user_scrolling_recently(350);
         let autoscroll_cloak_hold = autoscroll_active
             && (last_autoscroll_motion_ms == 0
@@ -1034,7 +1092,7 @@ fn capture_and_track_loop(
                     cvar.notify_one();
                 }
                 scroll_cloak_active = false;
-                suppress_self_dirty_until_ms = now_ms.saturating_add(450);
+                ignore_present_dirty_until_ms = now_ms.saturating_add(45);
             }
         }
 
@@ -1068,8 +1126,10 @@ fn capture_and_track_loop(
             }
         };
 
+        let mut captured_frame_updated = false;
         let (motion, dirty_rects, dirty_viewport_frac) = match acquired {
             Some(meta) => {
+                captured_frame_updated = meta.desktop_updated;
                 let viewport_area = cached_content_rect
                     .map_or((width as f32) * (height as f32), RectF::area)
                     .max(1.0);
@@ -1079,8 +1139,7 @@ fn capture_and_track_loop(
                 // smooth-scroll window, lock HLSL optical flow strictly at `dy = 0` UNLESS >50% of
                 // the viewport shifted uniformly (programmatic/touchpad scroll when
                 // `visible_in_capture == false`).
-                let programmatic_full_shift =
-                    !cfg.visible_in_capture && dirty_frac > 0.50;
+                let programmatic_full_shift = !cfg.visible_in_capture && dirty_frac > 0.50;
                 let scroll_input_permits_flow =
                     user_scroll_active || tracker.is_scrolling() || programmatic_full_shift;
                 // Keep GPU optical flow running whenever blocks are painted OR an OCR/NMT job is
@@ -1092,7 +1151,8 @@ fn capture_and_track_loop(
                 // capture is already 100% clean even with `visible_in_capture == true`.
                 let capture_flow_safe = !cfg.visible_in_capture
                     || tracker.blocks().is_empty()
-                    || (scroll_cloak_active && (gpu_keyframe_is_clean || !scroll_cloak_just_engaged));
+                    || (scroll_cloak_active
+                        && (gpu_keyframe_is_clean || !scroll_cloak_just_engaged));
 
                 // Skip HLSL optical flow completely in Cinema/Game Subtitle Mode, when neither
                 // active blocks nor an in-flight OCR job need scroll compensation, when idle
@@ -1107,14 +1167,15 @@ fn capture_and_track_loop(
 
                 let gpu_motion = if need_gpu_flow && let Some(ref mut flow) = gpu_flow {
                     let flow_t0 = Instant::now();
-                    let raw_mv = flow.compute_motion().unwrap_or(MotionVector::ZERO);
+                    let raw_mv = flow
+                        .compute_motion_with_active_scroll(active_scroll_motion)
+                        .unwrap_or(MotionVector::ZERO);
                     telemetry
                         .last_flow_us
                         .store(flow_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                     // When no scroll input was observed (`programmatic_full_shift` fallback only),
                     // require high-confidence uniform shift (>= 0.85, >= 4px) to accept motion.
-                    let programmatic_verified =
-                        raw_mv.confidence >= 0.85 && raw_mv.dy.abs() >= 4.0;
+                    let programmatic_verified = raw_mv.confidence >= 0.85 && raw_mv.dy.abs() >= 4.0;
                     if user_scroll_active || tracker.is_scrolling() || programmatic_verified {
                         raw_mv
                     } else {
@@ -1166,57 +1227,10 @@ fn capture_and_track_loop(
             None => (hook_motion.unwrap_or(MotionVector::ZERO), Vec::new(), 0.0),
         };
 
-        // True full-viewport non-scroll SPA replacement (>72% viewport replaced at once without
-        // a window/title switch or recent scroll) -> instant clear; smaller partial repaints and
-        // animations reconcile seamlessly in-place without flashing existing translations blank!
-        if !context_cleared
-            && !is_subtitle_mode
-            && !user_scroll_active
-            && !tracker.is_scrolling()
-            && !tracker.has_pending_rescan()
-            && !ocr_busy.load(Ordering::Acquire)
-            && motion.source == MotionSource::None
-            && (!cfg.visible_in_capture
-                || (!scroll_cloak_active && now_ms >= suppress_self_dirty_until_ms))
-            && !tracker.blocks().is_empty()
-            && context_tracker.is_major_viewport_change(dirty_viewport_frac)
-            && dirty_viewport_frac > 0.72
-        {
-            abort_epoch.fetch_add(1, Ordering::Release);
-            tracker.clear_blocks();
-            tracker.force_full_rescan();
-            total_scroll_x = 0.0;
-            total_scroll_y = 0.0;
-            if let Some(ref mut flow) = gpu_flow {
-                if !cfg.visible_in_capture || scroll_cloak_active {
-                    if flow.sync_reference_frame().is_ok() {
-                        gpu_keyframe_is_clean = true;
-                    }
-                } else {
-                    gpu_keyframe_is_clean = false;
-                }
-            }
-            publish_scene_atomic(
-                &scene_slot,
-                &scroll_visual_offset,
-                &render_wake,
-                &mut generation,
-                is_enabled,
-                is_paused,
-                width,
-                height,
-                now_ms,
-                0.0,
-                0.0,
-                &[],
-            );
-            if cfg.visible_in_capture {
-                suppress_self_dirty_until_ms = now_ms.saturating_add(450);
-            }
-        }
-
         let had_blocks = !tracker.blocks().is_empty();
-        if motion.source != MotionSource::None && motion.magnitude_l1() >= 0.35 {
+        if motion.source != MotionSource::None
+            && motion.magnitude_l1() >= if active_scroll_motion { 0.01 } else { 0.35 }
+        {
             total_scroll_x += motion.dx;
             total_scroll_y += motion.dy;
             if autoscroll_active {
@@ -1239,18 +1253,54 @@ fn capture_and_track_loop(
             }
         }
 
-        let effective_dirty: &[RectF] =
-            if cfg.visible_in_capture && now_ms < suppress_self_dirty_until_ms {
-                &[]
-            } else {
-                &dirty_rects
-            };
-        let decision = tracker.on_frame(
+        let still_settling_present =
+            cfg.visible_in_capture && now_ms < ignore_present_dirty_until_ms;
+        let dirty_after_quiet = clean_frame_idle
+            && !dirty_rects.is_empty()
+            && (last_dirty_activity_ms == 0
+                || now_ms.saturating_sub(last_dirty_activity_ms) >= 150);
+        if !dirty_rects.is_empty() {
+            last_dirty_activity_ms = now_ms;
+        }
+        let effective_dirty: &[RectF] = if still_settling_present
+            || (cfg.visible_in_capture && clean_frame_idle && !dirty_after_quiet)
+        {
+            &[]
+        } else {
+            &dirty_rects
+        };
+        let mut decision = tracker.on_frame_with_scroll_activity(
             now_ms,
             motion,
             effective_dirty,
             ocr_busy.load(Ordering::Acquire),
+            active_scroll_motion,
         );
+        if cfg.visible_in_capture
+            && dirty_after_quiet
+            && !still_settling_present
+            && !ocr_busy.load(Ordering::Acquire)
+            && !tracker.is_scrolling()
+        {
+            decision = ScanDecision::ScanFull;
+        }
+        if pending_context_pixel_check && !ocr_busy.load(Ordering::Acquire) {
+            decision = ScanDecision::ScanFull;
+        }
+        if !dirty_rects.is_empty() || !matches!(decision, ScanDecision::Skip) {
+            tracing::info!(
+                visible_in_capture = cfg.visible_in_capture,
+                captured_frame = true,
+                desktop_updated = captured_frame_updated,
+                dirty_rects = dirty_rects.len(),
+                effective_dirty_rects = effective_dirty.len(),
+                dirty_viewport_frac,
+                tracker_decision = ?decision,
+                tracker_blocks = tracker.blocks().len(),
+                ocr_busy = ocr_busy.load(Ordering::Acquire),
+                "live trace: capture -> tracker"
+            );
+        }
 
         // When Discord/OBS capture visibility (`WDA_NONE`) is enabled and blocks are already
         // painted on screen, briefly cloak the overlay from capture for ~1 frame right before
@@ -1283,12 +1333,144 @@ fn capture_and_track_loop(
                 duplicator.acquire_frame(65),
                 Ok(Some(ref m)) if m.desktop_updated
             );
+            // A missed verification remains pending through the underlying dirty/quiet-burst
+            // gate above; don't manufacture another scan from the cloak transition itself.
             if cloak_frame_verified
                 && !is_subtitle_mode
                 && let Some(ref mut flow) = gpu_flow
                 && flow.sync_reference_frame().is_ok()
             {
                 gpu_keyframe_is_clean = true;
+            }
+        }
+
+        // WDA_NONE exposes the overlay to Discord/OBS. Any candidate scan is therefore verified
+        // against a clean underlying frame before touching the current translations. The short
+        // settle above excludes cloak/Present echoes; this downsampled luma grid distinguishes a
+        // real content update from our own composition dirties without consulting user input.
+        if cfg.visible_in_capture && !matches!(decision, ScanDecision::Skip) && cloak_frame_verified
+        {
+            let full_frame = RectF::new(0.0, 0.0, width as f32, height as f32);
+            if let Ok((fw, fh, bgra)) = duplicator.read_roi_bgra(full_frame) {
+                let curr_clean_frame = CleanFrameSignature::from_bgra(fw, fh, &bgra);
+                if let Some(prev) = prev_clean_frame.as_ref() {
+                    let changed_fraction = prev.changed_fraction(&curr_clean_frame);
+                    let changed_bounds = prev.changed_bounds(&curr_clean_frame);
+                    tracing::info!(
+                        changed_fraction,
+                        localized = changed_fraction < CLEAN_FRAME_MAJOR_CHANGE_THRESHOLD,
+                        "live trace: clean frame verification"
+                    );
+                    if changed_bounds.is_none() {
+                        if pending_context_pixel_check && is_scroll_reconciling {
+                            // A title update during scroll is not permission to clear or full-scan
+                            // the moving page. Keep the pending context check for the settled
+                            // frame and ignore the cloak-only dirty burst for now.
+                            clean_frame_idle = true;
+                            decision = ScanDecision::Skip;
+                            tracing::info!(
+                                changed_fraction,
+                                "unchanged clean frame during scroll; retaining blocks until settle"
+                            );
+                        } else {
+                            tracker.discard_pending_dirty_changes(now_ms);
+                            if pending_context_pixel_check {
+                                // The title changed even though this low-resolution signature did
+                                // not. Run a full clean-frame OCR reconciliation; its final wave
+                                // decides whether old text remains on the current page.
+                                clean_frame_idle = false;
+                                pending_context_pixel_check = false;
+                                decision = ScanDecision::ScanFull;
+                                tracing::info!(
+                                    changed_fraction,
+                                    "clean grid unchanged after title change; forcing full OCR reconciliation"
+                                );
+                            } else {
+                                clean_frame_idle = true;
+                                decision = ScanDecision::Skip;
+                                tracing::info!(
+                                    changed_fraction,
+                                    "clean underlying frame unchanged; keeping translations"
+                                );
+                            }
+                        }
+                    } else {
+                        clean_frame_idle = false;
+                        let context_reconciliation = pending_context_pixel_check;
+                        pending_context_pixel_check = false;
+                        if context_reconciliation && !is_scroll_reconciling {
+                            abort_epoch.fetch_add(1, Ordering::Release);
+                            active_job_scroll = None;
+                            decision = ScanDecision::ScanFull;
+                            tracing::info!(
+                                changed_fraction,
+                                "clean pixels changed after title change; forcing full OCR reconciliation"
+                            );
+                        } else if is_scroll_reconciling {
+                            if matches!(decision, ScanDecision::ScanFull) {
+                                let strip = 320.0f32.min(height as f32);
+                                let y = if motion.dy < 0.0 {
+                                    height as f32 - strip
+                                } else {
+                                    0.0
+                                };
+                                decision =
+                                    ScanDecision::ScanRoi(RectF::new(0.0, y, width as f32, strip));
+                            }
+                            tracing::info!(
+                                changed_fraction,
+                                tracker_blocks = tracker.blocks().len(),
+                                "clean frame changed during scroll; preserving existing blocks"
+                            );
+                        } else {
+                            abort_epoch.fetch_add(1, Ordering::Release);
+                            active_job_scroll = None;
+                            let changed_block_fraction = if tracker.blocks().is_empty() {
+                                0.0
+                            } else {
+                                tracker
+                                    .blocks()
+                                    .iter()
+                                    .filter(|b| prev.has_changes_in_rect(&curr_clean_frame, b.rect))
+                                    .count() as f32
+                                    / tracker.blocks().len() as f32
+                            };
+                            let major_change = changed_fraction
+                                >= CLEAN_FRAME_MAJOR_CHANGE_THRESHOLD
+                                || changed_block_fraction >= 0.50;
+                            if major_change {
+                                tracker.clear_blocks();
+                                tracker.force_full_rescan();
+                                decision = ScanDecision::ScanFull;
+                                total_scroll_x = 0.0;
+                                total_scroll_y = 0.0;
+                                publish_scene_atomic(
+                                    &scene_slot,
+                                    &scroll_visual_offset,
+                                    &render_wake,
+                                    &mut generation,
+                                    is_enabled,
+                                    is_paused,
+                                    width,
+                                    height,
+                                    now_ms,
+                                    0.0,
+                                    0.0,
+                                    &[],
+                                );
+                            } else if let Some(roi) = changed_bounds
+                                .and_then(|r| r.clamp_to_bounds(width as f32, height as f32))
+                            {
+                                // Keep all current blocks visible while refreshing only the changed
+                                // clean-frame region in the background.
+                                decision = ScanDecision::ScanRoi(roi);
+                            }
+                        }
+                    }
+                }
+                prev_clean_frame = Some(curr_clean_frame);
+            } else {
+                tracing::warn!("clean frame verification read failed; preserving scan request");
             }
         }
 
@@ -1339,7 +1521,9 @@ fn capture_and_track_loop(
                 // OCR+NMT is in flight is measured with 0.00 px drift relative to `job_scroll_y`.
                 if (!gpu_keyframe_is_clean || tracker.blocks().is_empty())
                     && !is_subtitle_mode
-                    && (!cfg.visible_in_capture || scroll_cloak_active || tracker.blocks().is_empty())
+                    && (!cfg.visible_in_capture
+                        || scroll_cloak_active
+                        || tracker.blocks().is_empty())
                     && let Some(ref mut flow) = gpu_flow
                     && flow.sync_reference_frame().is_ok()
                 {
@@ -1417,18 +1601,18 @@ fn capture_and_track_loop(
             let (lock, cvar) = &*render_wake;
             let _g = lock.lock();
             cvar.notify_one();
-            suppress_self_dirty_until_ms = now_ms.saturating_add(450);
+            ignore_present_dirty_until_ms = now_ms.saturating_add(45);
         }
 
         let has_blocks_now = !tracker.blocks().is_empty();
         // Ghost-block fix: if the last visible block scrolled off-screen, always publish empty scene!
         let last_block_cleared = had_blocks && !has_blocks_now;
-        let active_scroll_motion =
-            motion.source != MotionSource::None && motion.magnitude_l1() >= 0.35;
+        let active_scroll_motion = active_scroll_motion
+            || (motion.source != MotionSource::None && motion.magnitude_l1() >= 0.01);
 
         if received_new_scan || state_changed || last_block_cleared || generation == 0 {
             if cfg.visible_in_capture && !scroll_cloak_active {
-                suppress_self_dirty_until_ms = now_ms.saturating_add(450);
+                ignore_present_dirty_until_ms = now_ms.saturating_add(45);
             }
             publish_scene_atomic(
                 &scene_slot,
@@ -1488,6 +1672,17 @@ fn publish_scene_atomic(
     baked_scroll_y: f32,
     blocks: &[TrackedBlock],
 ) {
+    tracing::info!(
+        generation = generation.wrapping_add(1),
+        enabled,
+        paused,
+        blocks = blocks.len(),
+        visible_blocks = blocks
+            .iter()
+            .filter(|b| !b.translated_text.trim().is_empty())
+            .count(),
+        "live trace: scene published"
+    );
     *generation = generation.wrapping_add(1);
     let snapshot = Arc::new(OverlayScene {
         generation: *generation,
@@ -1558,13 +1753,6 @@ impl ForegroundContextTracker {
         }
         changed
     }
-
-    /// Returns `true` when > 35% of the non-scrolling viewport visually changed (e.g. SPA route
-    /// change or modal swap without changing the window title).
-    #[inline]
-    pub(crate) fn is_major_viewport_change(&self, dirty_viewport_frac: f32) -> bool {
-        dirty_viewport_frac > 0.35
-    }
 }
 
 fn read_foreground_window_context() -> (isize, String, bool) {
@@ -1591,6 +1779,134 @@ fn compute_dirty_coverage_fraction(dirty_rects: &[RectF], viewport_area: f32) ->
     }
     let total: f32 = dirty_rects.iter().map(|r| r.area()).sum();
     (total / viewport_area).clamp(0.0, 1.0)
+}
+
+// A 96×54 grid samples at roughly 20 px on a 1080p monitor. The old 48×27 grid averaged
+// over 40×40 px cells and missed localized text/layout changes on low-contrast pages.
+const CLEAN_FRAME_GRID_W: usize = 96;
+const CLEAN_FRAME_GRID_H: usize = 54;
+const CLEAN_FRAME_MAJOR_CHANGE_THRESHOLD: f32 = 0.40;
+
+#[derive(Clone, Debug)]
+struct CleanFrameSignature {
+    width: u32,
+    height: u32,
+    luma_grid: Vec<u8>,
+}
+
+impl CleanFrameSignature {
+    fn from_bgra(width: u32, height: u32, bgra: &[u8]) -> Self {
+        let mut luma_grid = vec![0; CLEAN_FRAME_GRID_W * CLEAN_FRAME_GRID_H];
+        if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
+            return Self {
+                width,
+                height,
+                luma_grid,
+            };
+        }
+
+        for gy in 0..CLEAN_FRAME_GRID_H {
+            for gx in 0..CLEAN_FRAME_GRID_W {
+                let x0 = gx * width as usize / CLEAN_FRAME_GRID_W;
+                let x1 = ((gx + 1) * width as usize / CLEAN_FRAME_GRID_W).max(x0 + 1);
+                let y0 = gy * height as usize / CLEAN_FRAME_GRID_H;
+                let y1 = ((gy + 1) * height as usize / CLEAN_FRAME_GRID_H).max(y0 + 1);
+                let mut sum = 0u64;
+                let mut samples = 0u64;
+                let step_x = ((x1 - x0) / 4).max(1);
+                let step_y = ((y1 - y0) / 4).max(1);
+                for y in (y0..y1.min(height as usize)).step_by(step_y) {
+                    for x in (x0..x1.min(width as usize)).step_by(step_x) {
+                        let i = (y * width as usize + x) * 4;
+                        let b = bgra[i] as u64;
+                        let g = bgra[i + 1] as u64;
+                        let r = bgra[i + 2] as u64;
+                        sum += (29 * b + 150 * g + 77 * r) >> 8;
+                        samples += 1;
+                    }
+                }
+                luma_grid[gy * CLEAN_FRAME_GRID_W + gx] = (sum / samples.max(1)).min(255) as u8;
+            }
+        }
+        Self {
+            width,
+            height,
+            luma_grid,
+        }
+    }
+
+    fn changed_fraction(&self, other: &Self) -> f32 {
+        if self.width != other.width || self.height != other.height {
+            return 1.0;
+        }
+        let changed = self
+            .luma_grid
+            .iter()
+            .zip(&other.luma_grid)
+            .filter(|(a, b)| a.abs_diff(**b) >= 12)
+            .count();
+        changed as f32 / self.luma_grid.len().max(1) as f32
+    }
+
+    fn changed_bounds(&self, other: &Self) -> Option<RectF> {
+        if self.width != other.width || self.height != other.height {
+            return Some(RectF::new(
+                0.0,
+                0.0,
+                self.width.min(other.width) as f32,
+                self.height.min(other.height) as f32,
+            ));
+        }
+        let (mut min_x, mut min_y) = (CLEAN_FRAME_GRID_W, CLEAN_FRAME_GRID_H);
+        let (mut max_x, mut max_y) = (0usize, 0usize);
+        for (index, (before, after)) in self.luma_grid.iter().zip(&other.luma_grid).enumerate() {
+            if before.abs_diff(*after) >= 12 {
+                let x = index % CLEAN_FRAME_GRID_W;
+                let y = index / CLEAN_FRAME_GRID_W;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+            }
+        }
+        if max_x == 0 || max_y == 0 {
+            return None;
+        }
+        let cell_w = self.width as f32 / CLEAN_FRAME_GRID_W as f32;
+        let cell_h = self.height as f32 / CLEAN_FRAME_GRID_H as f32;
+        RectF::new(
+            min_x as f32 * cell_w,
+            min_y as f32 * cell_h,
+            (max_x - min_x) as f32 * cell_w,
+            (max_y - min_y) as f32 * cell_h,
+        )
+        .expanded(cell_w, cell_h)
+        .clamp_to_bounds(self.width as f32, self.height as f32)
+    }
+
+    fn has_changes_in_rect(&self, other: &Self, rect: RectF) -> bool {
+        if self.width != other.width || self.height != other.height {
+            return true;
+        }
+        self.luma_grid
+            .iter()
+            .zip(&other.luma_grid)
+            .enumerate()
+            .any(|(index, (before, after))| {
+                if before.abs_diff(*after) < 12 {
+                    return false;
+                }
+                let x = index % CLEAN_FRAME_GRID_W;
+                let y = index / CLEAN_FRAME_GRID_W;
+                let cell = RectF::new(
+                    x as f32 * self.width as f32 / CLEAN_FRAME_GRID_W as f32,
+                    y as f32 * self.height as f32 / CLEAN_FRAME_GRID_H as f32,
+                    self.width as f32 / CLEAN_FRAME_GRID_W as f32,
+                    self.height as f32 / CLEAN_FRAME_GRID_H as f32,
+                );
+                cell.intersection(rect).is_some()
+            })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1622,12 +1938,33 @@ fn ocr_nmt_worker_loop(
 
     let ocr: Box<dyn OcrBackend> = match cfg.ocr_engine {
         OcrEngineMode::PaddleOnnx => {
-            match PaddleOnnxOcrBackend::load(
+            // When a recognizer pack exists but its default 4.6 MB mobile detector is missing,
+            // auto-fetch the mobile asset only with opt-in. Never silently select the 84 MB server
+            // detector; it is reserved for the explicit high-accuracy setting.
+            let rec_ready = crate::ocr::onnx_ocr::PaddlePackPaths::for_pack_with_det(
+                &cfg.ocr_model_dir,
+                crate::ocr::onnx_ocr::paddle_pack_for_lang(&cfg.source_lang),
+                cfg.paddle_high_accuracy_det,
+            )
+            .is_rec_ready();
+            let allow_det_upgrade =
+                rec_ready && cfg.auto_download_model && !cfg.paddle_high_accuracy_det;
+            match PaddleOnnxOcrBackend::load_with_det(
                 &cfg.ocr_model_dir,
                 &cfg.source_lang,
-                false,
+                allow_det_upgrade,
                 cfg.nmt_intra_threads,
-            ) {
+                cfg.paddle_high_accuracy_det,
+            )
+            .or_else(|_| {
+                PaddleOnnxOcrBackend::load_with_det(
+                    &cfg.ocr_model_dir,
+                    &cfg.source_lang,
+                    false,
+                    cfg.nmt_intra_threads,
+                    cfg.paddle_high_accuracy_det,
+                )
+            }) {
                 Ok(p) => Box::new(p),
                 Err(err) => {
                     tracing::warn!(error = %err, "PaddleOCR ONNX pack not ready; falling back to WinRT OCR");
@@ -1656,7 +1993,12 @@ fn ocr_nmt_worker_loop(
             }
         }
         OcrEngineMode::MangaOcr => {
-            match MangaOcrBackend::load(&cfg.ocr_model_dir, false, cfg.nmt_intra_threads) {
+            match MangaOcrBackend::load_with_det(
+                &cfg.ocr_model_dir,
+                false,
+                cfg.nmt_intra_threads,
+                cfg.paddle_high_accuracy_det,
+            ) {
                 Ok(m) => Box::new(m),
                 Err(err) => {
                     tracing::warn!(error = %err, "MangaOCR ONNX model not ready; falling back to WinRT OCR");
@@ -1720,21 +2062,42 @@ fn ocr_nmt_worker_loop(
             let route = resolve_offline_route(&cfg.source_lang, &cfg.target_lang);
             let route_ready =
                 is_offline_route_ready(&cfg.model_dir, &cfg.source_lang, &cfg.target_lang);
-            if !route.is_supported() || !route_ready {
+            if !route.is_supported() {
+                let reason = format!(
+                    "No offline translation pack supports {} -> {}. Choose Ultra-Lite or BYOK Ollama in the Control Center.",
+                    cfg.source_lang, cfg.target_lang
+                );
+                *last_error.write() = Some(reason.clone());
+                tracing::warn!(
+                    src = %cfg.source_lang,
+                    dst = %cfg.target_lang,
+                    supported = false,
+                    "offline route unsupported; waiting for an explicit translator choice"
+                );
+                Arc::new(DisabledTranslator {
+                    label: "offline route unavailable",
+                    reason,
+                })
+            } else {
+                if !route_ready && !cfg.auto_download_model {
+                    tracing::warn!(
+                        src = %cfg.source_lang,
+                        dst = %cfg.target_lang,
+                        "offline route pack missing; download consent is required before translation"
+                    );
+                }
                 tracing::info!(
                     src = %cfg.source_lang,
                     dst = %cfg.target_lang,
-                    supported = route.is_supported(),
                     ready = route_ready,
-                    "offline INT8 pack not installed or pair outside registry; using UltraLite online fallback"
+                    auto_download = cfg.auto_download_model,
+                    "initializing selected offline translation route"
                 );
-                Arc::new(UltraLiteTranslator::new(&cfg.source_lang, &cfg.target_lang))
-            } else {
                 match MultiPairOfflineTranslator::load_for_pair(
                     &cfg.model_dir,
                     &cfg.source_lang,
                     &cfg.target_lang,
-                    false,
+                    cfg.auto_download_model,
                     cfg.nmt_intra_threads,
                     cfg.max_decode_tokens,
                 ) {
@@ -1749,7 +2112,8 @@ fn ocr_nmt_worker_loop(
                     }
                     Err(err) => {
                         let reason = format!("Offline translation is unavailable: {err}");
-                        tracing::error!(%err, "offline translator initialization failed");
+                        *last_error.write() = Some(reason.clone());
+                        tracing::error!(%err, auto_download = cfg.auto_download_model, "offline translator initialization failed");
                         Arc::new(DisabledTranslator {
                             label: "offline model unavailable",
                             reason,
@@ -1791,6 +2155,7 @@ fn ocr_nmt_worker_loop(
     let translator = CachedTranslator::new(active_backend, cache, Arc::clone(&telemetry));
     let idle_unload = Duration::from_secs(cfg.idle_unload_secs);
     let mut whisper_recognizer: Option<WhisperOnnxRecognizer> = None;
+    let mut audio_pair_translator: Option<(String, MultiPairOfflineTranslator)> = None;
     let mut audio_caption_seq = 900_000u64;
     let mut last_scan_finished: Option<Instant> = None;
     let mut trimmed_after_scan = true;
@@ -1875,33 +2240,52 @@ fn ocr_nmt_worker_loop(
                             let eff_src = detected_lang.unwrap_or(cfg.source_lang.as_str());
                             let already_target = eff_src.eq_ignore_ascii_case(&cfg.target_lang)
                                 || is_already_target_language(&spoken, eff_src, &cfg.target_lang);
+                            let lang_diverged = !(eff_src.eq_ignore_ascii_case("auto")
+                                || eff_src.eq_ignore_ascii_case(&cfg.source_lang)
+                                || (cfg.source_lang.eq_ignore_ascii_case("auto")
+                                    && eff_src.eq_ignore_ascii_case("en")));
 
                             let translated_opt = if already_target {
                                 Some(spoken.clone())
-                            } else if cfg.source_lang.eq_ignore_ascii_case("auto")
+                            } else if lang_diverged
                                 && cfg.translator_mode == TranslatorMode::Offline
-                                && !eff_src.eq_ignore_ascii_case("en")
-                                && !eff_src.eq_ignore_ascii_case("auto")
                             {
-                                // Speech was detected in a non-English language while `source_lang=auto`
-                                // locked the default offline worker to `en -> dst`: route cleanly via
-                                // installed offline pack if present, else online fallback.
+                                // Speech was detected in a language different from the primary
+                                // offline translator's configured source (e.g. Italian/Japanese
+                                // film while `source_lang` was `"auto"` or `"en"`): reuse a cached
+                                // local offline pair if installed, else route cleanly online.
                                 if is_offline_route_ready(&cfg.model_dir, eff_src, &cfg.target_lang)
-                                    && let Ok(pair_tr) = MultiPairOfflineTranslator::load_for_pair(
-                                        &cfg.model_dir,
-                                        eff_src,
-                                        &cfg.target_lang,
-                                        false,
-                                        cfg.nmt_intra_threads,
-                                        cfg.max_decode_tokens,
-                                    )
                                 {
-                                    pair_tr.translate_one(&spoken).ok()
+                                    let needs_load = audio_pair_translator
+                                        .as_ref()
+                                        .is_none_or(|(k, _)| !k.eq_ignore_ascii_case(eff_src));
+                                    if needs_load {
+                                        audio_pair_translator =
+                                            MultiPairOfflineTranslator::load_for_pair(
+                                                &cfg.model_dir,
+                                                eff_src,
+                                                &cfg.target_lang,
+                                                false,
+                                                cfg.nmt_intra_threads,
+                                                cfg.max_decode_tokens,
+                                            )
+                                            .ok()
+                                            .map(|tr| (eff_src.to_string(), tr));
+                                    }
+                                    audio_pair_translator.as_ref().and_then(|(_, pair_tr)| {
+                                        pair_tr.translate_one(&spoken).ok()
+                                    })
                                 } else {
                                     UltraLiteTranslator::new(eff_src, &cfg.target_lang)
                                         .translate_one(&spoken)
                                         .ok()
                                 }
+                            } else if lang_diverged
+                                && cfg.translator_mode == TranslatorMode::UltraLite
+                            {
+                                UltraLiteTranslator::new(eff_src, &cfg.target_lang)
+                                    .translate_one(&spoken)
+                                    .ok()
                             } else {
                                 translator
                                     .translate_batch_cached(std::slice::from_ref(&spoken))
@@ -1962,8 +2346,7 @@ fn ocr_nmt_worker_loop(
             }
             WorkerEvent::Idle => {
                 if !trimmed_after_scan
-                    && last_scan_finished
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+                    && last_scan_finished.is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
                 {
                     trim_process_working_set();
                     trimmed_after_scan = true;
@@ -1971,8 +2354,12 @@ fn ocr_nmt_worker_loop(
                 if let Some(ref local) = offline_translator {
                     local.maybe_unload_if_idle(idle_unload);
                 }
+                ocr.maybe_unload_if_idle(idle_unload);
                 if let Some(ref w) = whisper_recognizer {
                     w.maybe_unload_if_idle(idle_unload);
+                }
+                if let Some((_, ref pair_tr)) = audio_pair_translator {
+                    pair_tr.maybe_unload_if_idle(idle_unload);
                 }
                 continue;
             }
@@ -2037,9 +2424,15 @@ fn ocr_nmt_worker_loop(
 
         match ocr_res {
             Ok(lines) => {
+                tracing::info!(
+                    visible_in_capture = cfg.visible_in_capture,
+                    ocr_lines = lines.len(),
+                    ocr_engine = ?cfg.ocr_engine,
+                    "live trace: OCR completed"
+                );
                 let host_hwnd = excluded_host_hwnd.load(Ordering::Acquire);
                 let host_rect = host_window_local_rect(host_hwnd, cfg.monitor_index);
-                let merged: Vec<_> = merge_lines_to_blocks_with_colors(
+                let merged_candidates = merge_lines_to_blocks_with_colors(
                     &lines,
                     line_colors.as_deref(),
                     job_offset_x,
@@ -2047,16 +2440,31 @@ fn ocr_nmt_worker_loop(
                     &cfg.source_lang,
                     &cfg.target_lang,
                     cfg.manga_mode,
-                )
-                .into_iter()
-                .filter(|blk| {
-                    // Only suppress OCR blocks actually visible on our host Control Center window
-                    // (respecting Win32 Z-order so a foreground browser/game over a maximized
-                    // Control Center is NEVER suppressed!).
-                    !is_block_on_visible_host_window(host_hwnd, host_rect, cfg.monitor_index, blk.rect)
-                })
-                .collect();
+                );
+                let merged_candidate_count = merged_candidates.len();
+                let merged: Vec<_> = merged_candidates
+                    .into_iter()
+                    .filter(|blk| {
+                        // Only suppress OCR blocks actually visible on our host Control Center window
+                        // (respecting Win32 Z-order so a foreground browser/game over a maximized
+                        // Control Center is NEVER suppressed!).
+                        !is_block_on_visible_host_window(
+                            host_hwnd,
+                            host_rect,
+                            cfg.monitor_index,
+                            blk.rect,
+                        )
+                    })
+                    .collect();
                 let sources: Vec<String> = merged.iter().map(|b| b.source_text.clone()).collect();
+                tracing::info!(
+                    visible_in_capture = cfg.visible_in_capture,
+                    ocr_lines = lines.len(),
+                    merger_candidates = merged_candidate_count,
+                    merged_blocks = merged.len(),
+                    host_window_suppressed = merged_candidate_count.saturating_sub(merged.len()),
+                    "live trace: OCR merged blocks"
+                );
                 // Precompute scroll-invariant neighbor expansion limits against ALL detected OCR
                 // blocks before streaming Wave 1 so early waves never grow and then shrink when
                 // neighboring waves arrive 50 ms later.
@@ -2069,65 +2477,90 @@ fn ocr_nmt_worker_loop(
 
                 if !sources.is_empty() {
                     let (mut resolved, misses) = translator.split_cached(&sources);
-                    let publish_current = |resolved_slice: &[Option<String>], is_final_wave: bool| {
-                        let now_ms = start_instant.elapsed().as_millis() as u64;
-                        let blocks: Vec<TrackedBlock> = merged
-                            .iter()
-                            .enumerate()
-                            .zip(resolved_slice.iter())
-                            .filter_map(|((idx, blk), opt_tr)| {
-                                let tr = opt_tr.as_deref()?.trim();
-                                if tr.is_empty() || is_effectively_same_text(&blk.source_text, tr) {
-                                    return None;
-                                }
-                                let (max_expand_w, max_expand_h) = precomputed_limits
-                                    .get(idx)
-                                    .copied()
-                                    .unwrap_or((0.0, 0.0));
-                                Some(TrackedBlock {
-                                    id: 0,
-                                    rect: blk.rect,
-                                    source_hash: blk.source_hash,
-                                    source_text: blk.source_text.clone(),
-                                    translated_text: tr.to_string(),
-                                    bg_color: RgbaColor::DARK_BG,
-                                    fg_color: RgbaColor::LIGHT_TEXT,
-                                    avg_line_height: blk.avg_line_height,
-                                    max_expand_w,
-                                    max_expand_h,
-                                    created_at_ms: now_ms,
-                                    last_seen_ms: now_ms,
-                                    hwnd: 0,
+                    let publish_current =
+                        |resolved_slice: &[Option<String>], is_final_wave: bool| {
+                            let now_ms = start_instant.elapsed().as_millis() as u64;
+                            let mut missing_nmt_outputs = 0usize;
+                            let mut same_text_outputs = 0usize;
+                            let blocks: Vec<TrackedBlock> = merged
+                                .iter()
+                                .enumerate()
+                                .zip(resolved_slice.iter())
+                                .filter_map(|((idx, blk), opt_tr)| {
+                                    let Some(tr) = opt_tr.as_deref() else {
+                                        missing_nmt_outputs += 1;
+                                        return None;
+                                    };
+                                    let tr = tr.trim();
+                                    if tr.is_empty() {
+                                        missing_nmt_outputs += 1;
+                                        return None;
+                                    }
+                                    if is_effectively_same_text(&blk.source_text, tr) {
+                                        same_text_outputs += 1;
+                                        return None;
+                                    }
+                                    let (max_expand_w, max_expand_h) =
+                                        precomputed_limits.get(idx).copied().unwrap_or((0.0, 0.0));
+                                    Some(TrackedBlock {
+                                        id: 0,
+                                        rect: blk.rect,
+                                        source_hash: blk.source_hash,
+                                        source_text: blk.source_text.clone(),
+                                        translated_text: tr.to_string(),
+                                        bg_color: RgbaColor::DARK_BG,
+                                        fg_color: RgbaColor::LIGHT_TEXT,
+                                        avg_line_height: blk.avg_line_height,
+                                        max_expand_w,
+                                        max_expand_h,
+                                        created_at_ms: now_ms,
+                                        last_seen_ms: now_ms,
+                                        hwnd: 0,
+                                    })
                                 })
-                            })
-                            .collect();
-                        if let Some(first) = blocks.first() {
+                                .collect();
                             tracing::info!(
-                                ocr_ms,
-                                nmt_ms = telemetry.last_nmt_ms.load(Ordering::Relaxed),
-                                blocks = blocks.len(),
-                                is_final_wave,
-                                x = first.rect.x,
-                                y = first.rect.y,
-                                src = %first.source_text,
-                                tr = %first.translated_text,
-                                "overlay blocks painted"
+                                visible_in_capture = cfg.visible_in_capture,
+                                source_blocks = merged.len(),
+                                translated_blocks = blocks.len(),
+                                missing_nmt_outputs,
+                                same_text_outputs,
+                                final_wave = is_final_wave,
+                                "live trace: translation results"
                             );
-                        }
-                        let scan_result = ScanResult {
-                            roi: job_roi,
-                            scroll_x: job_scroll_x,
-                            scroll_y: job_scroll_y,
-                            abort_epoch: job_abort_epoch,
-                            is_final_wave,
-                            blocks,
+                            if blocks.is_empty() && is_final_wave {
+                                tracing::warn!(
+                                    source_blocks = merged.len(),
+                                    "empty final translation wave dropped; keeping current overlay"
+                                );
+                                return;
+                            }
+                            if let Some(first) = blocks.first() {
+                                tracing::info!(
+                                    ocr_ms,
+                                    nmt_ms = telemetry.last_nmt_ms.load(Ordering::Relaxed),
+                                    blocks = blocks.len(),
+                                    is_final_wave,
+                                    x = first.rect.x,
+                                    y = first.rect.y,
+                                    "overlay blocks painted"
+                                );
+                            }
+                            let scan_result = ScanResult {
+                                roi: job_roi,
+                                scroll_x: job_scroll_x,
+                                scroll_y: job_scroll_y,
+                                abort_epoch: job_abort_epoch,
+                                is_final_wave,
+                                blocks,
+                            };
+                            if is_final_wave {
+                                let _ =
+                                    res_tx.send_timeout(scan_result, Duration::from_millis(250));
+                            } else {
+                                let _ = res_tx.try_send(scan_result);
+                            }
                         };
-                        if is_final_wave {
-                            let _ = res_tx.send_timeout(scan_result, Duration::from_millis(250));
-                        } else {
-                            let _ = res_tx.try_send(scan_result);
-                        }
-                    };
 
                     if misses.is_empty() {
                         // All blocks resolved from L1 cache (< 1 ms) -> single final snap wave!
@@ -2165,7 +2598,9 @@ fn ocr_nmt_worker_loop(
                                 break;
                             }
                             let batch_cap = if cfg.translator_mode == TranslatorMode::Offline {
-                                4
+                                // Keep the first center-viewport wave small for fast first paint;
+                                // larger follow-up waves reduce session-call/streaming overhead.
+                                if offset == 0 { 4 } else { 8 }
                             } else {
                                 ordered_misses.len()
                             };
@@ -2193,6 +2628,13 @@ fn ocr_nmt_worker_loop(
                                     }
                                 }
                                 Err(err) => {
+                                    tracing::warn!(
+                                        visible_in_capture = cfg.visible_in_capture,
+                                        translation_inputs = chunk_len,
+                                        translations_returned = 0,
+                                        error = %err,
+                                        "live trace: NMT batch returned no translations"
+                                    );
                                     failed_err = Some(err);
                                     break;
                                 }
@@ -2203,7 +2645,8 @@ fn ocr_nmt_worker_loop(
                             tracing::warn!(error = %err, "NMT batch translation failed");
                         }
                     }
-                } else {
+                } else if lines.is_empty() {
+                    // A genuine no-text OCR pass may clear stale text after a page replacement.
                     let _ = res_tx.send_timeout(
                         ScanResult {
                             roi: job_roi,
@@ -2214,6 +2657,16 @@ fn ocr_nmt_worker_loop(
                             blocks: Vec::new(),
                         },
                         Duration::from_millis(250),
+                    );
+                } else {
+                    // OCR did see lines, but the merger/host guard removed every candidate. This
+                    // is not reliable evidence that the underlying page is blank; don't publish
+                    // an empty final wave that erases the currently visible translations.
+                    tracing::warn!(
+                        ocr_lines = lines.len(),
+                        source_lang = %cfg.source_lang,
+                        target_lang = %cfg.target_lang,
+                        "all OCR lines were filtered; keeping current overlay"
                     );
                 }
             }
@@ -2426,7 +2879,12 @@ fn foreground_content_viewport_rect(
         return Some(work_area);
     }
 
-    let mut local = RectF::new((origin.x - mon.left) as f32, (origin.y - mon.top) as f32, cw, ch);
+    let mut local = RectF::new(
+        (origin.x - mon.left) as f32,
+        (origin.y - mon.top) as f32,
+        cw,
+        ch,
+    );
     let class_name = String::from_utf16_lossy(&class_buf[..class_len.min(class_buf.len())]);
     let is_browser = class_name == "Chrome_WidgetWin_1"
         || class_name == "MozillaWindowClass"
@@ -2555,11 +3013,11 @@ fn sample_line_ink_colors_bgra(
             let mut sum = (0.0f32, 0.0f32, 0.0f32);
             let mut cnt = 0.0f32;
             for iy in 0..3 {
-                let sy = (r.y + r.height * (iy as f32 + 0.5) / 3.0)
-                    .clamp(0.0, (h - 1) as f32) as usize;
+                let sy =
+                    (r.y + r.height * (iy as f32 + 0.5) / 3.0).clamp(0.0, (h - 1) as f32) as usize;
                 for ix in 0..10 {
-                    let sx = (r.x + r.width * (ix as f32 + 0.5) / 10.0)
-                        .clamp(0.0, (w - 1) as f32) as usize;
+                    let sx = (r.x + r.width * (ix as f32 + 0.5) / 10.0).clamp(0.0, (w - 1) as f32)
+                        as usize;
                     let (cr, cg, cb) = px_rgb(sx, sy);
                     if (luma(cr, cg, cb) - bg_l).abs() >= 0.18 {
                         sum.0 += cr;
@@ -2598,6 +3056,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clean_frame_signature_ignores_same_pixels_and_detects_page_replacement() {
+        let mut before = vec![0u8; 64 * 64 * 4];
+        for px in before.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 20, 20, 255]);
+        }
+        let unchanged = CleanFrameSignature::from_bgra(64, 64, &before);
+        let same = CleanFrameSignature::from_bgra(64, 64, &before);
+        assert_eq!(unchanged.changed_fraction(&same), 0.0);
+
+        for y in 0..48usize {
+            for x in 0..48usize {
+                let i = (y * 64 + x) * 4;
+                before[i..i + 4].copy_from_slice(&[230, 230, 230, 255]);
+            }
+        }
+        let replaced = CleanFrameSignature::from_bgra(64, 64, &before);
+        assert!(unchanged.changed_fraction(&replaced) > 0.0);
+        assert!(unchanged.changed_bounds(&replaced).is_some());
+        assert!(unchanged.changed_bounds(&same).is_none());
+    }
+
+    #[test]
+    fn localized_clean_frame_change_has_a_bounded_rescan_region() {
+        let mut before = vec![0u8; 640 * 360 * 4];
+        for px in before.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 20, 20, 255]);
+        }
+        let prev = CleanFrameSignature::from_bgra(640, 360, &before);
+        for y in 120..180usize {
+            for x in 280..360usize {
+                let i = (y * 640 + x) * 4;
+                before[i..i + 4].copy_from_slice(&[230, 230, 230, 255]);
+            }
+        }
+        let curr = CleanFrameSignature::from_bgra(640, 360, &before);
+        let fraction = prev.changed_fraction(&curr);
+        let bounds = prev.changed_bounds(&curr).expect("localized pixel diff");
+        assert!(fraction < CLEAN_FRAME_MAJOR_CHANGE_THRESHOLD);
+        assert!(bounds.width < 640.0 && bounds.height < 360.0);
+        assert!(prev.has_changes_in_rect(&curr, bounds));
+        assert!(!prev.has_changes_in_rect(&curr, RectF::new(0.0, 0.0, 100.0, 100.0)));
+    }
+
+    #[test]
+    fn clean_frame_grid_detects_small_low_area_text_changes() {
+        let mut before = vec![18u8; 640 * 360 * 4];
+        for pixel in before.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        let prev = CleanFrameSignature::from_bgra(640, 360, &before);
+        // Simulate a small text glyph inside an otherwise unchanged page region.
+        for y in 142..150usize {
+            for x in 302..306usize {
+                let i = (y * 640 + x) * 4;
+                before[i..i + 4].copy_from_slice(&[232, 232, 232, 255]);
+            }
+        }
+        let curr = CleanFrameSignature::from_bgra(640, 360, &before);
+        assert!(prev.changed_fraction(&curr) > 0.0);
+        let changed = prev.changed_bounds(&curr).expect("small glyph pixel diff");
+        assert!(changed.width < 80.0 && changed.height < 80.0);
+        assert!(prev.has_changes_in_rect(&curr, RectF::new(290.0, 130.0, 40.0, 40.0)));
+    }
+
+    #[test]
     fn suppresses_unchanged_and_already_target_language_overlays() {
         assert!(is_effectively_same_text("Ayarlar", "ayarlar"));
         assert!(is_effectively_same_text("YouTube", "YouTube."));
@@ -2619,8 +3142,5 @@ mod tests {
         assert!(ctx.check_window_switch(200, "Visual Studio Code", false));
         // Window minimized -> INSTANT CLEAR!
         assert!(ctx.check_window_switch(200, "Visual Studio Code", true));
-        // Major non-scroll viewport visual replacement (>35%) -> INSTANT CLEAR!
-        assert!(!ctx.is_major_viewport_change(0.20));
-        assert!(ctx.is_major_viewport_change(0.42));
     }
 }

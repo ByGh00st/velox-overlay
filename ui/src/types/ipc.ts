@@ -59,6 +59,7 @@ export interface HotkeyConfig {
 export interface AppConfig {
   translator_mode: TranslatorMode;
   ocr_engine: OcrEngineMode;
+  paddle_high_accuracy_det?: boolean;
   manga_mode: boolean;
   subtitle_mode: boolean;
   audio_caption_mode: boolean;
@@ -94,6 +95,7 @@ export interface AppConfig {
   ocr_model_dir: string;
   audio_model_dir: string;
   auto_download_model: boolean;
+  diagnostic_logs_enabled: boolean;
   preferred_ocr_lang: string;
   block_ttl_ms: number;
 }
@@ -116,6 +118,7 @@ export interface EngineStatus {
   active_engine: string;
   offline_model_ready: boolean;
   offline_pair_supported: boolean;
+  session_online_fallback: boolean;
   offline_route_kind: "direct" | "pivot" | "unsupported" | string;
   offline_route_label: string;
   offline_missing_pairs: string[];

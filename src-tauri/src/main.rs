@@ -7,7 +7,7 @@ use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder};
-use tracing_subscriber::EnvFilter;
+mod diagnostic_log;
 
 use velox_overlay::audio::wasapi::{AudioDeviceInfo, AudioTargetWindow};
 use velox_overlay::capture::monitors::MonitorDescriptor;
@@ -57,12 +57,15 @@ async fn save_config(
     if !is_valid_target_lang(&config.target_lang) {
         return Err(format!("geçersiz hedef dil: {}", config.target_lang));
     }
+    let diagnostics_enabled = config.diagnostic_logs_enabled;
     let ctrl = Arc::clone(&state.0);
-    tauri::async_runtime::spawn_blocking(move || {
+    let saved = tauri::async_runtime::spawn_blocking(move || {
         ctrl.update_config(config).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("save_config join error: {e}"))?
+    .map_err(|e| format!("save_config join error: {e}"))??;
+    diagnostic_log::set_enabled(diagnostics_enabled);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -89,6 +92,20 @@ async fn stop_overlay(state: State<'_, ManagedController>) -> Result<EngineStatu
     })
     .await
     .map_err(|e| format!("stop_overlay join error: {e}"))
+}
+
+#[tauri::command]
+async fn use_online_fallback_for_session(
+    state: State<'_, ManagedController>,
+) -> Result<EngineStatusDto, String> {
+    let ctrl = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        ctrl.use_online_fallback_for_session()
+            .map_err(|e| e.to_string())?;
+        Ok(ctrl.status())
+    })
+    .await
+    .map_err(|e| format!("online fallback selection join error: {e}"))?
 }
 
 #[tauri::command]
@@ -440,26 +457,16 @@ fn show_or_recreate_main_window(app: &AppHandle) {
 }
 
 fn main() {
-    // Install panic hook writing diagnostics to `%LOCALAPPDATA%\velox-overlay\crash.log`
-    // so unexpected worker panics are recorded cleanly instead of disappearing silently.
-    std::panic::set_hook(Box::new(|info| {
-        let log_dir = velox_overlay::config::default_app_data_dir();
-        let _ = std::fs::create_dir_all(&log_dir);
-        let msg = format!("[velox-panic] {info}\n");
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_dir.join("crash.log"))
-            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
-    }));
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    // Runtime logs default to WARN and produce no files unless Diagnostics is enabled in Settings.
+    diagnostic_log::initialize();
 
     let controller = Arc::new(OverlayController::new());
+    diagnostic_log::set_enabled(controller.config().diagnostic_logs_enabled);
+    std::panic::set_hook(Box::new(|info| {
+        if diagnostic_log::is_enabled() {
+            tracing::error!(panic = %info, "application panic");
+        }
+    }));
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let explicit_quit = Arc::new(AtomicBool::new(false));
     let quit_flag_menu = Arc::clone(&explicit_quit);
@@ -568,6 +575,7 @@ fn main() {
             save_config,
             start_overlay,
             stop_overlay,
+            use_online_fallback_for_session,
             toggle_visible,
             toggle_paused,
             force_rescan,

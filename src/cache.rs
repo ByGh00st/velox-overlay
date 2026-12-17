@@ -108,7 +108,10 @@ mod tests {
     #[test]
     fn normalizes_whitespace_and_hits_cache() {
         let cache = TranslationCache::new(64);
-        cache.insert("Hello   world\nfrom   Rust", "Rust'tan merhaba dünya".to_string());
+        cache.insert(
+            "Hello   world\nfrom   Rust",
+            "Rust'tan merhaba dünya".to_string(),
+        );
 
         let hit = cache.get("  Hello world from Rust  ");
         assert_eq!(hit.as_deref(), Some("Rust'tan merhaba dünya"));

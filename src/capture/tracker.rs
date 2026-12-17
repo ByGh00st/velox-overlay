@@ -74,6 +74,7 @@ pub fn cluster_dirty_rects(
 pub struct ScrollTracker {
     screen_w: f32,
     screen_h: f32,
+    client_viewport_area: f32,
     velocity_threshold_px: f32,
     settle_delay_ms: u64,
     idle_rescan_ms: u64,
@@ -82,6 +83,7 @@ pub struct ScrollTracker {
 
     is_scrolling: bool,
     pending_rescan_after_motion: bool,
+    pending_dirty_rescan: bool,
     unverified_shift_accum: f32,
     scroll_since_last_scan: f32,
     last_scan_was_post_scroll: bool,
@@ -106,6 +108,7 @@ impl ScrollTracker {
         Self {
             screen_w: screen_w as f32,
             screen_h: screen_h as f32,
+            client_viewport_area: ((screen_w as f32) * (screen_h as f32)).max(1.0),
             velocity_threshold_px,
             settle_delay_ms,
             idle_rescan_ms,
@@ -113,6 +116,7 @@ impl ScrollTracker {
             subtitle_mode: false,
             is_scrolling: false,
             pending_rescan_after_motion: true,
+            pending_dirty_rescan: false,
             unverified_shift_accum: 0.0,
             scroll_since_last_scan: 0.0,
             last_scan_was_post_scroll: false,
@@ -128,19 +132,46 @@ impl ScrollTracker {
     pub fn resize(&mut self, screen_w: u32, screen_h: u32) {
         self.screen_w = screen_w as f32;
         self.screen_h = screen_h as f32;
+        self.client_viewport_area = (self.screen_w * self.screen_h).max(1.0);
         self.blocks.clear();
         self.pending_rescan_after_motion = true;
+        self.pending_dirty_rescan = false;
         self.unverified_shift_accum = 0.0;
         self.scroll_since_last_scan = 0.0;
         self.has_unverified_changes = true;
     }
 
+    /// Updates the active foreground window's client viewport area (in physical px²) so
+    /// page-turn & dirty-coverage heuristics remain identical across 16:9, 21:9 ultrawide,
+    /// 4K, and windowed readers.
+    pub fn set_client_viewport_area(&mut self, area: f32) {
+        let max_area = (self.screen_w * self.screen_h).max(1.0);
+        self.client_viewport_area = area.clamp(16_384.0, max_area);
+    }
+
     pub fn force_full_rescan(&mut self) {
         self.pending_rescan_after_motion = true;
+        self.pending_dirty_rescan = false;
         self.has_unverified_changes = true;
         self.pending_dirty_clusters.clear();
         self.last_scan_ms = 0;
         self.last_full_scan_ms = 0;
+    }
+
+    /// Drops dirty rectangles proven to be overlay-only by a clean underlying-frame comparison.
+    /// Existing translations and the last completed scan remain intact.
+    pub fn discard_pending_dirty_changes(&mut self, now_ms: u64) {
+        self.pending_dirty_clusters.clear();
+        self.pending_dirty_rescan = false;
+        self.pending_rescan_after_motion = false;
+        self.is_scrolling = false;
+        self.unverified_shift_accum = 0.0;
+        self.scroll_since_last_scan = 0.0;
+        self.last_scan_was_post_scroll = false;
+        self.has_unverified_changes = false;
+        self.last_scan_ms = now_ms;
+        self.last_full_scan_ms = now_ms;
+        self.last_motion_ms = now_ms;
     }
 
     pub fn clear_blocks(&mut self) {
@@ -203,16 +234,30 @@ impl ScrollTracker {
         dirty_rects: &[RectF],
         ocr_busy: bool,
     ) -> ScanDecision {
+        self.on_frame_with_scroll_activity(now_ms, motion, dirty_rects, ocr_busy, false)
+    }
+
+    pub fn on_frame_with_scroll_activity(
+        &mut self,
+        now_ms: u64,
+        motion: MotionVector,
+        dirty_rects: &[RectF],
+        ocr_busy: bool,
+        active_scroll: bool,
+    ) -> ScanDecision {
         if self.subtitle_mode {
             let subtitle_ttl = self.block_ttl_ms.min(4_500);
-            self.blocks
-                .retain(|b| now_ms.saturating_sub(b.last_seen_ms) <= subtitle_ttl);
+            if !ocr_busy {
+                self.blocks
+                    .retain(|b| now_ms.saturating_sub(b.last_seen_ms) <= subtitle_ttl);
+            }
 
             if ocr_busy {
                 return ScanDecision::Skip;
             }
             const SUBTITLE_POLL_MS: u64 = 200;
-            if self.last_scan_ms == 0 || now_ms.saturating_sub(self.last_scan_ms) >= SUBTITLE_POLL_MS
+            if self.last_scan_ms == 0
+                || now_ms.saturating_sub(self.last_scan_ms) >= SUBTITLE_POLL_MS
             {
                 self.last_scan_ms = now_ms;
                 return ScanDecision::ScanRoi(Self::default_subtitle_band(
@@ -226,8 +271,9 @@ impl ScrollTracker {
         // Shift tracked blocks immediately on motion for 60-240Hz visual lock.
         let mag = motion.magnitude_l1();
         let prev_motion_ms = self.last_motion_ms;
+        let motion_floor = if active_scroll { 0.01 } else { 0.35 };
         if motion.source != MotionSource::None
-            && mag >= 0.35
+            && mag >= motion_floor
             && motion.dx.is_finite()
             && motion.dy.is_finite()
         {
@@ -252,58 +298,87 @@ impl ScrollTracker {
         } else {
             now_ms.saturating_sub(prev_motion_ms).clamp(4, 33)
         };
-        let eff_velocity_threshold =
-            (self.velocity_threshold_px * (dt_ms as f32 / 16.67)).clamp(0.6, self.velocity_threshold_px);
+        let eff_velocity_threshold = (self.velocity_threshold_px * (dt_ms as f32 / 16.67))
+            .clamp(0.6, self.velocity_threshold_px);
         let sustained_steady_scroll = motion.source != MotionSource::None
             && mag >= 0.35
             && prev_motion_ms > 0
             && now_ms.saturating_sub(prev_motion_ms) <= 60
             && self.unverified_shift_accum >= 6.0;
-        if mag >= eff_velocity_threshold || sustained_steady_scroll {
+        if (active_scroll && mag >= 0.01)
+            || mag >= eff_velocity_threshold
+            || sustained_steady_scroll
+        {
             self.is_scrolling = true;
             self.pending_rescan_after_motion = true;
             self.last_motion_ms = now_ms;
             self.pending_dirty_clusters.clear();
-            // Cruise-Scan for continuous reading-speed autoscroll (~40-350 px/sec): if the user
-            // steadily scrolls >= 240 px of new content into view without stopping (e.g. slow
-            // middle-click autoscroll on manga), trigger a clean full scan on the fly while
-            // keeping `is_scrolling = true` so `comp_dy` aligns every new bubble onto the glide!
-            let px_per_sec = mag * (1000.0 / (dt_ms as f32).max(4.0));
+            // Translate newly exposed content during wheel, touchpad, scrollbar, and autoscroll
+            // motion. Scan only the newly revealed edge strip so fast scrolls don't repeatedly
+            // re-OCR the whole page or clear already painted blocks.
             if !ocr_busy
-                && px_per_sec <= 420.0
-                && self.scroll_since_last_scan >= 240.0
-                && now_ms.saturating_sub(self.last_scan_ms) >= 350
+                && self.scroll_since_last_scan >= 120.0
+                && now_ms.saturating_sub(self.last_scan_ms) >= 180
             {
+                let strip = (self.scroll_since_last_scan + 64.0).clamp(120.0, 320.0);
                 self.scroll_since_last_scan = 0.0;
                 self.last_scan_ms = now_ms;
-                self.last_full_scan_ms = now_ms;
-                // Keep `last_scan_was_post_scroll = false` during mid-scroll cruise-scans so
-                // already-gliding blocks keep the 6px OCR micro-jitter deadband and never twitch
-                // when newly entered bubbles stream in.
                 self.last_scan_was_post_scroll = false;
-                return ScanDecision::ScanFull;
+                let roi = if motion.dy.abs() >= motion.dx.abs() {
+                    let h = strip.min(self.screen_h);
+                    let y = if motion.dy < 0.0 {
+                        self.screen_h - h
+                    } else {
+                        0.0
+                    };
+                    RectF::new(0.0, y, self.screen_w, h)
+                } else {
+                    let w = strip.min(self.screen_w);
+                    let x = if motion.dx < 0.0 {
+                        self.screen_w - w
+                    } else {
+                        0.0
+                    };
+                    RectF::new(x, 0.0, w, self.screen_h)
+                };
+                return ScanDecision::ScanRoi(roi);
             }
             return ScanDecision::Skip;
         }
 
-        // Cluster dirty rects spatially ONLY when not actively scrolling, awaiting post-scroll
-        // settle, or already running OCR — prevents scrollbar fade-out and in-flight repaints
-        // from triggering a redundant follow-up ScanRoi immediately after ScanFull finishes.
-        if !self.is_scrolling && !self.pending_rescan_after_motion && !ocr_busy {
-            let prev_clusters = self.pending_dirty_clusters.len();
-            cluster_dirty_rects(&mut self.pending_dirty_clusters, dirty_rects, 48.0, 12);
-            if !dirty_rects.is_empty()
-                && (self.pending_dirty_clusters.len() != prev_clusters
-                    || !self.pending_dirty_clusters.is_empty())
-            {
-                self.has_unverified_changes = true;
+        // Cluster dirty rects spatially when not actively scrolling or awaiting post-scroll settle.
+        // Resolution- and ultrawide-independent: evaluates coverage against the active foreground
+        // client area AND existing translated blocks. When `ocr_busy == true`, NEVER drop a
+        // meaningful content change (>= 12% of client area OR >= 50% of existing blocks covered):
+        // record it as `pending_dirty_rescan` so it triggers immediately once OCR frees up!
+        if !self.is_scrolling && !self.pending_rescan_after_motion && !dirty_rects.is_empty() {
+            let client_area = self.client_viewport_area.max(1.0);
+            let dirty_area: f32 = dirty_rects.iter().map(|r| r.area()).sum();
+            let dirty_client_frac = dirty_area / client_area;
+            let covered_blocks_frac = if self.blocks.is_empty() {
+                0.0
+            } else {
+                let hits = self
+                    .blocks
+                    .iter()
+                    .filter(|b| dirty_rects.iter().any(|d| d.intersection(b.rect).is_some()))
+                    .count();
+                hits as f32 / self.blocks.len() as f32
+            };
+            let meaningful_while_busy =
+                ocr_busy && (dirty_client_frac >= 0.12 || covered_blocks_frac >= 0.50);
+            if !ocr_busy || meaningful_while_busy {
+                let prev_clusters = self.pending_dirty_clusters.len();
+                cluster_dirty_rects(&mut self.pending_dirty_clusters, dirty_rects, 48.0, 12);
+                if self.pending_dirty_clusters.len() != prev_clusters
+                    || !self.pending_dirty_clusters.is_empty()
+                {
+                    self.has_unverified_changes = true;
+                    if meaningful_while_busy {
+                        self.pending_dirty_rescan = true;
+                    }
+                }
             }
-        }
-
-        // Only expire blocks when there were actual desktop updates; keep static pages painted forever.
-        if self.has_unverified_changes {
-            self.blocks
-                .retain(|b| now_ms.saturating_sub(b.last_seen_ms) <= self.block_ttl_ms);
         }
 
         if ocr_busy {
@@ -343,13 +418,12 @@ impl ScrollTracker {
         }
 
         // Spatially clustered dirty-rect localized scan (pop largest meaningful cluster).
-        // Use a calm 180ms minimum debounce on static hover/repaint updates so moving the mouse
-        // over links never triggers constant OCR churn, while post-scroll settle stays snappy.
-        let dirty_debounce_ms = self.settle_delay_ms.max(180);
-        if !self.pending_dirty_clusters.is_empty()
-            && now_ms.saturating_sub(self.last_scan_ms) >= dirty_debounce_ms
-        {
-            // Pick largest dirty cluster first; discard tiny cursor-only clusters.
+        // Resolution- and ultrawide-independent debounce:
+        // - Queued `pending_dirty_rescan` (arrived during `ocr_busy`): 0 ms extra wait!
+        // - Major page/panel/dialog changes (>= 12% of active client area OR >= 50% of existing
+        //   blocks overlapped): fast 35 ms debounce.
+        // - Small hovers/tooltips/clock ticks: calm 180 ms debounce so cursor moves never churn OCR.
+        if !self.pending_dirty_clusters.is_empty() {
             let best_idx = self
                 .pending_dirty_clusters
                 .iter()
@@ -358,41 +432,64 @@ impl ScrollTracker {
                 .map(|(i, _)| i);
 
             if let Some(idx) = best_idx {
-                let dirty = self.pending_dirty_clusters.swap_remove(idx);
-                if self.pending_dirty_clusters.is_empty() {
-                    self.has_unverified_changes = false;
-                }
-                let mut expanded = dirty.expanded(24.0, 24.0);
-                // Enclose every existing tracked block intersected by this dirty ROI so a partial
-                // repaint/hover NEVER slices a multi-line paragraph in half and makes it shrink.
-                let mut grew = true;
-                while grew {
-                    grew = false;
-                    for blk in &self.blocks {
-                        if blk.rect.intersection(expanded).is_some() {
-                            let enclosing = expanded.union(blk.rect.expanded(8.0, 8.0));
-                            if (enclosing.width - expanded.width).abs() > 0.5
-                                || (enclosing.height - expanded.height).abs() > 0.5
-                                || (enclosing.x - expanded.x).abs() > 0.5
-                                || (enclosing.y - expanded.y).abs() > 0.5
-                            {
-                                expanded = enclosing;
-                                grew = true;
+                let client_area = self.client_viewport_area.max(1.0);
+                let cand = self.pending_dirty_clusters[idx];
+                let largest_client_cov = cand.area() / client_area;
+                let hit_blocks = self
+                    .blocks
+                    .iter()
+                    .filter(|b| cand.intersection(b.rect).is_some())
+                    .count();
+                let single_block_flip_ok = self.blocks.len() != 1
+                    || largest_client_cov >= 0.12
+                    || cand.area() >= self.blocks[0].rect.area() * 2.5;
+                let covers_half_blocks = !self.blocks.is_empty()
+                    && hit_blocks * 2 >= self.blocks.len()
+                    && single_block_flip_ok;
+                let dirty_debounce_ms = if self.pending_dirty_rescan {
+                    0
+                } else if largest_client_cov >= 0.12 || covers_half_blocks {
+                    35
+                } else {
+                    self.settle_delay_ms.max(180)
+                };
+                if now_ms.saturating_sub(self.last_scan_ms) >= dirty_debounce_ms {
+                    self.pending_dirty_rescan = false;
+                    let dirty = self.pending_dirty_clusters.swap_remove(idx);
+                    if self.pending_dirty_clusters.is_empty() {
+                        self.has_unverified_changes = false;
+                    }
+                    let mut expanded = dirty.expanded(24.0, 24.0);
+                    // Enclose every existing tracked block intersected by this dirty ROI so a partial
+                    // repaint/hover NEVER slices a multi-line paragraph in half and makes it shrink.
+                    let mut grew = true;
+                    while grew {
+                        grew = false;
+                        for blk in &self.blocks {
+                            if blk.rect.intersection(expanded).is_some() {
+                                let enclosing = expanded.union(blk.rect.expanded(8.0, 8.0));
+                                if (enclosing.width - expanded.width).abs() > 0.5
+                                    || (enclosing.height - expanded.height).abs() > 0.5
+                                    || (enclosing.x - expanded.x).abs() > 0.5
+                                    || (enclosing.y - expanded.y).abs() > 0.5
+                                {
+                                    expanded = enclosing;
+                                    grew = true;
+                                }
                             }
                         }
                     }
-                }
-                if let Some(clamped) = expanded.clamp_to_bounds(self.screen_w, self.screen_h) {
-                    let screen_area = (self.screen_w * self.screen_h).max(1.0);
-                    self.last_scan_ms = now_ms;
-                    self.last_scan_was_post_scroll = false;
-                    if clamped.area() / screen_area > 0.60 {
-                        self.last_full_scan_ms = now_ms;
-                        self.pending_dirty_clusters.clear();
-                        self.has_unverified_changes = false;
-                        return ScanDecision::ScanFull;
+                    if let Some(clamped) = expanded.clamp_to_bounds(self.screen_w, self.screen_h) {
+                        self.last_scan_ms = now_ms;
+                        self.last_scan_was_post_scroll = false;
+                        if clamped.area() / client_area > 0.45 || covers_half_blocks {
+                            self.last_full_scan_ms = now_ms;
+                            self.pending_dirty_clusters.clear();
+                            self.has_unverified_changes = false;
+                            return ScanDecision::ScanFull;
+                        }
+                        return ScanDecision::ScanRoi(clamped);
                     }
-                    return ScanDecision::ScanRoi(clamped);
                 }
             }
         }
@@ -438,11 +535,14 @@ impl ScrollTracker {
     /// or duplicate-text stale blocks so two translations never stack on top of each other.
     pub fn upsert_wave_blocks(&mut self, now_ms: u64, new_blocks: Vec<TrackedBlock>) {
         let allow_pos_snap = self.last_scan_was_post_scroll;
+        let active_scroll = self.is_scrolling;
         for mut incoming in new_blocks {
-            if let Some(existing) = self.blocks.iter_mut().find(|k| {
-                is_duplicate_or_overlapping_block(k, &incoming)
-            }) {
-                apply_stabilized_update(existing, incoming, now_ms, allow_pos_snap);
+            if let Some(existing) = self
+                .blocks
+                .iter_mut()
+                .find(|k| is_duplicate_or_overlapping_block(k, &incoming))
+            {
+                apply_stabilized_update(existing, incoming, now_ms, allow_pos_snap, active_scroll);
                 continue;
             }
             if incoming.id == 0 {
@@ -453,6 +553,29 @@ impl ScrollTracker {
             self.blocks.push(incoming);
         }
         deduplicate_blocks(&mut self.blocks);
+    }
+
+    /// Appends OCR from a newly exposed scroll strip without allowing overlap cleanup to evict
+    /// any block already on screen. A nearby same-content result reuses its existing identity;
+    /// every other result receives a new identity and is appended. Existing blocks only leave
+    /// through `shift_blocks` after their rectangles move fully outside the viewport.
+    pub fn append_scroll_strip_blocks(&mut self, now_ms: u64, new_blocks: Vec<TrackedBlock>) {
+        for mut incoming in new_blocks {
+            let matching_index = self.blocks.iter().position(|existing| {
+                is_same_block_content(existing, &incoming)
+                    && existing.rect.iou(incoming.rect) >= 0.12
+            });
+            if let Some(index) = matching_index {
+                apply_stabilized_update(&mut self.blocks[index], incoming, now_ms, false, true);
+                continue;
+            }
+            if incoming.id == 0 {
+                incoming.id = NEXT_BLOCK_ID.fetch_add(1, Ordering::Relaxed);
+                incoming.created_at_ms = now_ms;
+            }
+            incoming.last_seen_ms = now_ms;
+            self.blocks.push(incoming);
+        }
     }
 
     /// Reconciles freshly translated blocks from `scanned_roi` with existing tracked blocks.
@@ -480,6 +603,7 @@ impl ScrollTracker {
         comp_shift_l1: f32,
     ) {
         let allow_pos_snap = self.last_scan_was_post_scroll;
+        let active_scroll = self.is_scrolling;
         self.last_scan_was_post_scroll = false;
         self.last_scan_ms = self.last_scan_ms.max(now_ms);
         if scanned_roi.is_none() {
@@ -532,7 +656,13 @@ impl ScrollTracker {
                 .iter_mut()
                 .find(|k| is_duplicate_or_overlapping_block(k, &incoming))
             {
-                apply_stabilized_update(existing_kept, incoming, now_ms, allow_pos_snap);
+                apply_stabilized_update(
+                    existing_kept,
+                    incoming,
+                    now_ms,
+                    allow_pos_snap,
+                    active_scroll,
+                );
                 continue;
             }
 
@@ -549,10 +679,10 @@ impl ScrollTracker {
                 .min_by(|a, b| {
                     let da = ((a.rect.y + a.rect.height * 0.5)
                         - (incoming.rect.y + incoming.rect.height * 0.5))
-                    .abs();
+                        .abs();
                     let db = ((b.rect.y + b.rect.height * 0.5)
                         - (incoming.rect.y + incoming.rect.height * 0.5))
-                    .abs();
+                        .abs();
                     da.total_cmp(&db)
                 });
             if let Some(prev) = matched {
@@ -567,7 +697,7 @@ impl ScrollTracker {
                     incoming.bg_color = prev.bg_color;
                     incoming.fg_color = prev.fg_color;
                 }
-                stabilize_block_geometry(prev, &mut incoming, allow_pos_snap);
+                stabilize_block_geometry(prev, &mut incoming, allow_pos_snap, active_scroll);
             } else if incoming.id == 0 {
                 incoming.id = NEXT_BLOCK_ID.fetch_add(1, Ordering::Relaxed);
                 incoming.created_at_ms = now_ms;
@@ -665,6 +795,7 @@ fn stabilize_block_geometry(
     prev: &TrackedBlock,
     incoming: &mut TrackedBlock,
     allow_pos_snap: bool,
+    active_scroll: bool,
 ) {
     if !is_same_block_content(prev, incoming) {
         return;
@@ -693,7 +824,13 @@ fn stabilize_block_geometry(
     }
     // Freeze OCR micro-jitter: `<= 6 px` on static/dirty/cruise scans, and `< 1.5 px` even on
     // post-scroll settle snaps so accurately tracked blocks never twitch ±1 px on settle.
-    let pos_deadband = if allow_pos_snap { 1.49 } else { 6.0 };
+    let pos_deadband = if active_scroll {
+        0.0
+    } else if allow_pos_snap {
+        1.49
+    } else {
+        6.0
+    };
     if dx <= pos_deadband && dy <= pos_deadband {
         incoming.rect.x = prev.rect.x;
         incoming.rect.y = prev.rect.y;
@@ -705,11 +842,12 @@ fn apply_stabilized_update(
     mut incoming: TrackedBlock,
     now_ms: u64,
     allow_pos_snap: bool,
+    active_scroll: bool,
 ) {
     let jumped_far = allow_pos_snap
         && ((incoming.rect.y - existing.rect.y).abs() > 12.0
             || (incoming.rect.x - existing.rect.x).abs() > 12.0);
-    stabilize_block_geometry(existing, &mut incoming, allow_pos_snap);
+    stabilize_block_geometry(existing, &mut incoming, allow_pos_snap, active_scroll);
     existing.rect = incoming.rect;
     if jumped_far {
         existing.bg_color = RgbaColor::DARK_BG;
@@ -807,12 +945,12 @@ mod tests {
 
     #[test]
     fn velocity_gate_pauses_ocr_during_scroll_and_resnaps_midscreen_via_l1_cache() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use crate::cache::TranslationCache;
         use crate::error::TranslateError;
         use crate::translate::{CachedTranslator, Translator};
         use crate::types::TelemetryCounters;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingTranslator(AtomicUsize);
         impl Translator for CountingTranslator {
@@ -852,8 +990,14 @@ mod tests {
             confidence: 0.9,
             source: MotionSource::GpuOpticalFlow,
         };
-        assert_eq!(tracker.on_frame(116, scroll, &[], false), ScanDecision::Skip);
-        assert_eq!(tracker.on_frame(132, scroll, &[], false), ScanDecision::Skip);
+        assert_eq!(
+            tracker.on_frame(116, scroll, &[], false),
+            ScanDecision::Skip
+        );
+        assert_eq!(
+            tracker.on_frame(132, scroll, &[], false),
+            ScanDecision::Skip
+        );
         // Slightly drifted estimate (180.0 instead of exact 182.0).
         assert!((tracker.blocks()[0].rect.y - 180.0).abs() < 1e-3);
 
@@ -872,7 +1016,10 @@ mod tests {
         // Re-snap resolves mid-screen block strictly from L1 cache (0 redundant NMT calls!)
         // and snaps its coordinate to exact `182.0` while preserving its block ID.
         let (resolved, misses) = cached.split_cached(&["Hello world".to_string()]);
-        assert!(misses.is_empty(), "mid-screen block must hit L1 cache with zero NMT");
+        assert!(
+            misses.is_empty(),
+            "mid-screen block must hit L1 cache with zero NMT"
+        );
         assert_eq!(backend.0.load(Ordering::SeqCst), 1);
 
         let mut snapped = mk_block(0, 100.0, 182.0, h);
@@ -898,6 +1045,117 @@ mod tests {
         };
         tracker.on_frame(26, big_up, &[], false);
         assert!(tracker.blocks().is_empty());
+    }
+
+    #[test]
+    fn translated_blocks_do_not_expire_while_ocr_is_busy() {
+        let mut tracker = ScrollTracker::new(1920, 1080, 2.5, 90, 1_500, 100);
+        tracker.blocks.push(mk_block(1, 100.0, 200.0, 7));
+        tracker.has_unverified_changes = true;
+
+        assert_eq!(
+            tracker.on_frame(1_000, MotionVector::ZERO, &[], true),
+            ScanDecision::Skip
+        );
+        assert_eq!(tracker.blocks().len(), 1);
+
+        tracker.set_subtitle_mode(true);
+        tracker.blocks.push(mk_block(2, 100.0, 200.0, 8));
+        assert_eq!(
+            tracker.on_frame(2_000, MotionVector::ZERO, &[], true),
+            ScanDecision::Skip
+        );
+        assert_eq!(tracker.blocks().len(), 1);
+    }
+
+    #[test]
+    fn visible_blocks_are_not_expired_before_clean_frame_verification() {
+        let mut tracker = ScrollTracker::new(1920, 1080, 2.5, 90, 1_500, 100);
+        tracker.blocks.push(mk_block(1, 100.0, 200.0, 7));
+        tracker.last_scan_ms = 1;
+        tracker.last_full_scan_ms = 1;
+        tracker.has_unverified_changes = true;
+
+        let _ = tracker.on_frame(1_000, MotionVector::ZERO, &[], false);
+        assert_eq!(
+            tracker.blocks().len(),
+            1,
+            "only a verified scan may reconcile or remove visible blocks"
+        );
+    }
+
+    #[test]
+    fn mid_scroll_strip_upsert_preserves_existing_block_id_and_completed_fade() {
+        let mut tracker = ScrollTracker::new(1920, 1080, 2.5, 90, 1_500, 100);
+        let mut existing = mk_block(71, 320.0, 500.0, 71);
+        existing.created_at_ms = 0;
+        existing.last_seen_ms = 1_000;
+        tracker.blocks.push(existing);
+
+        let scroll = MotionVector {
+            dx: 0.0,
+            dy: -40.0,
+            confidence: 0.95,
+            source: MotionSource::GpuOpticalFlow,
+        };
+        let _ = tracker.on_frame_with_scroll_activity(1_010, scroll, &[], false, true);
+        let old_y = tracker.blocks()[0].rect.y;
+        let mut strip_block = mk_block(0, 320.0, 900.0, 72);
+        strip_block.source_text = "newly exposed line".into();
+        strip_block.translated_text = "yeni görünen satır".into();
+        strip_block.created_at_ms = 1_020;
+
+        tracker.append_scroll_strip_blocks(1_020, vec![strip_block]);
+        assert_eq!(tracker.blocks().len(), 2);
+        let preserved = tracker.blocks().iter().find(|b| b.id == 71).unwrap();
+        assert_eq!(preserved.rect.y, old_y);
+        assert_eq!(preserved.created_at_ms, 0);
+        let fade = (0.65 + 0.35 * (1_020u64.saturating_sub(preserved.created_at_ms) as f32 / 80.0))
+            .clamp(0.65, 1.0);
+        assert_eq!(fade, 1.0);
+    }
+
+    #[test]
+    fn active_scroll_keeps_subpixel_deceleration_tail_without_deadband() {
+        let mut tracker = ScrollTracker::new(1920, 1080, 2.5, 90, 1_500, 15_000);
+        tracker.blocks.push(mk_block(1, 100.0, 500.0, 7));
+        let deltas = [-5.0, -120.0, -0.4, 0.0];
+        for (i, dy) in deltas.into_iter().enumerate() {
+            let mv = if dy == 0.0 {
+                MotionVector::ZERO
+            } else {
+                MotionVector {
+                    dx: 0.0,
+                    dy,
+                    confidence: 0.95,
+                    source: MotionSource::GpuOpticalFlow,
+                }
+            };
+            let _ =
+                tracker.on_frame_with_scroll_activity(100 + i as u64 * 16, mv, &[], false, true);
+        }
+        assert!((tracker.blocks()[0].rect.y - 374.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn unchanged_clean_frame_preserves_blocks_and_disarms_forced_full_scan_loop() {
+        let mut tracker = ScrollTracker::new(1920, 1080, 2.5, 100, 1200, 15_000);
+        assert_eq!(
+            tracker.on_frame(10, MotionVector::ZERO, &[], false),
+            ScanDecision::ScanFull
+        );
+        tracker.reconcile_scan_results(20, None, vec![mk_block(1, 300.0, 200.0, 1)]);
+
+        tracker.force_full_rescan();
+        tracker.discard_pending_dirty_changes(100);
+
+        assert_eq!(tracker.blocks().len(), 1);
+        assert_eq!(
+            tracker.on_frame(150, MotionVector::ZERO, &[], false),
+            ScanDecision::Skip,
+            "a clean unchanged frame must settle the tracker until a new real update"
+        );
+        assert_eq!(tracker.blocks().len(), 1);
     }
 
     #[test]
@@ -986,7 +1244,11 @@ mod tests {
             RectF::new(60.0, 50.0, 30.0, 20.0),
         ];
         cluster_dirty_rects(&mut c2d, &[RectF::new(10.0, 25.0, 50.0, 35.0)], 15.0, 12);
-        assert_eq!(c2d.len(), 1, "2D transitive merge must collapse cleanly into 1 cluster");
+        assert_eq!(
+            c2d.len(),
+            1,
+            "2D transitive merge must collapse cleanly into 1 cluster"
+        );
 
         cluster_dirty_rects(&mut clusters, &bridge, 48.0, 12);
         cluster_dirty_rects(&mut clusters2, &bridge, 48.0, 12);
@@ -1065,11 +1327,28 @@ mod tests {
         assert_eq!(tracker.blocks().len(), 1);
         let locked = &tracker.blocks()[0];
         assert_eq!(locked.id, 1);
-        assert!((locked.rect.x - 300.0).abs() < 1e-4, "x must remain locked, got {}", locked.rect.x);
-        assert!((locked.rect.y - 240.0).abs() < 1e-4, "y must remain locked, got {}", locked.rect.y);
-        assert!((locked.rect.width - 520.0).abs() < 1e-4, "width must remain locked");
-        assert!((locked.rect.height - 84.0).abs() < 1e-4, "height must remain locked");
-        assert!((locked.avg_line_height - 19.0).abs() < 1e-4, "avg_line_height must remain locked");
+        assert!(
+            (locked.rect.x - 300.0).abs() < 1e-4,
+            "x must remain locked, got {}",
+            locked.rect.x
+        );
+        assert!(
+            (locked.rect.y - 240.0).abs() < 1e-4,
+            "y must remain locked, got {}",
+            locked.rect.y
+        );
+        assert!(
+            (locked.rect.width - 520.0).abs() < 1e-4,
+            "width must remain locked"
+        );
+        assert!(
+            (locked.rect.height - 84.0).abs() < 1e-4,
+            "height must remain locked"
+        );
+        assert!(
+            (locked.avg_line_height - 19.0).abs() < 1e-4,
+            "avg_line_height must remain locked"
+        );
         assert!((locked.max_expand_w - 560.0).abs() < 1e-4);
         assert!((locked.max_expand_h - 110.0).abs() < 1e-4);
     }
@@ -1176,13 +1455,22 @@ mod tests {
             source: MotionSource::GpuOpticalFlow,
         };
         let scrollbar_dirty = [RectF::new(1900.0, 200.0, 16.0, 240.0)];
-        assert_eq!(tracker.on_frame(100, step, &scrollbar_dirty, false), ScanDecision::Skip);
-        assert_eq!(tracker.on_frame(105, step, &scrollbar_dirty, false), ScanDecision::Skip);
+        assert_eq!(
+            tracker.on_frame(100, step, &scrollbar_dirty, false),
+            ScanDecision::Skip
+        );
+        assert_eq!(
+            tracker.on_frame(105, step, &scrollbar_dirty, false),
+            ScanDecision::Skip
+        );
         assert!(
             tracker.is_scrolling(),
             "200 Hz -1.2px/5ms scroll (240 px/s) must engage velocity gate"
         );
-        assert_eq!(tracker.on_frame(110, step, &scrollbar_dirty, false), ScanDecision::Skip);
+        assert_eq!(
+            tracker.on_frame(110, step, &scrollbar_dirty, false),
+            ScanDecision::Skip
+        );
 
         // After settle_delay_ms (105ms), fires ONE ScanFull.
         assert_eq!(
@@ -1197,7 +1485,10 @@ mod tests {
             confidence: 0.95,
             source: MotionSource::GpuOpticalFlow,
         };
-        assert_eq!(tracker.on_frame(240, tail, &scrollbar_dirty, true), ScanDecision::Skip);
+        assert_eq!(
+            tracker.on_frame(240, tail, &scrollbar_dirty, true),
+            ScanDecision::Skip
+        );
 
         // Scan completes at t=310ms with comp_shift_l1=3.0 already applied and drifted single-line snap
         // (IoU=0.0, cy_diff=28px): must preserve block ID, refresh stale bg_color (jumped > 12px)
@@ -1207,13 +1498,20 @@ mod tests {
         tracker.reconcile_scan_results_with_comp(310, None, vec![snapped], 3.0);
 
         assert_eq!(tracker.blocks().len(), 1);
-        assert_eq!(tracker.blocks()[0].id, 1, "post-scroll snap must preserve block ID");
+        assert_eq!(
+            tracker.blocks()[0].id,
+            1,
+            "post-scroll snap must preserve block ID"
+        );
         assert_eq!(
             tracker.blocks()[0].bg_color,
             RgbaColor::DARK_BG,
             "post-scroll snap > 12px must invalidate stale bg_color for fresh GPU sampling"
         );
-        assert!(!tracker.has_pending_rescan(), "minor compensated tail must not queue a 2nd ScanFull");
+        assert!(
+            !tracker.has_pending_rescan(),
+            "minor compensated tail must not queue a 2nd ScanFull"
+        );
 
         // Immediately after scan completes (t=315..450ms), zero redundant ScanFull or ScanRoi!
         assert_eq!(
@@ -1233,7 +1531,12 @@ mod tests {
             tracker.on_frame(10, MotionVector::ZERO, &[], false),
             ScanDecision::ScanFull
         );
-        tracker.reconcile_scan_results_with_comp(20, None, vec![mk_block(1, 300.0, 500.0, 55)], 0.0);
+        tracker.reconcile_scan_results_with_comp(
+            20,
+            None,
+            vec![mk_block(1, 300.0, 500.0, 55)],
+            0.0,
+        );
 
         // Steady slow downward scroll at -0.55 px / 5ms (= 110 px/s, below 0.75px single-frame gate).
         let slow_step = MotionVector {
@@ -1253,29 +1556,67 @@ mod tests {
             "sustained steady slow downward scroll (>= 6px cumulative) must lock is_scrolling=true"
         );
 
-        // Continuing steady reading-speed autoscroll (>= 240 px, <= 420 px/s, >= 350 ms since
-        // last scan) must trigger an on-the-fly cruise `ScanFull` while keeping `is_scrolling=true`
-        // so newly revealed manga bubbles translate and align smoothly without stopping!
+        // Continuing scroll must scan newly exposed edge strips before the user stops scrolling.
         let cruise_step = MotionVector {
             dx: 0.0,
             dy: -1.5, // 300 px/s @ 200 Hz
             confidence: 0.95,
             source: MotionSource::GpuOpticalFlow,
         };
-        let mut cruise_scans = 0usize;
+        let mut strip_scans = 0usize;
         for i in 0..200u64 {
             let t = 175 + i * 5;
-            if tracker.on_frame(t, cruise_step, &[], false) == ScanDecision::ScanFull {
-                cruise_scans += 1;
+            if let ScanDecision::ScanRoi(roi) = tracker.on_frame(t, cruise_step, &[], false) {
+                strip_scans += 1;
+                assert!(roi.height <= 320.0);
                 assert!(
                     tracker.is_scrolling(),
-                    "cruise ScanFull must keep is_scrolling=true during active autoscroll"
+                    "edge-strip scans must keep is_scrolling=true during active scrolling"
                 );
             }
         }
         assert!(
-            cruise_scans >= 1,
-            "continuous 300 px/s autoscroll over 300px must trigger at least 1 cruise ScanFull"
+            strip_scans >= 1,
+            "continuous scroll must translate newly exposed text before motion stops"
+        );
+    }
+
+    #[test]
+    fn ultrawide_windowed_page_flip_during_ocr_busy_retains_dirty_and_fires_immediately() {
+        // 21:9 Ultrawide monitor (3440x1440) with a narrow 900x1000 manga/PDF reader window
+        // (~18% of monitor area). Must NOT rely on full-monitor percentages!
+        let mut tracker = ScrollTracker::new(3440, 1440, 2.5, 105, 1200, 15_000);
+        tracker.set_client_viewport_area(900.0 * 1000.0);
+
+        assert_eq!(
+            tracker.on_frame(10, MotionVector::ZERO, &[], false),
+            ScanDecision::ScanFull
+        );
+        tracker.reconcile_scan_results_with_comp(
+            20,
+            None,
+            vec![
+                mk_block(1, 1300.0, 220.0, 101),
+                mk_block(2, 1320.0, 520.0, 102),
+                mk_block(3, 1350.0, 760.0, 103),
+            ],
+            0.0,
+        );
+
+        // User left-clicks to turn page while a previous OCR scan is still in flight (`ocr_busy=true`).
+        // The dirty rect covers 600x800 (~9.7% of 3440x1440 monitor, but 53% of reader window &
+        // 3/3 = 100% of existing blocks!). Must be retained as `pending_dirty_rescan`.
+        let page_dirty = [RectF::new(1250.0, 150.0, 600.0, 800.0)];
+        assert_eq!(
+            tracker.on_frame(40, MotionVector::ZERO, &page_dirty, true),
+            ScanDecision::Skip
+        );
+
+        // As soon as `ocr_busy` clears 10ms later, `pending_dirty_rescan` must fire IMMEDIATELY
+        // with zero 180ms hover debounce!
+        assert_eq!(
+            tracker.on_frame(50, MotionVector::ZERO, &[], false),
+            ScanDecision::ScanFull
         );
     }
 }

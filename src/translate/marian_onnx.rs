@@ -344,13 +344,9 @@ impl MarianOnnxTranslator {
                 intra_threads,
                 max_decode_tokens,
             ),
-            ModelFormat::OpusMtInt8 => Self::load_opus_mt_int8(
-                paths,
-                spec.src,
-                spec.dst,
-                intra_threads,
-                max_decode_tokens,
-            ),
+            ModelFormat::OpusMtInt8 => {
+                Self::load_opus_mt_int8(paths, spec.src, spec.dst, intra_threads, max_decode_tokens)
+            }
             ModelFormat::LegacyOpusMtQ4 => {
                 Self::load_legacy_opus(paths, intra_threads, max_decode_tokens)
             }
@@ -727,7 +723,10 @@ impl MarianOnnxTranslator {
                     .map_err(|e| TranslateError::Ort(e.to_string()))?
                     .into(),
             ));
-            feed.push((Cow::Borrowed("encoder_hidden_states"), (&enc_hidden_val).into()));
+            feed.push((
+                Cow::Borrowed("encoder_hidden_states"),
+                (&enc_hidden_val).into(),
+            ));
             feed.push((
                 Cow::Borrowed("use_cache_branch"),
                 TensorRef::from_array_view(use_cache_false.view())
@@ -810,7 +809,10 @@ impl MarianOnnxTranslator {
                     .map_err(|e| TranslateError::Ort(e.to_string()))?
                     .into(),
             ));
-            feed.push((Cow::Borrowed("encoder_hidden_states"), (&enc_hidden_val).into()));
+            feed.push((
+                Cow::Borrowed("encoder_hidden_states"),
+                (&enc_hidden_val).into(),
+            ));
             feed.push((
                 Cow::Borrowed("use_cache_branch"),
                 TensorRef::from_array_view(use_cache_true.view())
@@ -949,7 +951,10 @@ impl MarianOnnxTranslator {
                     .map_err(|e| TranslateError::Ort(e.to_string()))?
                     .into(),
             ));
-            feed.push((Cow::Borrowed("encoder_hidden_states"), (&enc_hidden_val).into()));
+            feed.push((
+                Cow::Borrowed("encoder_hidden_states"),
+                (&enc_hidden_val).into(),
+            ));
             feed.push((
                 Cow::Borrowed("use_cache_branch"),
                 TensorRef::from_array_view(use_cache_false.view())
@@ -1064,7 +1069,10 @@ impl MarianOnnxTranslator {
                     .map_err(|e| TranslateError::Ort(e.to_string()))?
                     .into(),
             ));
-            feed.push((Cow::Borrowed("encoder_hidden_states"), (&enc_hidden_val).into()));
+            feed.push((
+                Cow::Borrowed("encoder_hidden_states"),
+                (&enc_hidden_val).into(),
+            ));
             feed.push((
                 Cow::Borrowed("use_cache_branch"),
                 TensorRef::from_array_view(use_cache_true.view())
@@ -1407,7 +1415,10 @@ fn clean_cjk_spacing(text: &str) -> String {
                 if is_cjk_or_kana_or_fw_punct(p) && is_cjk_or_kana_or_fw_punct(n) {
                     continue;
                 }
-                if matches!(n, '。' | '、' | '，' | '！' | '？' | '：' | '；' | '」' | '』' | '）') {
+                if matches!(
+                    n,
+                    '。' | '、' | '，' | '！' | '？' | '：' | '；' | '」' | '』' | '）'
+                ) {
                     continue;
                 }
                 if matches!(p, '「' | '『' | '（') {
@@ -1691,9 +1702,12 @@ fn parse_sentencepiece_proto(buf: &[u8]) -> Result<Vec<(String, f32, u32)>, Tran
                     .ok_or_else(|| {
                         TranslateError::Tokenizer("invalid .spm length-delimited field".into())
                     })?;
-                let end = pos.checked_add(len).filter(|&e| e <= buf.len()).ok_or_else(|| {
-                    TranslateError::Tokenizer("out-of-bounds .spm submessage".into())
-                })?;
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= buf.len())
+                    .ok_or_else(|| {
+                        TranslateError::Tokenizer("out-of-bounds .spm submessage".into())
+                    })?;
                 if field_num == 1 {
                     let sub = &buf[pos..end];
                     let mut sp = 0usize;
@@ -1721,7 +1735,8 @@ fn parse_sentencepiece_proto(buf: &[u8]) -> Result<Vec<(String, f32, u32)>, Tran
                                 if let Some(send) = sp.checked_add(slen).filter(|&e| e <= sub.len())
                                 {
                                     if sfn == 1 {
-                                        piece = String::from_utf8_lossy(&sub[sp..send]).into_owned();
+                                        piece =
+                                            String::from_utf8_lossy(&sub[sp..send]).into_owned();
                                     }
                                     sp = send;
                                 } else {
@@ -1806,7 +1821,8 @@ pub(crate) fn group_length_sorted_batches<T>(
     for idx in order {
         let len = items[idx].1.len().max(1);
         let effective_min = cur_min_len.max(6);
-        let exceeds_ratio = !current.is_empty() && (len as f32) > (effective_min as f32) * max_ratio;
+        let exceeds_ratio =
+            !current.is_empty() && (len as f32) > (effective_min as f32) * max_ratio;
         if current.len() >= cap || exceeds_ratio {
             groups.push(std::mem::take(&mut current));
             cur_min_len = len;
@@ -1832,9 +1848,7 @@ pub fn trim_process_working_set() {
 
 /// Returns current process resident working set in megabytes (MB).
 pub fn current_working_set_mb() -> f64 {
-    use windows::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     let mut pmc = PROCESS_MEMORY_COUNTERS {
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
@@ -2030,7 +2044,10 @@ mod tests {
             Yet a second step is taken towards my enterprise. I have hired a vessel and am occupied in collecting my sailors; \
             those whom I have already engaged appear to be men on whom I can depend and are certainly possessed of dauntless courage.";
         let chunks = split_text_for_nmt(para, 180);
-        assert!(chunks.len() >= 2, "long paragraph must split into sentence chunks: {chunks:?}");
+        assert!(
+            chunks.len() >= 2,
+            "long paragraph must split into sentence chunks: {chunks:?}"
+        );
         assert!(
             chunks[0].starts_with("To Mrs. Saville, England."),
             "Mrs. abbreviation must not split prematurely: {:?}",

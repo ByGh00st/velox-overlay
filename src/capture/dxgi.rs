@@ -3,14 +3,13 @@ use std::ffi::c_void;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -20,12 +19,12 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIOutput, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGISurface,
 };
-use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
     SelectObject,
 };
+use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -215,7 +214,9 @@ impl DxgiDuplicator {
         };
         if hw_res.is_err() || device.is_none() {
             is_hardware_gpu = false;
-            tracing::warn!("hardware D3D11 unavailable; falling back to low-spec WARP software adapter");
+            tracing::warn!(
+                "hardware D3D11 unavailable; falling back to low-spec WARP software adapter"
+            );
             // SAFETY: Software WARP D3D11 fallback for legacy PCs without DX11 hardware GPU.
             unsafe {
                 D3D11CreateDevice(
@@ -432,7 +433,10 @@ impl DxgiDuplicator {
 
     /// Acquires the latest desktop frame directly into GPU VRAM and extracts DWM Move/Dirty rects.
     /// Returns `Ok(None)` on timeout (no visual desktop change within `timeout_ms`).
-    pub fn acquire_frame(&mut self, timeout_ms: u32) -> Result<Option<AcquiredFrameMeta>, CaptureError> {
+    pub fn acquire_frame(
+        &mut self,
+        timeout_ms: u32,
+    ) -> Result<Option<AcquiredFrameMeta>, CaptureError> {
         match &self.backend {
             CaptureBackend::GdiFallback(mirror) => {
                 mirror.capture_into_texture(&self.context, &self.frame_texture)?;
@@ -478,9 +482,7 @@ impl DxgiDuplicator {
         let result = (|| -> Result<AcquiredFrameMeta, CaptureError> {
             let desktop_updated = frame_info.LastPresentTime != 0;
 
-            if desktop_updated
-                && let Some(res) = resource
-            {
+            if desktop_updated && let Some(res) = resource {
                 let src_tex: ID3D11Texture2D = res.cast()?;
                 // SAFETY: Both textures share identical dimensions, `DXGI_FORMAT_B8G8R8A8_UNORM`,
                 // and owning D3D11 device. Calling `Flush()` submits the VRAM copy promptly.
@@ -579,9 +581,8 @@ impl DxgiDuplicator {
         let mut buf_size = 0u32;
         let byte_cap = (self.dirty_buf.len() * item_size) as u32;
         // SAFETY: `self.dirty_buf` is allocated with `byte_cap` bytes of `RECT`.
-        let res = unsafe {
-            dup.GetFrameDirtyRects(byte_cap, self.dirty_buf.as_mut_ptr(), &mut buf_size)
-        };
+        let res =
+            unsafe { dup.GetFrameDirtyRects(byte_cap, self.dirty_buf.as_mut_ptr(), &mut buf_size) };
         if res.is_err() || buf_size == 0 {
             return Vec::new();
         }
@@ -638,7 +639,10 @@ impl DxgiDuplicator {
             unsafe {
                 self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
             }
-            let tex = tex.ok_or(CaptureError::InvalidDimensions { width: w, height: h })?;
+            let tex = tex.ok_or(CaptureError::InvalidDimensions {
+                width: w,
+                height: h,
+            })?;
             self.staging_tex = Some((w, h, tex));
         }
 
@@ -727,9 +731,13 @@ impl DxgiDuplicator {
         let mut roi_tex: Option<ID3D11Texture2D> = None;
         // SAFETY: Valid exact-sized BGRA8 GPU texture descriptor and clamped `src_box`.
         unsafe {
-            self.device.CreateTexture2D(&desc, None, Some(&mut roi_tex))?;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut roi_tex))?;
         }
-        let roi_tex = roi_tex.ok_or(CaptureError::InvalidDimensions { width: w, height: h })?;
+        let roi_tex = roi_tex.ok_or(CaptureError::InvalidDimensions {
+            width: w,
+            height: h,
+        })?;
 
         let src_box = D3D11_BOX {
             left: x,

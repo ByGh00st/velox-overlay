@@ -186,12 +186,7 @@ unsafe extern "system" fn enum_monitor_proc(
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
 
     // SAFETY: `info` has `cbSize` set accurately for `MONITORINFOEXW` cast to `MONITORINFO`.
-    let ok = unsafe {
-        GetMonitorInfoW(
-            hmon,
-            (&raw mut info.monitorInfo),
-        )
-    };
+    let ok = unsafe { GetMonitorInfoW(hmon, (&raw mut info.monitorInfo)) };
     if ok.as_bool() {
         let rc = info.monitorInfo.rcMonitor;
         let width = (rc.right - rc.left).max(1) as u32;
@@ -209,16 +204,14 @@ unsafe extern "system" fn enum_monitor_proc(
         let mut dpi_x = 96u32;
         let mut dpi_y = 96u32;
         // SAFETY: `hmon` is a live `HMONITOR` handle passed by `EnumDisplayMonitors`.
-        let dpi_scale = if unsafe {
-            GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
-        }
-        .is_ok()
-            && dpi_x >= 48
-        {
-            (dpi_x as f32 / 96.0).clamp(0.5, 4.0)
-        } else {
-            1.0
-        };
+        let dpi_scale =
+            if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+                && dpi_x >= 48
+            {
+                (dpi_x as f32 / 96.0).clamp(0.5, 4.0)
+            } else {
+                1.0
+            };
 
         // SAFETY: `lparam` was created from `&raw mut raw` in `list_monitors` on this stack.
         let list = unsafe { &mut *(lparam.0 as *mut Vec<MonitorDescriptor>) };
@@ -243,7 +236,10 @@ mod tests {
     #[test]
     fn enumerates_at_least_one_monitor_with_valid_dimensions() {
         let monitors = list_monitors();
-        assert!(!monitors.is_empty(), "expected at least one display monitor");
+        assert!(
+            !monitors.is_empty(),
+            "expected at least one display monitor"
+        );
         assert!(monitors[0].width >= 640 && monitors[0].height >= 480);
         assert!(monitors[0].dpi_scale >= 0.75 && monitors[0].dpi_scale <= 4.0);
     }

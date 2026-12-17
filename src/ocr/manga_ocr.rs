@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ndarray::{Array2, Array4, ArrayD};
 use ort::ep;
@@ -10,17 +11,20 @@ use parking_lot::Mutex;
 
 use crate::error::OcrError;
 use crate::ocr::OcrBackend;
-use crate::ocr::onnx_ocr::{extract_dbnet_boxes, preprocess_det_bgra};
+use crate::ocr::onnx_ocr::{
+    HF_PPOCR_MOBILE_DET_URL, HF_PPOCR_SERVER_DET_URL, MOBILE_DET_FILENAME, SERVER_DET_FILENAME,
+    SHA256_PPOCR_V5_MOBILE_DET, extract_dbnet_boxes, find_active_content_x_bounds,
+    preprocess_det_bgra_region,
+};
 use crate::ort_env::shared_ort_environment;
 use crate::translate::downloader::download_verified_atomic;
+use crate::translate::marian_onnx::trim_process_working_set;
 use crate::types::{OcrLine, RectF};
 
 const HF_MANGA_OCR_ONNX: &str =
     "https://huggingface.co/onnx-community/manga-ocr-base-ONNX/resolve/main";
 const HF_MANGA_OCR_VOCAB: &str =
     "https://huggingface.co/kha-white/manga-ocr-base/resolve/main/vocab.txt";
-const HF_PPOCR_DET_V5: &str =
-    "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v5/det.onnx";
 
 const MANGA_CLS_ID: i64 = 2;
 const MANGA_SEP_ID: i64 = 3;
@@ -36,9 +40,22 @@ pub struct MangaOcrPaths {
 
 impl MangaOcrPaths {
     pub fn from_dir(ocr_root: &Path) -> Self {
+        Self::from_dir_with_det(ocr_root, false)
+    }
+
+    pub fn from_dir_with_det(ocr_root: &Path, high_accuracy_det: bool) -> Self {
         let manga_dir = ocr_root.join("manga-ocr");
+        let mobile_det = ocr_root.join(MOBILE_DET_FILENAME);
+        let server_det = ocr_root.join(SERVER_DET_FILENAME);
+        let det_onnx = if high_accuracy_det {
+            server_det
+        } else if mobile_det.is_file() || !server_det.is_file() {
+            mobile_det
+        } else {
+            server_det
+        };
         Self {
-            det_onnx: ocr_root.join("det_v5.onnx"),
+            det_onnx,
             encoder_onnx: manga_dir.join("encoder_model_quantized.onnx"),
             decoder_onnx: manga_dir.join("decoder_model_quantized.onnx"),
             vocab_txt: manga_dir.join("vocab.txt"),
@@ -67,25 +84,39 @@ pub fn ensure_manga_ocr_model(
     ocr_root: &Path,
     allow_download: bool,
 ) -> Result<MangaOcrPaths, OcrError> {
-    let paths = MangaOcrPaths::from_dir(ocr_root);
+    ensure_manga_ocr_model_with_det(ocr_root, allow_download, false)
+}
+
+pub fn ensure_manga_ocr_model_with_det(
+    ocr_root: &Path,
+    allow_download: bool,
+    high_accuracy_det: bool,
+) -> Result<MangaOcrPaths, OcrError> {
+    let (det_url, det_sha) = if high_accuracy_det {
+        (HF_PPOCR_SERVER_DET_URL, None)
+    } else {
+        (HF_PPOCR_MOBILE_DET_URL, Some(SHA256_PPOCR_V5_MOBILE_DET))
+    };
+    let mut paths = MangaOcrPaths::from_dir_with_det(ocr_root, high_accuracy_det);
+    if allow_download {
+        paths.det_onnx = ocr_root.join(if high_accuracy_det {
+            SERVER_DET_FILENAME
+        } else {
+            MOBILE_DET_FILENAME
+        });
+    }
     fs::create_dir_all(ocr_root.join("manga-ocr")).map_err(|_| OcrError::NoRecognizerAvailable)?;
 
-    let assets: &[(&str, &Path, u64)] = &[
-        (HF_PPOCR_DET_V5, &paths.det_onnx, 500_000),
-        (
-            &format!("{HF_MANGA_OCR_ONNX}/onnx/encoder_model_quantized.onnx"),
-            &paths.encoder_onnx,
-            1_000_000,
-        ),
-        (
-            &format!("{HF_MANGA_OCR_ONNX}/onnx/decoder_model_quantized.onnx"),
-            &paths.decoder_onnx,
-            1_000_000,
-        ),
-        (HF_MANGA_OCR_VOCAB, &paths.vocab_txt, 10_000),
+    let enc_url = format!("{HF_MANGA_OCR_ONNX}/onnx/encoder_model_quantized.onnx");
+    let dec_url = format!("{HF_MANGA_OCR_ONNX}/onnx/decoder_model_quantized.onnx");
+    let assets: &[(&str, &Path, u64, Option<&str>)] = &[
+        (det_url, &paths.det_onnx, 500_000, det_sha),
+        (&enc_url, &paths.encoder_onnx, 1_000_000, None),
+        (&dec_url, &paths.decoder_onnx, 1_000_000, None),
+        (HF_MANGA_OCR_VOCAB, &paths.vocab_txt, 10_000, None),
     ];
 
-    for &(url, dest, min_bytes) in assets {
+    for &(url, dest, min_bytes, pinned_sha) in assets {
         let valid = fs::metadata(dest)
             .map(|m| m.is_file() && m.len() >= min_bytes)
             .unwrap_or(false);
@@ -99,7 +130,7 @@ pub fn ensure_manga_ocr_model(
             file = %dest.display(),
             "downloading SHA-256 verified MangaOCR furigana ONNX asset"
         );
-        download_verified_atomic(url, dest, min_bytes, None)?;
+        download_verified_atomic(url, dest, min_bytes, pinned_sha)?;
     }
 
     Ok(paths)
@@ -109,16 +140,19 @@ struct MangaSessions {
     det: Session,
     encoder: Session,
     decoder: Session,
+    last_used: Instant,
 }
 
 /// Dedicated Japanese MangaOCR furigana ONNX backend (`kha-white/manga-ocr-base` ViT + 2-layer
-/// Japanese BERT decoder) paired with PP-OCRv5 DBNet text-region detection.
+/// Japanese BERT decoder) paired with lightweight mobile DBNet text-region detection.
 ///
 /// Built specifically for raw Japanese vertical/horizontal manga speech bubbles, dense furigana
 /// ruby characters, brush fonts, and screentone backgrounds.
 pub struct MangaOcrBackend {
+    paths: MangaOcrPaths,
+    intra_threads: usize,
     vocab: Vec<String>,
-    sessions: Mutex<MangaSessions>,
+    sessions: Mutex<Option<MangaSessions>>,
 }
 
 impl MangaOcrBackend {
@@ -127,7 +161,16 @@ impl MangaOcrBackend {
         allow_download: bool,
         intra_threads: usize,
     ) -> Result<Self, OcrError> {
-        let paths = ensure_manga_ocr_model(ocr_root, allow_download)?;
+        Self::load_with_det(ocr_root, allow_download, intra_threads, false)
+    }
+
+    pub fn load_with_det(
+        ocr_root: &Path,
+        allow_download: bool,
+        intra_threads: usize,
+        high_accuracy_det: bool,
+    ) -> Result<Self, OcrError> {
+        let paths = ensure_manga_ocr_model_with_det(ocr_root, allow_download, high_accuracy_det)?;
         let vocab_raw =
             fs::read_to_string(&paths.vocab_txt).map_err(|_| OcrError::NoRecognizerAvailable)?;
         let vocab: Vec<String> = vocab_raw.lines().map(str::to_string).collect();
@@ -135,6 +178,18 @@ impl MangaOcrBackend {
             return Err(OcrError::NoRecognizerAvailable);
         }
 
+        let backend = Self {
+            paths,
+            intra_threads: intra_threads.clamp(1, 4),
+            vocab,
+            sessions: Mutex::new(None),
+        };
+        let init = backend.build_sessions()?;
+        *backend.sessions.lock() = Some(init);
+        Ok(backend)
+    }
+
+    fn build_sessions(&self) -> Result<MangaSessions, OcrError> {
         let env = shared_ort_environment().map_err(|_| OcrError::NoRecognizerAvailable)?;
 
         let build = |file: &Path| -> Result<Session, OcrError> {
@@ -147,27 +202,32 @@ impl MangaOcrBackend {
                 .map_err(|_| OcrError::NoRecognizerAvailable)?
                 .with_memory_pattern(false)
                 .map_err(|_| OcrError::NoRecognizerAvailable)?
-                .with_intra_threads(intra_threads.clamp(1, 4))
+                .with_intra_threads(self.intra_threads)
                 .map_err(|_| OcrError::NoRecognizerAvailable)?
                 .with_inter_threads(1)
                 .map_err(|_| OcrError::NoRecognizerAvailable)?
                 .with_config_entry("session.intra_op.allow_spinning", "0")
                 .map_err(|_| OcrError::NoRecognizerAvailable)?
+                .with_config_entry("session.use_env_allocators", "1")
+                .map_err(|_| OcrError::NoRecognizerAvailable)?
+                .with_config_entry("session.disable_prepacking", "1")
+                .map_err(|_| OcrError::NoRecognizerAvailable)?
+                .with_config_entry("session.set_denormal_as_zero", "1")
+                .map_err(|_| OcrError::NoRecognizerAvailable)?
                 .commit_from_file(file)
                 .map_err(|_| OcrError::NoRecognizerAvailable)
         };
 
-        let det = build(&paths.det_onnx)?;
-        let encoder = build(&paths.encoder_onnx)?;
-        let decoder = build(&paths.decoder_onnx)?;
+        let det = build(&self.paths.det_onnx)?;
+        let encoder = build(&self.paths.encoder_onnx)?;
+        let decoder = build(&self.paths.decoder_onnx)?;
+        trim_process_working_set();
 
-        Ok(Self {
-            vocab,
-            sessions: Mutex::new(MangaSessions {
-                det,
-                encoder,
-                decoder,
-            }),
+        Ok(MangaSessions {
+            det,
+            encoder,
+            decoder,
+            last_used: Instant::now(),
         })
     }
 
@@ -266,6 +326,23 @@ impl OcrBackend for MangaOcrBackend {
         "manga-ocr-ja"
     }
 
+    fn maybe_unload_if_idle(&self, idle_limit: Duration) -> bool {
+        if idle_limit.is_zero() {
+            return false;
+        }
+        let mut guard = self.sessions.lock();
+        if let Some(active) = guard.as_ref()
+            && active.last_used.elapsed() >= idle_limit
+        {
+            *guard = None;
+            drop(guard);
+            trim_process_working_set();
+            tracing::info!("unloaded idle MangaOCR ONNX sessions to reclaim RAM");
+            return true;
+        }
+        false
+    }
+
     fn recognize_bgra(
         &self,
         width: u32,
@@ -289,10 +366,17 @@ impl OcrBackend for MangaOcrBackend {
             return Ok(Vec::new());
         }
 
-        let mut sessions = self.sessions.lock();
+        let mut guard = self.sessions.lock();
+        if guard.is_none() {
+            *guard = Some(self.build_sessions()?);
+        }
+        let sessions = guard.as_mut().ok_or(OcrError::NoRecognizerAvailable)?;
+        sessions.last_used = Instant::now();
 
-        // 1. Locate speech bubbles / text regions via shared DBNet v5 detector.
-        let (det_w, det_h, det_input) = preprocess_det_bgra(width, height, bgra_pixels, 960);
+        // 1. Auto-trim uniform reader sidebars & locate speech bubbles via fast mobile DBNet.
+        let (crop_x, crop_w) = find_active_content_x_bounds(width, height, bgra_pixels);
+        let (det_w, det_h, det_input) =
+            preprocess_det_bgra_region(width, height, bgra_pixels, crop_x, crop_w, 1280);
         let det_in_name = sessions
             .det
             .inputs()
@@ -317,7 +401,10 @@ impl OcrBackend for MangaOcrBackend {
             view.iter().copied().collect()
         };
 
-        let mut boxes = extract_dbnet_boxes(&prob_map, det_w, det_h, width, height, 0.28);
+        let mut boxes = extract_dbnet_boxes(&prob_map, det_w, det_h, crop_w, height, 0.24);
+        for b in &mut boxes {
+            b.x += crop_x as f32;
+        }
 
         // If the user selected a focused single-bubble ROI via Ctrl+Alt+S and DBNet returned nothing,
         // feed the entire selected bubble directly into MangaOCR ViT+BERT!
@@ -328,7 +415,7 @@ impl OcrBackend for MangaOcrBackend {
         let mut lines = Vec::with_capacity(boxes.len());
         for rect in boxes.into_iter().take(48) {
             if let Some(text) =
-                self.recognize_crop_locked(&mut sessions, width, height, bgra_pixels, rect)
+                self.recognize_crop_locked(sessions, width, height, bgra_pixels, rect)
             {
                 lines.push(OcrLine {
                     text,
@@ -343,34 +430,44 @@ impl OcrBackend for MangaOcrBackend {
 }
 
 /// Preprocesses a BGRA crop into MangaOCR's `224x224` ViT input tensor (`[1, 3, 224, 224]`):
-/// converts to Rec.709 grayscale, replicates across RGB channels, and scales to `[-1.0, 1.0]`.
-fn preprocess_manga_vit_crop(
-    src_w: u32,
-    src_h: u32,
-    bgra: &[u8],
-    rect: RectF,
-) -> Array4<f32> {
+/// converts to Rec.709 grayscale, applies aspect-preserving white letterboxing when elongated
+/// (`aspect > 2.2`, so wide horizontal Japanese bubbles never get squished), and scales to `[-1, 1]`.
+fn preprocess_manga_vit_crop(src_w: u32, src_h: u32, bgra: &[u8], rect: RectF) -> Array4<f32> {
     const SIZE: usize = 224;
     let x0 = (rect.x.floor().max(0.0) as usize).min(src_w as usize - 1);
     let y0 = (rect.y.floor().max(0.0) as usize).min(src_h as usize - 1);
     let cw = (rect.width.ceil().max(1.0) as usize).min(src_w as usize - x0);
     let ch = (rect.height.ceil().max(1.0) as usize).min(src_h as usize - y0);
 
-    let mut arr = Array4::<f32>::zeros((1, 3, SIZE, SIZE));
-    for dy in 0..SIZE {
-        let sy = y0 + ((dy as f32 + 0.5) * ch as f32 / SIZE as f32).min((ch - 1) as f32) as usize;
-        for dx in 0..SIZE {
+    let aspect = (cw.max(ch) as f32) / (cw.min(ch).max(1) as f32);
+    let (draw_w, draw_h, off_x, off_y) = if aspect > 2.2 {
+        // Gentle aspect-preserving letterbox (capped to max 2.5x pad so text stays legible).
+        let scale = (SIZE as f32 / cw.max(ch) as f32).min(4.0);
+        let dw = ((cw as f32 * scale).round() as usize).clamp(1, SIZE);
+        let dh = ((ch as f32 * scale).round() as usize).clamp(1, SIZE);
+        (dw, dh, (SIZE - dw) / 2, (SIZE - dh) / 2)
+    } else {
+        (SIZE, SIZE, 0, 0)
+    };
+
+    // White background (`1.0` in `[-1, 1]`) matches manga speech bubble paper.
+    let mut arr = Array4::<f32>::from_elem((1, 3, SIZE, SIZE), 1.0);
+    for dy in 0..draw_h {
+        let sy = y0 + ((dy as f32 + 0.5) * ch as f32 / draw_h as f32).min((ch - 1) as f32) as usize;
+        for dx in 0..draw_w {
             let sx =
-                x0 + ((dx as f32 + 0.5) * cw as f32 / SIZE as f32).min((cw - 1) as f32) as usize;
+                x0 + ((dx as f32 + 0.5) * cw as f32 / draw_w as f32).min((cw - 1) as f32) as usize;
             let idx = (sy * src_w as usize + sx) * 4;
             let b = f32::from(bgra[idx]);
             let g = f32::from(bgra[idx + 1]);
             let r = f32::from(bgra[idx + 2]);
             let gray = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
             let norm = (gray - 0.5) / 0.5;
-            arr[[0, 0, dy, dx]] = norm;
-            arr[[0, 1, dy, dx]] = norm;
-            arr[[0, 2, dy, dx]] = norm;
+            let py = off_y + dy;
+            let px = off_x + dx;
+            arr[[0, 0, py, px]] = norm;
+            arr[[0, 1, py, px]] = norm;
+            arr[[0, 2, py, px]] = norm;
         }
     }
     arr

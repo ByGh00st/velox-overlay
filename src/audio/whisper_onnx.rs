@@ -12,12 +12,11 @@ use parking_lot::Mutex;
 
 use crate::audio::mel::{N_FRAMES, N_MELS, WhisperMelExtractor};
 use crate::error::AppError;
-use crate::translate::downloader::{
-    DownloadProgressEvent, download_verified_atomic_with_progress,
-};
+use crate::translate::downloader::{DownloadProgressEvent, download_verified_atomic_with_progress};
 use crate::translate::marian_onnx::trim_process_working_set;
 
-const HF_WHISPER_BASE: &str = "https://huggingface.co/onnx-community/whisper-tiny-ONNX/resolve/main";
+const HF_WHISPER_BASE: &str =
+    "https://huggingface.co/onnx-community/whisper-tiny-ONNX/resolve/main";
 
 /// Pinned SHA-256 digests verified directly from `onnx-community/whisper-tiny-ONNX`.
 const SHA256_WHISPER_ENCODER_INT8: &str =
@@ -30,8 +29,9 @@ const NUM_HEADS: usize = 6;
 const HEAD_DIM: usize = 64;
 const START_OF_TRANSCRIPT: i64 = 50258;
 const FIRST_LANG_TOKEN: usize = 50259; // <|en|>
-const LAST_LANG_TOKEN: usize = 50357;  // <|su|> (last multilingual Whisper language token)
+const LAST_LANG_TOKEN: usize = 50357; // <|su|> (last multilingual Whisper language token)
 const TRANSCRIBE_TOKEN: i64 = 50359;
+const NO_SPEECH_TOKEN: usize = 50362; // <|nospeech|>
 const NO_TIMESTAMPS_TOKEN: i64 = 50363;
 const EOS_TOKEN: i64 = 50257;
 
@@ -85,7 +85,8 @@ pub fn ensure_whisper_model_with_progress(
     }
     if !allow_download {
         return Err(AppError::Config(
-            "Whisper ses modeli henüz indirilmedi. Ayarlardan 'Whisper İndir' butonuna tıklayın.".into(),
+            "Whisper ses modeli henüz indirilmedi. Ayarlardan 'Whisper İndir' butonuna tıklayın."
+                .into(),
         ));
     }
 
@@ -196,12 +197,16 @@ impl WhisperOnnxRecognizer {
         false
     }
 
-    /// Runs Whisper's initial decoder step without a language hint. Its next token is the
-    /// model-selected language token, which is then used in the transcription prompt.
-    fn detect_language_token(
+    /// Runs Whisper's initial `<|startoftranscript|>` decoder step and extracts:
+    /// - `no_speech_prob`: `softmax(logits)[<|nospeech|>]` (`50362`) to reject music/silence
+    /// - `best_lang_tok` + its probability over `[FIRST_LANG_TOKEN..=LAST_LANG_TOKEN]`
+    /// - `forced_lang_prob`: probability of `forced_lang_tok` (if specified) to detect strong
+    ///   language mismatches (e.g. an Italian/Japanese movie playing while `source_lang == "en"`).
+    fn probe_sot_logits(
         sessions: &mut ActiveWhisperSessions,
         enc_hidden: &ArrayD<f32>,
-    ) -> Result<i64, AppError> {
+        forced_lang_tok: Option<i64>,
+    ) -> Result<SotProbe, AppError> {
         let prompt_ids = Array2::from_shape_vec((1, 1), vec![START_OF_TRANSCRIPT])
             .map_err(|e| AppError::Config(e.to_string()))?;
         let empty_kv = Array4::<f32>::zeros((1, NUM_HEADS, 0, HEAD_DIM));
@@ -227,7 +232,12 @@ impl WhisperOnnxRecognizer {
                 .into(),
         ));
         for layer in 0..DECODER_LAYERS {
-            for kind in ["decoder.key", "decoder.value", "encoder.key", "encoder.value"] {
+            for kind in [
+                "decoder.key",
+                "decoder.value",
+                "encoder.key",
+                "encoder.value",
+            ] {
                 feed.push((
                     Cow::Owned(format!("past_key_values.{layer}.{kind}")),
                     TensorRef::from_array_view(empty_kv.view())
@@ -240,13 +250,11 @@ impl WhisperOnnxRecognizer {
         let out = sessions
             .decoder_merged
             .run(feed)
-            .map_err(|e| AppError::Config(format!("Whisper language detection failed: {e}")))?;
+            .map_err(|e| AppError::Config(format!("Whisper SOT probe failed: {e}")))?;
         let logits = out["logits"]
             .try_extract_array::<f32>()
             .map_err(|e| AppError::Config(e.to_string()))?;
-        // Restrict argmax strictly to Whisper's language token span `[50259..=50357]` so
-        // silence/music/noise can never inject `<|endoftext|>` or word tokens into the prompt.
-        argmax_last_token_in_range(&logits, FIRST_LANG_TOKEN, LAST_LANG_TOKEN)
+        extract_sot_probe(&logits, forced_lang_tok)
     }
 
     /// Transcribes a 16 kHz mono f32 speech utterance into clean text in `source_lang`.
@@ -293,11 +301,41 @@ impl WhisperOnnxRecognizer {
                 .to_owned()
         };
 
-        // 2. Decoder prompt: `[<|startoftranscript|>, <|lang|>, <|transcribe|>, <|notimestamps|>]`.
-        let lang_tok = if source_lang.eq_ignore_ascii_case("auto") {
-            Self::detect_language_token(sessions, &enc_hidden)?
+        // 2. Single-step SOT probe: checks `<|nospeech|>` probability AND spoken language ID.
+        let is_auto = source_lang.eq_ignore_ascii_case("auto");
+        let forced_tok = if is_auto {
+            None
         } else {
-            whisper_lang_token_id(source_lang)
+            Some(whisper_lang_token_id(source_lang))
+        };
+        let sot = Self::probe_sot_logits(sessions, &enc_hidden, forced_tok)?;
+        if sot.no_speech_prob >= 0.65 {
+            return Ok((String::new(), whisper_token_to_lang_code(sot.best_lang_tok)));
+        }
+
+        // Choose language token: honor explicit `source_lang` unless Whisper is overwhelmingly
+        // confident (`>= 0.72` vs `<= 0.12`) that another language is being spoken (e.g. an
+        // Italian or Japanese film while the user left `source_lang = "en"` from reading manga).
+        let lang_tok = match forced_tok {
+            None => sot.best_lang_tok,
+            Some(ft) => {
+                if sot.best_lang_tok != ft
+                    && sot.best_lang_prob >= 0.72
+                    && sot.forced_lang_prob <= 0.12
+                    && whisper_token_to_lang_code(sot.best_lang_tok).is_some()
+                {
+                    tracing::debug!(
+                        forced = source_lang,
+                        detected = ?whisper_token_to_lang_code(sot.best_lang_tok),
+                        det_p = sot.best_lang_prob,
+                        forced_p = sot.forced_lang_prob,
+                        "Whisper auto-overrode mismatched spoken language"
+                    );
+                    sot.best_lang_tok
+                } else {
+                    ft
+                }
+            }
         };
         let prompt_ids = Array2::from_shape_vec(
             (1, 4),
@@ -315,7 +353,7 @@ impl WhisperOnnxRecognizer {
         let use_cache_true = Array1::from_vec(vec![true]);
 
         // Step 0 (`use_cache_branch = false`): compute initial decoder + cross-attention KV cache.
-        let (mut next_token, mut dec_kv, enc_kv) = {
+        let (mut next_token, mut next_logprob, mut dec_kv, enc_kv) = {
             let mut feed: Vec<(Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
                 Vec::with_capacity(3 + DECODER_LAYERS * 4);
             feed.push((
@@ -337,7 +375,12 @@ impl WhisperOnnxRecognizer {
                     .into(),
             ));
             for layer in 0..DECODER_LAYERS {
-                for kind in ["decoder.key", "decoder.value", "encoder.key", "encoder.value"] {
+                for kind in [
+                    "decoder.key",
+                    "decoder.value",
+                    "encoder.key",
+                    "encoder.value",
+                ] {
                     feed.push((
                         Cow::Owned(format!("past_key_values.{layer}.{kind}")),
                         TensorRef::from_array_view(empty_kv.view())
@@ -354,7 +397,7 @@ impl WhisperOnnxRecognizer {
             let logits = out["logits"]
                 .try_extract_array::<f32>()
                 .map_err(|e| AppError::Config(e.to_string()))?;
-            let tok = argmax_last_token(&logits)?;
+            let (tok, lp) = argmax_last_token_with_logprob(&logits)?;
 
             let mut dkv = Vec::with_capacity(DECODER_LAYERS * 2);
             let mut ekv = Vec::with_capacity(DECODER_LAYERS * 2);
@@ -384,14 +427,17 @@ impl WhisperOnnxRecognizer {
                         .to_owned(),
                 );
             }
-            (tok, dkv, ekv)
+            (tok, lp, dkv, ekv)
         };
 
         // Steps 1..64 (`use_cache_branch = true`): fast autoregressive greedy decoding.
         let mut generated = Vec::with_capacity(64);
+        let mut logprob_sum = 0.0f32;
         let mut repeat_run = 0usize;
         for _ in 0..64 {
-            if next_token == EOS_TOKEN || next_token < 0 {
+            // Stop immediately on `<|endoftext|>` OR any special/timestamp token (`>= 50257`)
+            // so control/timestamp tokens are never fed back into `input_ids`.
+            if !(0..EOS_TOKEN).contains(&next_token) {
                 break;
             }
             if generated.last().copied() == Some(next_token) {
@@ -403,6 +449,12 @@ impl WhisperOnnxRecognizer {
                 repeat_run = 0;
             }
             generated.push(next_token);
+            logprob_sum += next_logprob;
+
+            // Detect repeating 2..6 token phrase loops (classic Whisper hallucination loop).
+            if has_repeating_token_loop(&generated) {
+                return Ok((String::new(), whisper_token_to_lang_code(lang_tok)));
+            }
 
             let step_id = Array2::from_shape_vec((1, 1), vec![next_token])
                 .map_err(|e| AppError::Config(e.to_string()))?;
@@ -460,7 +512,9 @@ impl WhisperOnnxRecognizer {
             let logits = out["logits"]
                 .try_extract_array::<f32>()
                 .map_err(|e| AppError::Config(e.to_string()))?;
-            next_token = argmax_last_token(&logits)?;
+            let (tok, lp) = argmax_last_token_with_logprob(&logits)?;
+            next_token = tok;
+            next_logprob = lp;
 
             let mut next_dkv = Vec::with_capacity(DECODER_LAYERS * 2);
             for layer in 0..DECODER_LAYERS {
@@ -480,8 +534,16 @@ impl WhisperOnnxRecognizer {
             dec_kv = next_dkv;
         }
 
+        if generated.is_empty() {
+            return Ok((String::new(), whisper_token_to_lang_code(lang_tok)));
+        }
+        let avg_logprob = logprob_sum / generated.len() as f32;
+        if avg_logprob < -1.15 || (sot.no_speech_prob >= 0.45 && avg_logprob < -0.85) {
+            return Ok((String::new(), whisper_token_to_lang_code(lang_tok)));
+        }
+
         let text = self.decode_tokens(&generated);
-        if is_whisper_hallucination(&text) {
+        if is_whisper_hallucination(&text, sot.no_speech_prob, avg_logprob) {
             return Ok((String::new(), whisper_token_to_lang_code(lang_tok)));
         }
         Ok((text, whisper_token_to_lang_code(lang_tok)))
@@ -597,49 +659,224 @@ pub fn whisper_token_to_lang_code(tok: i64) -> Option<&'static str> {
     }
 }
 
-/// Filters common Whisper silence/music hallucinations (`"[BLANK_AUDIO]"`, `"Thank you."` noise).
-fn is_whisper_hallucination(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() <= 1 {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "[blank_audio]" | "(music)" | "[music]" | "you" | "..." | "♪" | "♪♪"
-    )
+#[derive(Debug, Clone, Copy)]
+struct SotProbe {
+    no_speech_prob: f32,
+    best_lang_tok: i64,
+    best_lang_prob: f32,
+    forced_lang_prob: f32,
 }
 
-fn argmax_last_token(logits: &ndarray::ArrayViewD<'_, f32>) -> Result<i64, AppError> {
-    let shape = logits.shape();
-    if shape.len() != 3 || shape[1] == 0 || shape[2] == 0 {
-        return Err(AppError::Config(format!("unexpected logits shape: {shape:?}")));
-    }
-    argmax_last_token_in_range(logits, 0, shape[2] - 1)
-}
-
-fn argmax_last_token_in_range(
+fn extract_sot_probe(
     logits: &ndarray::ArrayViewD<'_, f32>,
-    min_id: usize,
-    max_id: usize,
-) -> Result<i64, AppError> {
+    forced_lang_tok: Option<i64>,
+) -> Result<SotProbe, AppError> {
     let shape = logits.shape();
     if shape.len() != 3 || shape[1] == 0 || shape[2] == 0 {
-        return Err(AppError::Config(format!("unexpected logits shape: {shape:?}")));
+        return Err(AppError::Config(format!(
+            "unexpected logits shape: {shape:?}"
+        )));
     }
     let seq_idx = shape[1] - 1;
-    let hi = max_id.min(shape[2] - 1);
-    let lo = min_id.min(hi);
+    let vocab = shape[2];
+
+    // 1. Full-vocab softmax probability of `<|nospeech|>` (`50362`).
+    let mut full_max = f32::NEG_INFINITY;
+    for v in 0..vocab {
+        let val = logits[[0, seq_idx, v]];
+        if val > full_max {
+            full_max = val;
+        }
+    }
+    let mut full_exp_sum = 0.0f64;
+    for v in 0..vocab {
+        full_exp_sum += f64::from((logits[[0, seq_idx, v]] - full_max).exp());
+    }
+    let no_speech_prob = if NO_SPEECH_TOKEN < vocab && full_exp_sum > 0.0 {
+        (f64::from((logits[[0, seq_idx, NO_SPEECH_TOKEN]] - full_max).exp()) / full_exp_sum) as f32
+    } else {
+        0.0
+    };
+
+    // 2. Language-span softmax (`[FIRST_LANG_TOKEN..=LAST_LANG_TOKEN]`) to rank spoken languages.
+    let hi = LAST_LANG_TOKEN.min(vocab - 1);
+    let lo = FIRST_LANG_TOKEN.min(hi);
     let mut best_id = lo;
-    let mut best_val = f32::NEG_INFINITY;
+    let mut lang_max = f32::NEG_INFINITY;
     for v in lo..=hi {
+        let val = logits[[0, seq_idx, v]];
+        if val > lang_max {
+            lang_max = val;
+            best_id = v;
+        }
+    }
+    let mut lang_exp_sum = 0.0f64;
+    for v in lo..=hi {
+        lang_exp_sum += f64::from((logits[[0, seq_idx, v]] - lang_max).exp());
+    }
+    let best_lang_prob = if lang_exp_sum > 0.0 {
+        (1.0 / lang_exp_sum) as f32
+    } else {
+        0.0
+    };
+    let forced_lang_prob = match forced_lang_tok {
+        Some(ft) if (ft as usize) >= lo && (ft as usize) <= hi && lang_exp_sum > 0.0 => {
+            (f64::from((logits[[0, seq_idx, ft as usize]] - lang_max).exp()) / lang_exp_sum) as f32
+        }
+        _ => 0.0,
+    };
+
+    Ok(SotProbe {
+        no_speech_prob,
+        best_lang_tok: best_id as i64,
+        best_lang_prob,
+        forced_lang_prob,
+    })
+}
+
+/// Detects degenerate repeating n-gram loops (`n = 2..=6` repeated 3+ consecutive times).
+fn has_repeating_token_loop(tokens: &[i64]) -> bool {
+    let len = tokens.len();
+    for period in 2..=6 {
+        if len >= period * 3 {
+            let tail = &tokens[len - period..];
+            let prev = &tokens[len - period * 2..len - period];
+            let prev2 = &tokens[len - period * 3..len - period * 2];
+            if tail == prev && prev == prev2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Filters common Whisper silence/music/outro hallucinations (`"[BLANK_AUDIO]"`, `"Thank you."`,
+/// `"Thanks for watching."`, `"Subtitles by..."`, etc.). Borderline short phrases like `"Thank you."`
+/// are rejected whenever speech confidence is not rock-solid (`no_speech_prob` or `avg_logprob`).
+fn is_whisper_hallucination(text: &str, no_speech_prob: f32, avg_logprob: f32) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() <= 1 {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    let stripped = lower.trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '-' | '…' | ' ' | '\t'
+        )
+    });
+    if stripped.is_empty() {
+        return true;
+    }
+
+    // Unconditional non-speech / subtitle-corpus spam phrases.
+    if matches!(
+        stripped,
+        "[blank_audio]"
+            | "(music)"
+            | "[music]"
+            | "(applause)"
+            | "[applause]"
+            | "(laughter)"
+            | "[laughter]"
+            | "music"
+            | "applause"
+            | "♪"
+            | "♪♪"
+            | "thanks for watching"
+            | "thank you for watching"
+            | "thank you for watching!"
+            | "thanks for watching my video"
+            | "please subscribe"
+            | "subscribe"
+            | "like and subscribe"
+            | "see you next time"
+            | "see you in the next video"
+            | "amara.org"
+            | "izlediğiniz için teşekkürler"
+            | "abone olmayı unutmayın"
+            | "grazie per la visione"
+            | "merci d'avoir regardé"
+            | "danke fürs zuschauen"
+            | "gracias por ver"
+    ) || lower.contains("amara.org")
+        || lower.contains("subtitles by")
+        || lower.contains("captioned by")
+        || lower.contains("transcribed by")
+        || lower.contains("thanks for watching")
+        || lower.contains("thank you for watching")
+        || lower.contains("mbc 뉴스")
+        || lower.contains("ご視聴ありがとう")
+    {
+        return true;
+    }
+
+    // Notorious short Whisper-Tiny music/wrong-language hallucinations: require crystal-clear
+    // speech confidence (`no_speech_prob < 0.18 && avg_logprob > -0.35`) to pass through.
+    let is_outro_phrase = matches!(
+        stripped,
+        "you"
+            | "thank you"
+            | "thank you very much"
+            | "thank you so much"
+            | "thanks"
+            | "you're welcome"
+            | "bye"
+            | "bye-bye"
+            | "bye bye"
+            | "goodbye"
+            | "okay"
+            | "ok"
+            | "yeah"
+            | "hmm"
+            | "hm"
+            | "uh"
+            | "um"
+            | "oh"
+            | "so"
+            | "grazie"
+            | "grazie mille"
+            | "prego"
+            | "teşekkürler"
+            | "teşekkür ederim"
+    );
+    if is_outro_phrase && (no_speech_prob >= 0.18 || avg_logprob <= -0.35) {
+        return true;
+    }
+
+    false
+}
+
+fn argmax_last_token_with_logprob(
+    logits: &ndarray::ArrayViewD<'_, f32>,
+) -> Result<(i64, f32), AppError> {
+    let shape = logits.shape();
+    if shape.len() != 3 || shape[1] == 0 || shape[2] == 0 {
+        return Err(AppError::Config(format!(
+            "unexpected logits shape: {shape:?}"
+        )));
+    }
+    let seq_idx = shape[1] - 1;
+    let vocab = shape[2];
+    let mut best_id = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for v in 0..vocab {
         let val = logits[[0, seq_idx, v]];
         if val > best_val {
             best_val = val;
             best_id = v;
         }
     }
-    Ok(best_id as i64)
+    let mut exp_sum = 0.0f64;
+    for v in 0..vocab {
+        exp_sum += f64::from((logits[[0, seq_idx, v]] - best_val).exp());
+    }
+    let logprob = if exp_sum > 0.0 {
+        -(exp_sum.ln() as f32)
+    } else {
+        -10.0
+    };
+    Ok((best_id as i64, logprob))
 }
 
 /// Reverses GPT-2 / Whisper's `bytes_to_unicode()` bijection for exact UTF-8 BPE decoding.
@@ -683,21 +920,34 @@ mod tests {
         // GPT-2 represents ASCII space (0x20) as 'Ġ' (U+0120).
         assert_eq!(dec.get(&'Ġ'), Some(&b' '));
         assert_eq!(dec.get(&'A'), Some(&b'A'));
-        assert!(is_whisper_hallucination("[BLANK_AUDIO]"));
-        assert!(!is_whisper_hallucination("Let's move to the north gate."));
+        assert!(is_whisper_hallucination("[BLANK_AUDIO]", 0.05, -0.1));
+        assert!(is_whisper_hallucination("Thank you.", 0.30, -0.55));
+        assert!(is_whisper_hallucination("Thanks for watching.", 0.05, -0.1));
+        assert!(!is_whisper_hallucination("Thank you.", 0.04, -0.15));
+        assert!(!is_whisper_hallucination(
+            "Let's move to the north gate.",
+            0.10,
+            -0.25
+        ));
+        assert!(has_repeating_token_loop(&[
+            10, 20, 30, 10, 20, 30, 10, 20, 30
+        ]));
+        assert!(!has_repeating_token_loop(&[10, 20, 30, 40, 50, 60]));
         assert_eq!(whisper_token_to_lang_code(50259), Some("en"));
         assert_eq!(whisper_token_to_lang_code(50268), Some("tr"));
         assert_eq!(whisper_token_to_lang_code(50266), Some("ja"));
         assert_eq!(whisper_token_to_lang_code(EOS_TOKEN), None);
 
-        // Verify language token argmax strictly ignores higher logits outside `[50259..=50357]`.
+        // Verify SOT probe extracts language strictly within `[50259..=50357]` AND computes
+        // `<|nospeech|>` probability cleanly.
         let mut logits = ndarray::Array3::<f32>::from_elem((1, 1, 51865), -10.0);
-        logits[[0, 0, EOS_TOKEN as usize]] = 99.0; // Must NOT be picked
-        logits[[0, 0, 100]] = 88.0; // Regular word token must NOT be picked
+        logits[[0, 0, EOS_TOKEN as usize]] = 99.0; // Must NOT be picked as language
+        logits[[0, 0, 100]] = 88.0; // Regular word token must NOT be picked as language
         logits[[0, 0, 50266]] = 5.5; // <|ja|> MUST be picked
         let dyn_view = logits.view().into_dyn();
-        let chosen = argmax_last_token_in_range(&dyn_view, FIRST_LANG_TOKEN, LAST_LANG_TOKEN)
-            .expect("range argmax");
-        assert_eq!(chosen, 50266);
+        let probe = extract_sot_probe(&dyn_view, Some(50259)).expect("sot probe");
+        assert_eq!(probe.best_lang_tok, 50266);
+        assert!(probe.best_lang_prob > 0.99);
+        assert!(probe.forced_lang_prob < 0.01);
     }
 }
