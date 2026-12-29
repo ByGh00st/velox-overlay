@@ -2,6 +2,22 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [1.3.1] - 2026-12-29
+
+### Added
+- **Local-Time Structured Logging (`src/logging.rs` & `src-tauri/src/diagnostic_log.rs`):** Switched diagnostic and CLI logs from UTC (`Z`) to local Win32 wall-clock timestamps with UTC offset (`YYYY-MM-DD HH:MM:SS.mmm ±HH:MM`), added session start banners, replaced per-line file open/close with a persistent rotating `File` handle (`4 MB × 3` backups), and silenced noisy third-party `ort::logging` INFO dumps (`ort=warn`) while keeping Velox diagnostics crisp and scannable.
+
+### Improved
+- **Modular Rust Architecture:** Split all monolithic 1.8k–5.0k line files into focused, cohesive submodules (`src/app/{mod,capture_loop,worker,context,helpers,tests}.rs`, `src/ocr/merger/{mod,color_probe,filters,tests}.rs`, `src/ocr/onnx_ocr/{mod,preprocess,postprocess,tests}.rs`, `src/capture/tracker/`, `src/capture/gpu_flow/`, `src/overlay/renderer/`, `src/translate/marian_onnx/`, `src/lang_detect/`), updated `docs/CODEBASE_GUIDE.md`, and sanitized unit test fixtures to use generic synthetic strings.
+- **Low-RAM PaddleOCR & Lazy Hybrid Mode:** Removed DirectML dynamic-shape shader caching (~800 MB RAM peak) in favor of arena-free low-RAM CPU execution (`with_arena_allocator(false)`, `disable_prepacking=1`, `trim_process_working_set()`), lazy-loaded PaddleOCR inside `HybridOcrBackend`, and skipped redundant PaddleOCR runs whenever WinRT already returns clean lines.
+- **PaddleOCR Pre-Filtering & Consolidated SVTR Batching:** Raised DBNet score floors (`0.24 / 0.26 / 0.30`), added a fast pre-SVTR visual contrast/edge signal filter (`crop_has_text_signal`), and widened width-bucketed SVTR batching (`batch_size=24`, `1.65×` intra-bucket bound) to cut wasted low-confidence crops and ONNX batch dispatches.
+- **Serif Text & Paragraph Accuracy:** Softened WinRT Hermite sharpening (`0.60 → 0.20`) to eliminate thin serif letter splitting (`w` → `vv`), added indented book paragraph separation in `ocr::merger`, and snapped ClearType RGB subpixel fringes on white backgrounds to neutral dark ink (`#111111`).
+
+### Fixed
+- **Early Stale-Scan Cancellation (`src/app/worker.rs`):** Worker now discards stale scans (`is_scan_job_stale`) both before OCR and immediately before merger/NMT whenever `abort_epoch` advances, foreground window switches, or worker shutdown begins; separated clean shutdown logs from mid-run epoch aborts in NMT waves.
+- **Control Center & OS Screenshot Overlay Filtering (`src/app/context.rs`):** Skips full-screen/ROI OCR whenever Velox Control Center or transient OS capture/snipping overlays (`ScreenClippingHost`, Snipping Tool / `Ekran Alıntısı Aracı Katmanı`, Task Switcher) are foreground, preventing self-capture OCR loops and preserving the active overlay during screenshots.
+- **Scroll Jitter & Mid-Scroll Full-Page Wipes (`src/app/capture_loop.rs`):** Prevented scrolling and post-scroll reconciliation from calling `tracker.clear_blocks()` + empty scene publish before `ScanFull` finishes, eliminated per-block top-edge Direct2D redraw jitter during active scroll, and extended `user_scroll_cloak_hold` (`600 ms → 1500 ms`) to eliminate repeated cloak-toggle stalls between wheel ticks.
+
 ## [1.3.0] - 2026-12-29
 
 ### Added
