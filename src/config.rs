@@ -95,7 +95,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub manga_mode: bool,
     /// When `true` (default), translates standalone manga sound effects (SFX) as well as dialogue.
-    /// When `false` (MangaSumi-style SFX toggle), skips standalone onomatopoeia to keep art clean.
+    /// When `false`, skips standalone onomatopoeia/SFX to keep background art clean.
     #[serde(default = "default_translate_sfx")]
     pub translate_sfx: bool,
     /// Per-series character name and terminology glossary enforced across Offline, UltraLite, and BYOK.
@@ -118,7 +118,7 @@ pub struct AppConfig {
     /// so Discord voice chat and other background apps never bleed into Whisper STT.
     #[serde(default)]
     pub audio_target_pid: Option<u32>,
-    /// Human-readable label of the selected audio target app (e.g. `"brave.exe — YouTube"`).
+    /// Human-readable label of the selected audio target app (e.g. `"browser.exe — Media Player"`).
     #[serde(default)]
     pub audio_target_label: Option<String>,
     /// Customizable global hotkeys (default conflict-free `Ctrl+Alt+*`).

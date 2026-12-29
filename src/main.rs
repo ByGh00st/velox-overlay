@@ -1,9 +1,9 @@
 use std::time::Instant;
 
-use tracing_subscriber::EnvFilter;
 use velox_overlay::app::run_overlay_app;
 use velox_overlay::config::{AppConfig, TranslatorMode};
 use velox_overlay::lang::is_offline_pair_supported;
+use velox_overlay::logging::{LocalWin32Timer, build_cli_log_filter};
 use velox_overlay::ocr::OcrBackend;
 use velox_overlay::ocr::winrt::WinRtOcrBackend;
 use velox_overlay::translate::Translator;
@@ -14,9 +14,8 @@ use velox_overlay::translate::ultra_lite::UltraLiteTranslator;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
-        )
+        .with_timer(LocalWin32Timer)
+        .with_env_filter(build_cli_log_filter())
         .init();
 
     let mut cfg = AppConfig::load_or_default()?;

@@ -399,13 +399,13 @@ fn upscale_and_pad_bgra_into(
     let max_sx = (sw - 1) as f32;
     let max_sy = (sh - 1) as f32;
 
-    // Sharpened Hermite S-curve weight remap: tightens 1px thin-serif stems (`who`, `when`)
-    // compared to soft linear weights with zero extra per-pixel math.
+    // Gentle Hermite S-curve weight remap (`0.20`): keeps 1px serif stems (`who`, `was`,
+    // `marriage`) crisp without over-sharpening thin `w` valleys into `vv` or colliding `rri`.
     #[inline]
     fn sharpen_weight_256(frac: f32) -> u32 {
         let t = frac.clamp(0.0, 1.0);
         let smooth = t * t * (3.0 - 2.0 * t);
-        let sharp = t + (smooth - t) * 0.60;
+        let sharp = t + (smooth - t) * 0.20;
         (sharp * 256.0).round().clamp(0.0, 256.0) as u32
     }
 
@@ -1252,9 +1252,9 @@ mod tests {
         let white = 0x00F3_EDE6; // #e6edf3 GitHub primary text
         let muted = 0x009E_948B; // #8b949e GitHub muted commit text
         let samples = [
-            (".github/workflows", white),
+            (".config/workflows", white),
             (".gitignore", white),
-            ("github.com/ByGh00st/velox-overlay", white),
+            ("example.org/project/sample-repo", white),
             ("Automatic Hardware Profile tuning and per-app audio options", muted),
         ];
         let w = 720u32;
@@ -1300,10 +1300,10 @@ mod tests {
             );
         }
         let lower = prod_text.to_ascii_lowercase();
-        for expected in [".github/workflows", ".gitignore", "automatic", "per-app", "options"] {
+        for expected in [".config/workflows", ".gitignore", "automatic", "per-app", "options"] {
             assert!(
                 lower.contains(expected),
-                "expected '{expected}' in clean dark-GitHub WinRT OCR output: {prod_text}"
+                "expected '{expected}' in clean dark-theme WinRT OCR output: {prod_text}"
             );
         }
     }

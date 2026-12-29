@@ -35,7 +35,7 @@
 //!   Wakes strictly on `Condvar` events (`0.0%` GPU when static).
 //! - **Capture / Flow Thread (`capture::dxgi`, `capture::gpu_flow`, `capture::tracker`)**: Owns
 //!   `IDXGIOutputDuplication` and the D3D11 compute shaders (`motion_and_color.hlsl`).
-//! - **OCR + NMT + Whisper Worker (`app.rs`, `ocr::*`, `translate::*`, `audio::whisper_onnx`)**:
+//! - **OCR + NMT + Whisper Worker (`app::worker`, `ocr::*`, `translate::*`, `audio::whisper_onnx`)**:
 //!   Runs asynchronous OCR, text merging, translation waves, and optional Whisper STT off the UI
 //!   and capture threads so screen scrolling never stalls.
 //! - **WinEvent / Raw Input Thread (`capture::win_event`)**: Tracks wheel input, middle-click
@@ -69,6 +69,8 @@ pub mod hotkeys;
 pub mod lang;
 /// Universal 19-language same-language guard and lightweight script/stopword language detector.
 pub mod lang_detect;
+/// Local-time structured logging formatter and target-scoped filter presets.
+pub mod logging;
 /// Local OCR backends (WinRT, PaddleOCR PP-OCRv5, MangaOCR ViT+BERT, Hybrid) and bubble/paragraph merger.
 pub mod ocr;
 /// Process-wide shared ONNX Runtime environment singleton (prevents duplicate ORT thread pools).

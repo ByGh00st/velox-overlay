@@ -17,13 +17,14 @@ velox-overlay/
 ├── src/
 │   ├── lib.rs                      # Crate root & module overview
 │   ├── main.rs                     # CLI flags (--mode, --from, --to, --subtitle-mode, --check-env)
-│   ├── app.rs                      # 5-thread runtime orchestrator (UI, capture, OCR/NMT, WinEvent, audio)
+│   ├── app/                        # 5-thread runtime orchestrator (mod, capture_loop, worker, context, helpers, tests)
 │   ├── controller.rs               # Thread-safe OverlayController shared with Tauri IPC
 │   ├── config.rs                   # AppConfig, GlossaryEntry, config.json persistence & sanitization
 │   ├── cache.rs                    # L1 xxh3_64 whitespace-normalized LRU translation cache
 │   ├── types.rs                    # RectF, RgbaColor (WCAG contrast), MotionVector, TextBlock, OverlayScene
 │   ├── lang.rs                     # 20-language catalog, Unicode script classifier, DirectWrite locales
-│   ├── lang_detect.rs              # Universal 19-language same-language guard & lightweight detector
+│   ├── lang_detect/                # Universal 19-language same-language guard (mod, tables, tests)
+│   ├── logging.rs                  # Local Win32 wall-clock timestamp formatter & target-scoped EnvFilter presets
 │   ├── hotkeys.rs                  # Global shortcut parsing, normalization, and Ctrl+Alt+* defaults
 │   ├── hardware.rs                 # CPU/GPU/RAM/refresh-rate auto-profiler
 │   ├── autostart.rs                # HKCU\...\Run Windows startup toggle
@@ -31,27 +32,27 @@ velox-overlay/
 │   ├── error.rs                    # Typed error hierarchy (AppError, CaptureError, OcrError, TranslateError, RenderError)
 │   ├── capture/
 │   │   ├── dxgi.rs                 # IDXGIOutputDuplication capture & persistent CPU staging readback
-│   │   ├── gpu_flow.rs             # D3D11 compute shader host (1px 8-strip keyframe HLSL flow + color)
+│   │   ├── gpu_flow/               # D3D11 compute shader host (mod, aggregation, tests)
 │   │   ├── shaders/
 │   │   │   └── motion_and_color.hlsl # cs_5_0 optical flow & ClearType-free color consensus shaders
-│   │   ├── tracker.rs              # ScrollTracker: document-space block tracking, hysteresis, gap guards
+│   │   ├── tracker/                # ScrollTracker: document-space block tracking, hysteresis, gap guards (mod, tests)
 │   │   ├── win_event.rs            # Raw Input scroll/autoscroll (⇕) & editable focus exclusions
 │   │   └── monitors.rs             # Multi-monitor geometry & PerMonitorAwareV2 DPI helpers
 │   ├── ocr/
 │   │   ├── mod.rs                  # OcrBackend trait contract
 │   │   ├── winrt.rs                # Windows WinRT OCR (banded 2.0x SWAR upscale, dark-theme inversion)
-│   │   ├── onnx_ocr.rs             # PaddleOCR PP-OCRv5 ONNX (tiled DBNet, SVTR, dark/vertical retries, Hybrid)
+│   │   ├── onnx_ocr/               # PaddleOCR PP-OCRv5 ONNX (mod, preprocess, postprocess, tests)
 │   │   ├── manga_ocr.rs            # MangaOCR ViT+BERT ONNX (bubble clustering + 224x224 aspect letterbox)
-│   │   └── merger.rs               # Paragraph/RTL-bubble grouping, OCR typo repair, SFX filter, bubble raycast
+│   │   └── merger/                 # Paragraph/RTL-bubble grouping, color probe, filters (mod, color_probe, filters, tests)
 │   ├── translate/
 │   │   ├── mod.rs                  # Translator trait, CachedTranslator, GlossaryTranslator
-│   │   ├── marian_onnx.rs          # Local Firefox/Opus-MT INT8 ONNX + 2-hop EN pivot + SentencePiece Viterbi
+│   │   ├── marian_onnx/            # Local Firefox/Opus-MT INT8 ONNX + 2-hop EN pivot (mod, text, tests)
 │   │   ├── ultra_lite.rs           # Low-RAM HTTPS batch translator + MyMemory 429 per-item fallback
 │   │   ├── byok.rs                 # DeepL / Gemini / OpenAI / Ollama with page context, glossary & ring buffer
 │   │   └── downloader.rs           # Atomic .part model downloads with pinned SHA-256 / LFS ETag checks
 │   ├── overlay/
 │   │   ├── window.rs               # Transparent click-through HWND + WDA_EXCLUDEFROMCAPTURE / OBS cloak
-│   │   ├── renderer.rs             # DirectComposition 2-visual tree, DirectWrite auto-fit, oval bubble masks
+│   │   ├── renderer/               # DirectComposition 2-visual tree, DirectWrite auto-fit (mod, layout, tests)
 │   │   └── region_selector.rs      # Interactive Ctrl+Alt+S screen region picker
 │   └── audio/
 │       ├── wasapi.rs               # System & per-process-tree WASAPI loopback capture + 16 kHz VAD
@@ -59,7 +60,7 @@ velox-overlay/
 │       └── whisper_onnx.rs         # Local Whisper-Tiny ONNX encoder/decoder STT
 ├── src-tauri/
 │   ├── src/main.rs                 # Tauri v2 IPC commands, system tray, WebView teardown
-│   └── src/diagnostic_log.rs       # Rotating diagnostic log file writer (opt-in)
+│   └── src/diagnostic_log.rs       # Local-time persistent rotating diagnostic log file writer (opt-in)
 ├── ui/src/
 │   ├── App.tsx                     # 4-tab Control Center UI (Live, Languages & OCR, Modes, Settings)
 │   ├── types/ipc.ts                # TypeScript mirrors of Rust DTOs and AppConfig
@@ -108,7 +109,7 @@ flowchart LR
 ### Stage 2: OCR & Layout Merging (`ocr/`)
 1. Selected backend reads physical-pixel lines:
    - **WinRT (`winrt.rs`)**: Banded `2.0x` SWAR Hermite upscaling + `16 px` edge-replicated padding + automatic dark-theme luminance inversion.
-   - **PaddleOCR (`onnx_ocr.rs`)**: Auto-trimmed overlapping high-res DBNet tiles (`det_v5_mobile.onnx` or optional `det_v5.onnx`) + width-bucketed SVTR batching + adaptive retry pass (polarity inversion for white-on-black manga boxes, wider padding for stylized fonts, upright orientation check for vertical CJK).
+   - **PaddleOCR (`onnx_ocr/`)**: Auto-trimmed overlapping high-res DBNet tiles (`det_v5_mobile.onnx` or optional `det_v5.onnx`) + pre-SVTR visual signal filtering + width-bucketed SVTR batching + adaptive retry pass (polarity inversion for white-on-black manga boxes, wider padding for stylized fonts, upright orientation check for vertical CJK).
    - **MangaOCR (`manga_ocr.rs`)**: Clusters adjacent DBNet detections into whole speech-bubble regions (`cluster_dbnet_boxes_into_manga_bubbles`) before `224x224` aspect-preserving ViT + BERT decoding.
    - **Hybrid (`onnx_ocr::HybridOcrBackend`)**: WinRT base pass supplemented with PaddleOCR for small/missed text.
 2. `ocr::merger::merge_lines_to_blocks_with_frame_and_sfx_traced` converts raw lines into clean `TextBlock`s:
@@ -117,7 +118,7 @@ flowchart LR
    - Filters already-target-language text (`lang_detect::is_already_target_language`) and optional standalone SFX (`is_standalone_manga_sfx` when `manga_mode && !translate_sfx`).
    - Raycasts interior speech-bubble walls (`probe_manga_bubble_bounds`) and samples clean-frame `(bg_color, fg_color)` directly from the immutable BGRA capture buffer.
 
-### Stage 3: Translation, Glossary & Streaming Waves (`translate/` + `app.rs`)
+### Stage 3: Translation, Glossary & Streaming Waves (`translate/` + `app/worker.rs`)
 1. The active backend (`MultiPairOfflineTranslator`, `UltraLiteTranslator`, or `ContextAwareByokTranslator`) is wrapped by:
    - `GlossaryTranslator`: Resolves exact single-bubble glossary matches immediately and enforces series/character terms across all engines (including 100% Offline INT8).
    - `CachedTranslator`: Resolves L1 `xxh3_64` hits in `< 0.01 ms`.
@@ -127,13 +128,13 @@ flowchart LR
    - **BYOK / Ollama**: Bounded 12–16 bubble batches with page-level manga prompt, rolling context ring buffer, glossary injection, and resilient JSON array/object parsing.
 3. Unchanged echoes are retried once with normalized comic cues (de-stuttering `W-W-WHAAAAT?!` → `What?!`, collapsing `NOOOOO!!` → `No!!`).
 
-### Stage 4: Anti-Half-Page Completion Invariants (`app.rs` + `tracker.rs`)
+### Stage 4: Anti-Half-Page Completion Invariants (`app/capture_loop.rs` + `capture/tracker/`)
 To ensure a page never stalls half-translated after Wave 1:
 - **Deferred Clean-Signature Promotion**: `pending_full_clean_sig` is promoted to `last_full_clean_sig` **only** when `is_full_viewport_scan && is_final_wave` completes cleanly with minimal scroll tail (`<= 24 px`) and no dropped edge-clipped blocks.
 - **Reliable Final-Wave Delivery & Recovery**: `is_final_wave` retries channel delivery up to 2 s (`10 × 200 ms`). If a multi-wave scan is interrupted or fails to deliver its final wave, `incomplete_scan_retry` arms automatically so the capture thread triggers a clean completion pass once idle.
 - **Gap Preservation**: `ScrollTracker::reconcile_scan_results_full` keeps `viewport_has_unscanned_gaps = true` whenever `comp_shift_l1 > 24.0` or edge-clipped bubbles (`deferred_bottom_frontier` / `deferred_top_frontier`) were deferred.
 
-### Stage 5: Overlay Rendering (`overlay/renderer.rs`)
+### Stage 5: Overlay Rendering (`overlay/renderer/`)
 - Two-pass draw order: **all replacement masks first**, then **all translated glyphs** (prevents adjacent boxes from erasing neighboring text).
 - When `manga_mode` has measured `bubble_bounds`, masks use smooth oval/capsule rounding (`manga_oval_corner_radius`) clamped strictly inside the bubble walls, paired with `SemiBold` DirectWrite typography and binary-searched auto-fit font sizing.
 
@@ -143,12 +144,13 @@ To ensure a page never stalls half-translated after Wave 1:
 
 | Goal | Primary Files |
 | :--- | :--- |
-| Fix missed/misread text or adjust OCR preprocessing | `src/ocr/winrt.rs`, `src/ocr/onnx_ocr.rs`, `src/ocr/manga_ocr.rs` |
-| Fix bubble/paragraph grouping, comic OCR repair, or SFX filter | `src/ocr/merger.rs`, `src/lang_detect.rs` |
-| Improve offline NMT tokenization, chunking, or repetition handling | `src/translate/marian_onnx.rs`, `src/translate/downloader.rs` |
+| Fix missed/misread text or adjust OCR preprocessing | `src/ocr/winrt.rs`, `src/ocr/onnx_ocr/`, `src/ocr/manga_ocr.rs` |
+| Fix bubble/paragraph grouping, comic OCR repair, or SFX filter | `src/ocr/merger/`, `src/lang_detect/` |
+| Improve offline NMT tokenization, chunking, or repetition handling | `src/translate/marian_onnx/`, `src/translate/downloader.rs` |
 | Adjust UltraLite batching or BYOK/Ollama prompts & JSON parsing | `src/translate/ultra_lite.rs`, `src/translate/byok.rs`, `src/translate/mod.rs` |
-| Fix half-page stops, scroll lag, or rescan timing | `src/app.rs`, `src/capture/tracker.rs`, `src/capture/gpu_flow.rs` |
-| Change overlay masks, font weight, or bubble fitting | `src/overlay/renderer.rs`, `src/overlay/window.rs` |
+| Fix half-page stops, scroll lag, or rescan timing | `src/app/`, `src/capture/tracker/`, `src/capture/gpu_flow/` |
+| Change overlay masks, font weight, or bubble fitting | `src/overlay/renderer/`, `src/overlay/window.rs` |
+| Adjust diagnostic logging format, local time, or rotation | `src/logging.rs`, `src-tauri/src/diagnostic_log.rs` |
 | Add a new persisted setting or UI control | `src/config.rs` → `src/controller.rs` → `ui/src/types/ipc.ts` → `ui/src/lib/browserFallback.ts` → `ui/src/App.tsx` |
 
 ---

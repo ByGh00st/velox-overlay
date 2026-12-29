@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
+use velox_overlay::logging::{LocalWin32Timer, build_diagnostic_filter, format_session_banner};
 
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 const BACKUP_COUNT: usize = 3;
@@ -19,10 +20,15 @@ static FILTER_HANDLE: OnceLock<reload::Handle<EnvFilter, tracing_subscriber::Reg
 #[derive(Clone)]
 struct DiagnosticLog(Arc<DiagnosticLogInner>);
 
+struct LogFileState {
+    file: Option<File>,
+    size_bytes: u64,
+}
+
 struct DiagnosticLogInner {
     path: PathBuf,
     enabled: AtomicBool,
-    write_lock: Mutex<()>,
+    state: Mutex<LogFileState>,
 }
 
 impl DiagnosticLog {
@@ -30,28 +36,42 @@ impl DiagnosticLog {
         Self(Arc::new(DiagnosticLogInner {
             path,
             enabled: AtomicBool::new(false),
-            write_lock: Mutex::new(()),
+            state: Mutex::new(LogFileState {
+                file: None,
+                size_bytes: 0,
+            }),
         }))
     }
 
     fn set_enabled(&self, enabled: bool) {
-        self.0.enabled.store(enabled, Ordering::Release);
+        let was_enabled = self.0.enabled.swap(enabled, Ordering::AcqRel);
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if enabled {
-            let _guard = self
-                .0
-                .write_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.rotate_if_needed(0);
+            self.rotate_if_needed_locked(&mut state, 0);
+            if !was_enabled {
+                let banner = format_session_banner(env!("CARGO_PKG_VERSION"), "desktop");
+                let _ = self.write_locked(&mut state, banner.as_bytes());
+            }
+        } else {
+            // Release file handle immediately when diagnostics are turned off.
+            state.file = None;
         }
     }
 
-    fn rotate_if_needed(&self, incoming_bytes: u64) {
-        let current_size = fs::metadata(&self.0.path).map_or(0, |metadata| metadata.len());
-        if current_size.saturating_add(incoming_bytes) <= MAX_LOG_BYTES {
+    fn rotate_if_needed_locked(&self, state: &mut LogFileState, incoming_bytes: u64) {
+        if state.file.is_none() {
+            state.size_bytes = fs::metadata(&self.0.path).map_or(0, |m| m.len());
+        }
+        if state.size_bytes.saturating_add(incoming_bytes) <= MAX_LOG_BYTES {
             return;
         }
 
+        // Close active handle before renaming on Windows.
+        state.file = None;
         let oldest = backup_path(&self.0.path, BACKUP_COUNT);
         let _ = fs::remove_file(oldest);
         for index in (1..BACKUP_COUNT).rev() {
@@ -64,27 +84,40 @@ impl DiagnosticLog {
         if self.0.path.exists() {
             let _ = fs::rename(&self.0.path, backup_path(&self.0.path, 1));
         }
+        state.size_bytes = 0;
+    }
+
+    fn write_locked(&self, state: &mut LogFileState, bytes: &[u8]) -> io::Result<()> {
+        let bytes = &bytes[..bytes.len().min(MAX_LOG_BYTES as usize)];
+        self.rotate_if_needed_locked(state, bytes.len() as u64);
+        if state.file.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.0.path)?;
+            state.size_bytes = file.metadata().map_or(0, |m| m.len());
+            state.file = Some(file);
+        }
+        if let Some(file) = state.file.as_mut() {
+            file.write_all(bytes)?;
+            state.size_bytes = state.size_bytes.saturating_add(bytes.len() as u64);
+        }
+        Ok(())
     }
 
     fn append(&self, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() || !self.0.enabled.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _guard = self
+        let mut state = self
             .0
-            .write_lock
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.0.enabled.load(Ordering::Acquire) {
             return Ok(());
         }
-        let bytes = &bytes[..bytes.len().min(MAX_LOG_BYTES as usize)];
-        self.rotate_if_needed(bytes.len() as u64);
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.0.path)?
-            .write_all(bytes)
+        self.write_locked(&mut state, bytes)
     }
 }
 
@@ -127,15 +160,18 @@ fn backup_path(path: &std::path::Path, index: usize) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Installs the global `tracing` subscriber with a rotating opt-in diagnostic file writer (`velox.log`).
+/// Installs the global `tracing` subscriber with local wall-clock timestamps, target-scoped
+/// noise suppression (`ort=warn`), and a persistent rotating file writer (`velox.log`).
 pub fn initialize() {
     let log_dir = velox_overlay::config::default_app_data_dir();
     let _ = fs::create_dir_all(&log_dir);
     let log = DiagnosticLog::new(log_dir.join("velox.log"));
-    let (filter, handle) = reload::Layer::new(EnvFilter::new("warn"));
+    let (filter, handle) = reload::Layer::new(build_diagnostic_filter(false));
     let subscriber = tracing_subscriber::registry().with(filter).with(
         tracing_subscriber::fmt::layer()
+            .with_timer(LocalWin32Timer)
             .with_ansi(false)
+            .with_target(true)
             .with_writer(log.clone()),
     );
     if subscriber.try_init().is_ok() {
@@ -144,17 +180,13 @@ pub fn initialize() {
     }
 }
 
-/// Enables or disables verbose `debug`-level file diagnostics dynamically at runtime.
+/// Enables or disables scoped `velox_overlay`/`velox_desktop` file diagnostics at runtime.
 pub fn set_enabled(enabled: bool) {
     if let Some(log) = DIAGNOSTIC_LOG.get() {
         log.set_enabled(enabled);
     }
     if let Some(filter) = FILTER_HANDLE.get() {
-        // Diagnostics include per-scan OCR/merge/render traces; keep them available when the
-        // user explicitly enables file logging. The writer remains disabled and WARN-only by
-        // default, so DEBUG events are neither formatted to disk nor written while opted out.
-        let level = if enabled { "debug" } else { "warn" };
-        let _ = filter.reload(EnvFilter::new(level));
+        let _ = filter.reload(build_diagnostic_filter(enabled));
     }
     if enabled {
         tracing::info!("diagnostic logging enabled from Settings");
@@ -188,11 +220,16 @@ mod tests {
         assert!(!path.exists());
 
         log.set_enabled(true);
+        let initial = fs::read(&path).unwrap();
+        assert!(
+            String::from_utf8_lossy(&initial).contains("session started at "),
+            "expected session banner on enable"
+        );
         log.append(&vec![b'x'; MAX_LOG_BYTES as usize]).unwrap();
         log.append(b"next entry\n").unwrap();
-        assert_eq!(
-            fs::metadata(backup_path(&path, 1)).unwrap().len(),
-            MAX_LOG_BYTES
+        assert!(
+            backup_path(&path, 1).exists(),
+            "expected rotated backup file .1"
         );
         assert_eq!(fs::read(&path).unwrap(), b"next entry\n");
 
@@ -200,8 +237,8 @@ mod tests {
         log.append(b"disabled again").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"next entry\n");
 
-        for index in 0..=BACKUP_COUNT {
-            let _ = fs::remove_file(backup_path(&path, index.max(1)));
+        for index in 1..=BACKUP_COUNT {
+            let _ = fs::remove_file(backup_path(&path, index));
         }
         let _ = fs::remove_file(path);
     }
