@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{ByokProvider, default_app_data_dir};
+use crate::config::{ByokProvider, GlossaryEntry, default_app_data_dir};
 use crate::error::TranslateError;
 use crate::lang::find_language;
 use crate::translate::Translator;
@@ -53,6 +53,7 @@ impl ByokSecretStore {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
+    /// Loads the stored plaintext API key for `provider` from `secrets.json`, if configured.
     pub fn get_key(provider: ByokProvider) -> Option<String> {
         let file = Self::load_file();
         file.keys
@@ -61,6 +62,7 @@ impl ByokSecretStore {
             .filter(|s| !s.is_empty())
     }
 
+    /// Saves or removes (`key.trim().is_empty()`) a provider API key in `secrets.json`.
     pub fn save_key(provider: ByokProvider, key: &str) -> Result<(), TranslateError> {
         let path = Self::path();
         if let Some(parent) = path.parent() {
@@ -82,6 +84,7 @@ impl ByokSecretStore {
         Ok(())
     }
 
+    /// Returns masked presence metadata for `provider` suitable for IPC display in the Control Center.
     pub fn status(provider: ByokProvider) -> ByokKeyStatus {
         let key = Self::get_key(provider);
         let masked_hint = key.as_deref().map(mask_secret_hint);
@@ -115,12 +118,15 @@ pub struct ContextAwareByokTranslator {
     source_lang: String,
     target_lang: String,
     manga_mode: bool,
+    translate_sfx: bool,
+    glossary: Vec<GlossaryEntry>,
     context_window: usize,
     history: Mutex<VecDeque<(String, String)>>,
     label: String,
 }
 
 impl ContextAwareByokTranslator {
+    /// Creates a context-aware BYOK/Ollama translator with default SFX translation and empty glossary.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         provider: ByokProvider,
@@ -130,6 +136,34 @@ impl ContextAwareByokTranslator {
         source_lang: String,
         target_lang: String,
         manga_mode: bool,
+        context_window: usize,
+    ) -> Result<Self, TranslateError> {
+        Self::new_with_options(
+            provider,
+            api_key,
+            endpoint,
+            model,
+            source_lang,
+            target_lang,
+            manga_mode,
+            true,
+            Vec::new(),
+            context_window,
+        )
+    }
+
+    /// Creates a context-aware BYOK/Ollama translator configured with explicit SFX handling and series glossary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        provider: ByokProvider,
+        api_key: Option<String>,
+        endpoint: String,
+        model: String,
+        source_lang: String,
+        target_lang: String,
+        manga_mode: bool,
+        translate_sfx: bool,
+        glossary: Vec<GlossaryEntry>,
         context_window: usize,
     ) -> Result<Self, TranslateError> {
         if provider != ByokProvider::Ollama && api_key.as_deref().unwrap_or("").trim().is_empty() {
@@ -168,12 +202,15 @@ impl ContextAwareByokTranslator {
             source_lang,
             target_lang,
             manga_mode,
+            translate_sfx,
+            glossary,
             context_window: context_window.min(12),
             history: Mutex::new(VecDeque::with_capacity(context_window.max(1))),
             label,
         })
     }
 
+    /// Clears the rolling dialogue memory ring buffer (e.g. when switching manga chapters or games).
     pub fn clear_context(&self) {
         self.history.lock().clear();
     }
@@ -261,32 +298,72 @@ impl ContextAwareByokTranslator {
         parse_deepl_response(&body, texts.len())
     }
 
+    fn format_glossary_block(&self) -> String {
+        if self.glossary.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        for entry in self.glossary.iter().take(64) {
+            let s = entry.source.trim();
+            let t = entry.target.trim();
+            if s.is_empty() || t.is_empty() {
+                continue;
+            }
+            out.push_str("- ");
+            out.push_str(s);
+            out.push_str(" -> ");
+            out.push_str(t);
+            out.push('\n');
+        }
+        out
+    }
+
     fn build_llm_prompts(&self, texts: &[String]) -> (String, String) {
         let target_name = find_language(&self.target_lang)
             .map(|l| l.name_en)
             .unwrap_or(&self.target_lang);
         let style_hint = if self.manga_mode {
-            "This is dialogue from Manga/comics/games. Preserve character tone, natural conversational phrasing, and infer omitted Japanese/Korean pronouns from prior dialogue context."
+            let sfx_rule = if self.translate_sfx {
+                "Adapt comic sound effects (SFX) naturally into the target language."
+            } else {
+                "If an item is purely a standalone background sound effect (SFX), keep it concise or leave it as-is."
+            };
+            format!(
+                "You are translating speech bubbles and narration from a single Manga/Manhwa/Webtoon page in reading order. \
+                 Use ALL bubbles in the array together as page-level conversational context to infer omitted Japanese/Korean subjects, pronouns, and character tone. \
+                 Silently fix obvious OCR glitches (such as `l'm` -> `I'm`, `0`/`O` swaps, or split words) before translating. \
+                 Keep translations natural, idiomatic, and concise so they fit cleanly inside speech bubbles. \
+                 If a fragment is garbled/unreadable, do not hallucinate extra sentences—translate only what is clear. {sfx_rule}"
+            )
         } else {
-            "Preserve UI clarity, technical accuracy, and natural phrasing."
+            "Preserve UI clarity, technical accuracy, and natural phrasing. Silently fix minor OCR typos before translating.".to_string()
         };
 
         let system = format!(
-            "You are a concise, natural translator into {target_name}. {style_hint} \
-             Return ONLY a valid JSON array of strings with the EXACT same length and order as the input array. \
-             Do not include markdown code fences, explanations, or numbering."
+            "You are a professional, concise translator into {target_name}. {style_hint} \
+             Return ONLY a valid JSON array of strings with the EXACT same length ({}) and order as the input array. \
+             Do not include markdown code fences, explanations, or numbering.",
+            texts.len()
         );
 
         let ctx = self.format_context_block();
+        let glossary = self.format_glossary_block();
         let input_json = serde_json::to_string(texts).unwrap_or_else(|_| "[]".to_string());
-        let user = if ctx.is_empty() {
-            format!("Translate this JSON array into {target_name}:\n{input_json}")
-        } else {
-            format!(
-                "Recent dialogue context (for pronoun/tone continuity only, do NOT re-translate):\n{ctx}\n\
-                 Translate ONLY this JSON array into {target_name}:\n{input_json}"
-            )
-        };
+        let mut user = String::new();
+        if !glossary.is_empty() {
+            user.push_str("Glossary (ALWAYS use these exact character names / terms, inflecting grammar naturally):\n");
+            user.push_str(&glossary);
+            user.push('\n');
+        }
+        if !ctx.is_empty() {
+            user.push_str("Recent dialogue context (for pronoun/tone continuity only, do NOT re-translate):\n");
+            user.push_str(&ctx);
+            user.push('\n');
+        }
+        user.push_str(&format!(
+            "Translate ONLY this JSON array of {} items into {target_name}:\n{input_json}",
+            texts.len()
+        ));
         (system, user)
     }
 
@@ -411,21 +488,33 @@ impl Translator for ContextAwareByokTranslator {
             return Ok(Vec::new());
         }
 
-        let translated = match self.provider {
-            ByokProvider::DeeplFree | ByokProvider::DeeplPro => self.translate_deepl(texts)?,
-            ByokProvider::Gemini => self.translate_gemini(texts)?,
-            ByokProvider::OpenAiCompatible | ByokProvider::Ollama => {
-                self.translate_openai_compatible(texts)?
-            }
+        // Bound LLM batch size to 16 bubbles per call so dense 30+ bubble manga pages preserve
+        // page context without causing small local Ollama / fast cloud LLMs to drift JSON array length.
+        let max_chunk = match self.provider {
+            ByokProvider::DeeplFree | ByokProvider::DeeplPro => 50,
+            ByokProvider::Ollama => 12,
+            ByokProvider::Gemini | ByokProvider::OpenAiCompatible => 16,
         };
 
-        let pairs: Vec<(String, String)> = texts
-            .iter()
-            .cloned()
-            .zip(translated.iter().cloned())
-            .collect();
-        self.record_history(&pairs);
-        Ok(translated)
+        let mut all_translated = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(max_chunk) {
+            let translated = match self.provider {
+                ByokProvider::DeeplFree | ByokProvider::DeeplPro => self.translate_deepl(chunk)?,
+                ByokProvider::Gemini => self.translate_gemini(chunk)?,
+                ByokProvider::OpenAiCompatible | ByokProvider::Ollama => {
+                    self.translate_openai_compatible(chunk)?
+                }
+            };
+
+            let pairs: Vec<(String, String)> = chunk
+                .iter()
+                .cloned()
+                .zip(translated.iter().cloned())
+                .collect();
+            self.record_history(&pairs);
+            all_translated.extend(translated);
+        }
+        Ok(all_translated)
     }
 }
 
@@ -506,17 +595,52 @@ fn parse_llm_json_array(raw: &str, expected: usize) -> Result<Vec<String>, Trans
         .trim_end_matches("```")
         .trim();
 
-    // Locate outer JSON array boundaries in case an LLM added brief prose.
-    let slice = if let (Some(s), Some(e)) = (cleaned.find('['), cleaned.rfind(']')) {
-        &cleaned[s..=e]
-    } else {
-        cleaned
+    let extract_from_value = |val: &Value| -> Option<Vec<String>> {
+        let arr = val.as_array().or_else(|| {
+            val.as_object().and_then(|obj| {
+                ["translations", "results", "items", "output", "data"]
+                    .iter()
+                    .find_map(|k| obj.get(*k).and_then(Value::as_array))
+            })
+        })?;
+        if arr.len() != expected {
+            return None;
+        }
+        let mut out = Vec::with_capacity(expected);
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.push(s.trim().to_string());
+            } else {
+                let obj = item.as_object()?;
+                let s = ["text", "translation", "translated", "output", "value"]
+                    .iter()
+                    .find_map(|k| obj.get(*k).and_then(Value::as_str))?;
+                out.push(s.trim().to_string());
+            }
+        }
+        Some(out)
     };
 
-    if let Ok(arr) = serde_json::from_str::<Vec<String>>(slice)
-        && arr.len() == expected
+    if let Ok(val) = serde_json::from_str::<Value>(cleaned)
+        && let Some(parsed) = extract_from_value(&val)
     {
-        return Ok(arr.into_iter().map(|s| s.trim().to_string()).collect());
+        return Ok(parsed);
+    }
+
+    // Locate outer JSON array or object boundaries in case an LLM added brief prose.
+    if let (Some(s), Some(e)) = (cleaned.find('['), cleaned.rfind(']'))
+        && s < e
+        && let Ok(val) = serde_json::from_str::<Value>(&cleaned[s..=e])
+        && let Some(parsed) = extract_from_value(&val)
+    {
+        return Ok(parsed);
+    }
+    if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}'))
+        && s < e
+        && let Ok(val) = serde_json::from_str::<Value>(&cleaned[s..=e])
+        && let Some(parsed) = extract_from_value(&val)
+    {
+        return Ok(parsed);
     }
 
     if expected == 1 {
@@ -550,6 +674,12 @@ mod tests {
         assert_eq!(
             parse_llm_json_array(llm, 2).unwrap(),
             vec!["Oraya gitme!".to_string(), "Seni koruyacağım.".to_string()]
+        );
+
+        let llm_wrapped = r#"{"translations":[{"id":0,"text":"Dur!"},{"id":1,"text":"Kaç!"}]}"#;
+        assert_eq!(
+            parse_llm_json_array(llm_wrapped, 2).unwrap(),
+            vec!["Dur!".to_string(), "Kaç!".to_string()]
         );
     }
 

@@ -1,3 +1,19 @@
+//! Local on-device OCR backends and speech-bubble / paragraph layout merging.
+//!
+//! All backends implement [`OcrBackend`], returning physical-pixel [`crate::types::OcrLine`] boxes
+//! that [`merger`] clusters into coherent paragraphs or right-to-left manga speech bubbles.
+//!
+//! ## Backends
+//! - [`winrt`]: Default Windows `Windows.Media.Ocr` (`11-30 ms`, `0 MB` extra RAM) with banded
+//!   `2.0x` SWAR upscaling, `16 px` border padding, and homogeneous dark-theme luma inversion.
+//! - [`onnx_ocr`]: Local PaddleOCR PP-OCRv5 ONNX (`det_v5_mobile.onnx` + script-specific SVTR)
+//!   with tiled high-res detection, dark-bubble polarity-inverted retries, vertical CJK handling,
+//!   and [`onnx_ocr::HybridOcrBackend`] (WinRT + PaddleOCR micro-text assist).
+//! - [`manga_ocr`]: Dedicated Japanese `kha-white/manga-ocr-base` (ViT + BERT) ONNX paired with
+//!   speech-bubble DBNet clustering for vertical Japanese manga + furigana.
+//! - [`merger`]: Horizontal paragraph & RTL vertical bubble grouping, comic ALL-CAPS / OCR typo
+//!   repair, optional SFX filtering, bubble-wall raycasting, and clean-frame color sampling.
+
 pub mod manga_ocr;
 pub mod merger;
 pub mod onnx_ocr;

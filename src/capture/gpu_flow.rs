@@ -1,4 +1,5 @@
 use std::mem::size_of;
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D11::{
@@ -79,14 +80,117 @@ pub fn dynamic_vertical_margins(full_height: u32) -> (u32, u32) {
     (top.min(max_m), bot.min(max_m))
 }
 
+/// Computes the dynamic 1px horizontal search radius scaled to any display width.
+#[inline]
+pub fn dynamic_max_dx(full_width: u32) -> i32 {
+    let w = full_width as i32;
+    let scaled = (w * 28 / 100).clamp(256, 768);
+    let safe_upper = (w - 64).max(16);
+    scaled.min(safe_upper)
+}
+
+/// Lightweight constant-velocity scroll estimator with reverse-bounce suppression and bounded
+/// dead-reckoning across blank manga/webtoon gutters.
+#[derive(Debug, Default)]
+pub struct VelocityEstimator {
+    ema_vel_px_per_ms: f32,
+    last_valid_ms: Option<u64>,
+    last_step_ms: Option<u64>,
+    dead_reckon_frames: u32,
+    had_low_conf_or_dead_reckon: bool,
+}
+
+impl VelocityEstimator {
+    /// Resets the EMA scroll velocity state and dead-reckoning counters.
+    pub fn reset(&mut self) {
+        self.ema_vel_px_per_ms = 0.0;
+        self.last_valid_ms = None;
+        self.last_step_ms = None;
+        self.dead_reckon_frames = 0;
+    }
+
+    /// Updates the exponential moving average scroll velocity (`px/ms`) with a verified vertical delta.
+    pub fn record_sample(&mut self, dy: f32, now_ms: u64) {
+        if let Some(prev_ms) = self.last_valid_ms {
+            let dt = now_ms.saturating_sub(prev_ms).clamp(4, 50) as f32;
+            let inst_vel = (dy / dt).clamp(-8.0, 8.0);
+            if self.ema_vel_px_per_ms.abs() < 1e-4 {
+                self.ema_vel_px_per_ms = inst_vel;
+            } else {
+                self.ema_vel_px_per_ms = 0.70 * self.ema_vel_px_per_ms + 0.30 * inst_vel;
+            }
+        } else {
+            self.ema_vel_px_per_ms = (dy / 16.0).clamp(-8.0, 8.0);
+        }
+        self.last_valid_ms = Some(now_ms);
+        self.last_step_ms = Some(now_ms);
+        self.dead_reckon_frames = 0;
+    }
+
+    /// Suppresses tiny opposite-direction parabolic sub-pixel bounces during steady scrolling.
+    pub fn filter_reverse_bounce(&self, delta: f32, active_scroll: bool) -> f32 {
+        if active_scroll
+            && self.ema_vel_px_per_ms.abs() >= 0.05
+            && delta * self.ema_vel_px_per_ms < 0.0
+            && delta.abs() < 0.75
+        {
+            0.0
+        } else {
+            delta
+        }
+    }
+
+    /// Emits a bounded, decayed velocity prediction ONLY when the caller verified
+    /// `desktop_updated && dirty_viewport_frac > 0.05` (Regression Guard #3).
+    /// Uses per-frame `dt` (`now_ms - last_step_ms`) rather than cumulative time since the
+    /// last valid sample so dead-reckoning decays monotonically instead of accelerating.
+    pub fn predict_blank_gutter_step(
+        &mut self,
+        now_ms: u64,
+        frame_visibly_changed: bool,
+    ) -> Option<f32> {
+        if !frame_visibly_changed {
+            self.dead_reckon_frames = 0;
+            return None;
+        }
+        let last_ms = self.last_valid_ms?;
+        if now_ms.saturating_sub(last_ms) > 120 || self.dead_reckon_frames >= 6 {
+            return None;
+        }
+        let step_ref = self.last_step_ms.unwrap_or(last_ms);
+        let dt = now_ms.saturating_sub(step_ref).clamp(4, 33) as f32;
+        self.last_step_ms = Some(now_ms);
+        self.dead_reckon_frames += 1;
+        self.had_low_conf_or_dead_reckon = true;
+        let decay = 0.85_f32.powi(self.dead_reckon_frames as i32);
+        let step = self.ema_vel_px_per_ms * dt * decay;
+        (step.abs() >= 0.25).then_some(step)
+    }
+
+    /// Records a low-confidence optical-flow sample so post-scroll settle triggers a full re-snap.
+    pub fn note_low_confidence(&mut self) {
+        self.had_low_conf_or_dead_reckon = true;
+    }
+
+    /// Reads and clears whether any low-confidence or dead-reckoned step occurred since the last check.
+    pub fn take_uncertainty_flag(&mut self) -> bool {
+        let f = self.had_low_conf_or_dead_reckon;
+        self.had_low_conf_or_dead_reckon = false;
+        f
+    }
+}
+
 /// Vendor-agnostic D3D11 (`cs_5_0`) 1px full-vertical multi-strip row-signature correlation engine
-/// with keyframe-anchored long-scroll re-anchoring and GPU perimeter color sampling.
+/// with on-demand horizontal column-signature correlation, keyframe-anchored long-scroll
+/// re-anchoring (preserving fractional remainder), and dual-ring GPU perimeter color sampling.
 pub struct GpuFlowEngine {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
 
     cs_build_sigs: ID3D11ComputeShader,
     cs_correlate: ID3D11ComputeShader,
+    cs_build_col_sigs: ID3D11ComputeShader,
+    cs_correlate_cols: ID3D11ComputeShader,
     cs_colors: ID3D11ComputeShader,
 
     cbuffer: ID3D11Buffer,
@@ -95,6 +199,7 @@ pub struct GpuFlowEngine {
     full_h: u32,
     num_strips: u32,
     max_dy: i32,
+    max_dx: i32,
     y_margin_top: u32,
     y_margin_bot: u32,
 
@@ -111,6 +216,21 @@ pub struct GpuFlowEngine {
     has_keyframe: bool,
     accum_from_keyframe: f32,
     kf_miss_streak: u32,
+    vel_est: VelocityEstimator,
+    epoch_start: Instant,
+
+    /// On-demand horizontal column signatures (`[num_strips * full_w]` `float4`). Zero GPU dispatches
+    /// when horizontal scrolling is not active.
+    col_sig_buf: [ID3D11Buffer; 2],
+    col_sig_srv: [ID3D11ShaderResourceView; 2],
+    col_sig_uav: [ID3D11UnorderedAccessView; 2],
+    col_kf_sig_buf: ID3D11Buffer,
+    col_kf_sig_srv: ID3D11ShaderResourceView,
+    curr_col_idx: usize,
+    has_col_prev: bool,
+    has_col_keyframe: bool,
+    accum_x_from_keyframe: f32,
+    col_miss_streak: u32,
 
     flow_buf: ID3D11Buffer,
     flow_uav: ID3D11UnorderedAccessView,
@@ -124,6 +244,7 @@ pub struct GpuFlowEngine {
 }
 
 impl GpuFlowEngine {
+    /// Compiles the `cs_5_0` HLSL optical-flow/color shaders and allocates structured GPU buffers for `(full_w, full_h)`.
     pub fn new(
         device: ID3D11Device,
         context: ID3D11DeviceContext,
@@ -133,12 +254,16 @@ impl GpuFlowEngine {
     ) -> Result<Self, CaptureError> {
         let cs_build_sigs = compile_cs(&device, "CS_BuildRowSignatures\0")?;
         let cs_correlate = compile_cs(&device, "CS_CorrelateStrips\0")?;
+        let cs_build_col_sigs = compile_cs(&device, "CS_BuildColSignatures\0")?;
+        let cs_correlate_cols = compile_cs(&device, "CS_CorrelateColStrips\0")?;
         let cs_colors = compile_cs(&device, "CS_SampleBoxColors\0")?;
 
         let num_strips = NUM_STRIPS;
         let max_dy = dynamic_max_dy(full_h);
+        let max_dx = dynamic_max_dx(full_w);
         let (y_margin_top, y_margin_bot) = dynamic_vertical_margins(full_h);
         let sig_elems = (num_strips as usize) * (full_h.max(1) as usize);
+        let col_sig_elems = (num_strips as usize) * (full_w.max(1) as usize);
 
         let cbuffer = create_cbuffer(&device)?;
 
@@ -156,6 +281,10 @@ impl GpuFlowEngine {
         let (sb1, ss1, su1) = create_sig_buffer(&device, sig_elems)?;
         let (kfb, kfs, _kfu) = create_sig_buffer(&device, sig_elems)?;
 
+        let (cb0, cs0, cu0) = create_sig_buffer(&device, col_sig_elems)?;
+        let (cb1, cs1, cu1) = create_sig_buffer(&device, col_sig_elems)?;
+        let (ckfb, ckfs, _ckfu) = create_sig_buffer(&device, col_sig_elems)?;
+
         let (flow_buf, flow_uav, flow_staging) =
             create_structured_rw_and_staging::<StripFlowSample>(&device, num_strips as usize)?;
 
@@ -169,12 +298,15 @@ impl GpuFlowEngine {
             context,
             cs_build_sigs,
             cs_correlate,
+            cs_build_col_sigs,
+            cs_correlate_cols,
             cs_colors,
             cbuffer,
             full_w,
             full_h,
             num_strips,
             max_dy,
+            max_dx,
             y_margin_top,
             y_margin_bot,
             frame_srv,
@@ -188,6 +320,18 @@ impl GpuFlowEngine {
             has_keyframe: false,
             accum_from_keyframe: 0.0,
             kf_miss_streak: 0,
+            vel_est: VelocityEstimator::default(),
+            epoch_start: Instant::now(),
+            col_sig_buf: [cb0, cb1],
+            col_sig_srv: [cs0, cs1],
+            col_sig_uav: [cu0, cu1],
+            col_kf_sig_buf: ckfb,
+            col_kf_sig_srv: ckfs,
+            curr_col_idx: 0,
+            has_col_prev: false,
+            has_col_keyframe: false,
+            accum_x_from_keyframe: 0.0,
+            col_miss_streak: 0,
             flow_buf,
             flow_uav,
             flow_staging,
@@ -199,6 +343,7 @@ impl GpuFlowEngine {
         })
     }
 
+    /// Rebuilds shader views and strip buffers after a monitor resize or DXGI duplicator recreation.
     pub fn rebind_frame_texture(
         &mut self,
         frame_texture: &ID3D11Texture2D,
@@ -223,6 +368,8 @@ impl GpuFlowEngine {
         let b = bot_px.min(max_sum.saturating_sub(t));
         self.y_margin_top = t;
         self.y_margin_bot = b;
+        let usable_h = self.full_h.saturating_sub(t + b).max(64);
+        self.max_dy = dynamic_max_dy(usable_h);
     }
 
     /// Re-anchors the keyframe reference to the latest captured signature (e.g. after a fresh OCR scan).
@@ -237,16 +384,25 @@ impl GpuFlowEngine {
             self.accum_from_keyframe = 0.0;
             self.kf_miss_streak = 0;
         }
+        self.has_col_prev = false;
+        self.has_col_keyframe = false;
+        self.accum_x_from_keyframe = 0.0;
+        self.col_miss_streak = 0;
+        self.vel_est.reset();
     }
 
-    /// Updates the internal row signature reference without running correlation, so the next
-    /// scroll comparison always diffs against the immediately preceding desktop frame.
+    /// Returns and clears whether optical flow fell back to low-confidence or dead-reckoning prediction.
+    pub fn take_low_conf_or_dead_reckon_flag(&mut self) -> bool {
+        self.vel_est.take_uncertainty_flag()
+    }
+
+    /// Rebuilds the row signature from the current GPU frame and copies it into the keyframe reference
+    /// without emitting a motion delta.
     pub fn sync_reference_frame(&mut self) -> Result<(), CaptureError> {
         let next_idx = 1 - self.curr_sig_idx;
         self.dispatch_build_signatures(next_idx)?;
         self.curr_sig_idx = next_idx;
         self.has_prev_frame = true;
-        // Keep keyframe fresh when idle/syncing without active tracked blocks.
         // SAFETY: Identical GPU structured buffers.
         unsafe {
             self.context
@@ -255,21 +411,29 @@ impl GpuFlowEngine {
         self.has_keyframe = true;
         self.accum_from_keyframe = 0.0;
         self.kf_miss_streak = 0;
+        self.has_col_prev = false;
+        self.has_col_keyframe = false;
+        self.accum_x_from_keyframe = 0.0;
+        self.col_miss_streak = 0;
+        self.vel_est.reset();
         Ok(())
     }
 
     /// Computes exact 1px-resolution vertical scroll motion on GPU in < 0.2 ms with
     /// keyframe-anchored zero-drift accumulation and automatic long-scroll re-anchoring.
     pub fn compute_motion(&mut self) -> Result<MotionVector, CaptureError> {
-        self.compute_motion_with_active_scroll(false)
+        self.compute_motion_with_active_scroll(false, false)
     }
 
-    /// During active scroll, emit continuous subpixel keyframe deltas. At rest, retain integer
-    /// hysteresis so cursor shimmer and capture noise cannot move the overlay.
+    /// During active scroll, emit continuous subpixel keyframe deltas with reverse-bounce
+    /// suppression and fractional-remainder-preserving re-anchoring. Bounded dead-reckoning is
+    /// ONLY enabled when `frame_visibly_changed` (`desktop_updated && dirty_viewport_frac > 0.05`).
     pub fn compute_motion_with_active_scroll(
         &mut self,
         active_scroll: bool,
+        frame_visibly_changed: bool,
     ) -> Result<MotionVector, CaptureError> {
+        let now_ms = self.epoch_start.elapsed().as_millis() as u64;
         let next_idx = 1 - self.curr_sig_idx;
         self.dispatch_build_signatures(next_idx)?;
 
@@ -286,12 +450,6 @@ impl GpuFlowEngine {
             return Ok(MotionVector::ZERO);
         }
 
-        // Focused predicted-window keyframe correlation first (`center = accum_from_keyframe`,
-        // `radius = min(144, max_dy)`): ~3x faster on GPU and eliminates false matches on
-        // repeating lines far away. If a large single-frame jump (> 48 px) is reported, cross-check
-        // against incremental `prev -> curr` so repeating cards/rows can never cause backward
-        // harmonic snap-backs; if keyframe lock is lost, fall back cleanly to incremental flow
-        // and re-anchor keyframe to current frame.
         let mut final_mv = MotionVector::ZERO;
         let mut used_keyframe = false;
 
@@ -308,8 +466,6 @@ impl GpuFlowEngine {
             if kf_mv.source == MotionSource::GpuOpticalFlow && kf_mv.confidence >= 0.45 {
                 let exact_delta = kf_mv.dy - self.accum_from_keyframe;
                 if exact_delta.abs() > 48.0 {
-                    // Sanity-check large single-frame keyframe jumps against incremental `prev -> curr`
-                    // to reject repeating-card / periodic-list harmonic snap-backs.
                     let inc_samples = self.dispatch_correlate(
                         &self.sig_srv[self.curr_sig_idx],
                         &self.sig_srv[next_idx],
@@ -337,8 +493,6 @@ impl GpuFlowEngine {
                             };
                         }
                     } else {
-                        // Keyframe disagreed with incremental frame-to-frame motion (harmonic jump
-                        // or page jump): trust integer-snapped incremental motion and re-anchor.
                         used_keyframe = true;
                         if inc_mv.source != MotionSource::None
                             && inc_mv.dy.abs() >= if active_scroll { 0.01 } else { 0.5 }
@@ -357,34 +511,35 @@ impl GpuFlowEngine {
                                     .CopyResource(&self.kf_sig_buf, &self.sig_buf[next_idx]);
                             }
                             self.accum_from_keyframe = 0.0;
+                        } else {
+                            self.vel_est.note_low_confidence();
                         }
                     }
                 } else {
                     used_keyframe = true;
-                    // Hysteresis-quantized integer pixel emission: ignores ±0.45px parabolic
-                    // sub-pixel estimation noise (eliminating 1px text shimmer/tremble at
-                    // 120-240 Hz) while tracking every genuine >= 1px scroll step with 0.00px
-                    // cumulative drift against the keyframe anchor!
                     if let Some((emit_dy, next_accum)) = keyframe_step_for_activity(
                         kf_mv.dy,
                         self.accum_from_keyframe,
                         active_scroll,
                     ) {
-                        self.accum_from_keyframe = next_accum;
-                        final_mv = MotionVector {
-                            dx: 0.0,
-                            dy: emit_dy,
-                            confidence: kf_mv.confidence,
-                            source: MotionSource::GpuOpticalFlow,
-                        };
+                        let filtered = self.vel_est.filter_reverse_bounce(emit_dy, active_scroll);
+                        if filtered.abs() >= if active_scroll { 0.01 } else { 1.0 } {
+                            self.accum_from_keyframe = next_accum;
+                            final_mv = MotionVector {
+                                dx: 0.0,
+                                dy: filtered,
+                                confidence: kf_mv.confidence,
+                                source: MotionSource::GpuOpticalFlow,
+                            };
+                        }
                     }
                 }
+            } else if active_scroll {
+                self.vel_est.note_low_confidence();
             }
         }
 
         if !used_keyframe {
-            // Fallback for giant single-frame jumps (> max_dy from keyframe), blank manga panel
-            // gaps, or sudden tab switch.
             let inc_samples = self.dispatch_correlate(
                 &self.sig_srv[self.curr_sig_idx],
                 &self.sig_srv[next_idx],
@@ -398,6 +553,7 @@ impl GpuFlowEngine {
                 if !active_scroll {
                     final_mv.dy = final_mv.dy.round();
                 }
+                self.vel_est.record_sample(final_mv.dy, now_ms);
                 // SAFETY: Re-anchor keyframe to current frame after large jump / recovered lock.
                 unsafe {
                     self.context
@@ -408,14 +564,25 @@ impl GpuFlowEngine {
                 self.curr_sig_idx = next_idx;
                 return Ok(final_mv);
             }
-            // Keyframe AND incremental both missed (common on 200 Hz steady scroll where single
-            // 5ms frames shift only 1px across sparse white webtoon gaps): hold `curr_sig_idx`
-            // anchored for up to 7 frames so 1px micro-steps accumulate into a clean >= 4px delta
-            // instead of advancing `prev` and dropping motion permanently!
             self.kf_miss_streak = self.kf_miss_streak.saturating_add(1);
+            if active_scroll
+                && let Some(pred_dy) = self
+                    .vel_est
+                    .predict_blank_gutter_step(now_ms, frame_visibly_changed)
+            {
+                // Advance `accum_from_keyframe` by the dead-reckoned step so the next textured
+                // keyframe re-lock computes only the residual delta (no double-shift), and keep
+                // `curr_sig_idx` anchored on the last textured frame instead of a blank gutter.
+                self.accum_from_keyframe += pred_dy;
+                return Ok(MotionVector {
+                    dx: 0.0,
+                    dy: pred_dy,
+                    confidence: 0.35,
+                    source: MotionSource::GpuOpticalFlow,
+                });
+            }
             if self.kf_miss_streak >= 8 {
-                // SAFETY: After sustained blank/unmatched frames, re-anchor keyframe so tracking
-                // recovers immediately once the next textured panel enters view.
+                // SAFETY: After sustained blank/unmatched frames, re-anchor keyframe.
                 unsafe {
                     self.context
                         .CopyResource(&self.kf_sig_buf, &self.sig_buf[next_idx]);
@@ -427,22 +594,205 @@ impl GpuFlowEngine {
             return Ok(MotionVector::ZERO);
         }
 
+        if final_mv.source == MotionSource::GpuOpticalFlow && final_mv.dy.abs() >= 0.5 {
+            self.vel_est.record_sample(final_mv.dy, now_ms);
+            if final_mv.dy.abs() >= 2.0 {
+                // Vertical scroll moved onto new content; invalidate stale horizontal column refs.
+                self.has_col_prev = false;
+                self.has_col_keyframe = false;
+                self.accum_x_from_keyframe = 0.0;
+                self.col_miss_streak = 0;
+            }
+        }
         self.kf_miss_streak = 0;
 
-        // Continuous Long-Scroll Re-Anchoring at 60% of dynamic `max_dy` (~239 px @ 1080p) so
-        // steady multi-screen scrolling always preserves >= 75% vertical overlap on sparse pages.
+        // Continuous Long-Scroll Re-Anchoring preserving fractional remainder (`0.00 px` drift).
         let reanchor_limit = (self.max_dy as f32) * 0.60;
         if self.has_keyframe && self.accum_from_keyframe.abs() >= reanchor_limit {
+            let residual_frac = self.accum_from_keyframe - self.accum_from_keyframe.round();
             // SAFETY: Re-anchor keyframe cleanly for unbounded multi-screen scrolling.
             unsafe {
                 self.context
                     .CopyResource(&self.kf_sig_buf, &self.sig_buf[next_idx]);
             }
-            self.accum_from_keyframe = 0.0;
+            self.accum_from_keyframe = residual_frac;
         }
 
         self.curr_sig_idx = next_idx;
         Ok(final_mv)
+    }
+
+    /// On-demand horizontal (`X` axis) column-signature correlation for horizontal manga readers.
+    /// Zero GPU cost when not invoked during idle or vertical-only scrolling.
+    pub fn compute_horizontal_motion_with_active_scroll(
+        &mut self,
+        active_scroll: bool,
+    ) -> Result<MotionVector, CaptureError> {
+        let next_idx = 1 - self.curr_col_idx;
+        self.dispatch_build_col_signatures(next_idx)?;
+
+        if !self.has_col_prev {
+            self.curr_col_idx = next_idx;
+            self.has_col_prev = true;
+            // SAFETY: Copy initial column signature as horizontal keyframe anchor.
+            unsafe {
+                self.context
+                    .CopyResource(&self.col_kf_sig_buf, &self.col_sig_buf[next_idx]);
+            }
+            self.has_col_keyframe = true;
+            self.accum_x_from_keyframe = 0.0;
+            return Ok(MotionVector::ZERO);
+        }
+
+        let mut final_dx = 0.0f32;
+        let mut final_conf = 0.0f32;
+        let mut matched = false;
+
+        if self.has_col_keyframe {
+            let pred_center = self.accum_x_from_keyframe.round() as i32;
+            let focused_radius = self.max_dx.min(144);
+            let kf_samples = self.dispatch_correlate_cols(
+                &self.col_kf_sig_srv,
+                &self.col_sig_srv[next_idx],
+                pred_center,
+                focused_radius,
+            )?;
+            let kf_mv = aggregate_strip_motion_keyframe(&kf_samples, self.accum_x_from_keyframe);
+            if kf_mv.source == MotionSource::GpuOpticalFlow && kf_mv.confidence >= 0.45 {
+                matched = true;
+                if let Some((emit_dx, next_accum)) = keyframe_step_for_activity(
+                    kf_mv.dy,
+                    self.accum_x_from_keyframe,
+                    active_scroll,
+                ) {
+                    self.accum_x_from_keyframe = next_accum;
+                    final_dx = emit_dx;
+                    final_conf = kf_mv.confidence;
+                }
+            }
+        }
+
+        if !matched {
+            let inc_samples = self.dispatch_correlate_cols(
+                &self.col_sig_srv[self.curr_col_idx],
+                &self.col_sig_srv[next_idx],
+                0,
+                self.max_dx,
+            )?;
+            let inc_mv = aggregate_strip_motion(&inc_samples);
+            if inc_mv.source != MotionSource::None
+                && inc_mv.dy.abs() >= if active_scroll { 0.01 } else { 0.5 }
+            {
+                final_dx = if active_scroll {
+                    inc_mv.dy
+                } else {
+                    inc_mv.dy.round()
+                };
+                final_conf = inc_mv.confidence;
+                // SAFETY: Re-anchor horizontal keyframe.
+                unsafe {
+                    self.context
+                        .CopyResource(&self.col_kf_sig_buf, &self.col_sig_buf[next_idx]);
+                }
+                self.accum_x_from_keyframe = 0.0;
+                self.col_miss_streak = 0;
+                self.curr_col_idx = next_idx;
+                return Ok(MotionVector {
+                    dx: final_dx,
+                    dy: 0.0,
+                    confidence: final_conf,
+                    source: MotionSource::GpuOpticalFlow,
+                });
+            }
+            self.col_miss_streak = self.col_miss_streak.saturating_add(1);
+            if self.col_miss_streak >= 8 {
+                unsafe {
+                    self.context
+                        .CopyResource(&self.col_kf_sig_buf, &self.col_sig_buf[next_idx]);
+                }
+                self.accum_x_from_keyframe = 0.0;
+                self.col_miss_streak = 0;
+                self.curr_col_idx = next_idx;
+            }
+            return Ok(MotionVector::ZERO);
+        }
+
+        self.col_miss_streak = 0;
+        let reanchor_limit = (self.max_dx as f32) * 0.60;
+        if self.has_col_keyframe && self.accum_x_from_keyframe.abs() >= reanchor_limit {
+            let residual_frac = self.accum_x_from_keyframe - self.accum_x_from_keyframe.round();
+            unsafe {
+                self.context
+                    .CopyResource(&self.col_kf_sig_buf, &self.col_sig_buf[next_idx]);
+            }
+            self.accum_x_from_keyframe = residual_frac;
+        }
+        self.curr_col_idx = next_idx;
+        if final_dx.abs() >= if active_scroll { 0.01 } else { 1.0 } {
+            Ok(MotionVector {
+                dx: final_dx,
+                dy: 0.0,
+                confidence: final_conf,
+                source: MotionSource::GpuOpticalFlow,
+            })
+        } else {
+            Ok(MotionVector::ZERO)
+        }
+    }
+
+    fn dispatch_build_col_signatures(&self, out_idx: usize) -> Result<(), CaptureError> {
+        self.upload_cbuffer(0, 0, 0)?;
+        // SAFETY: Valid SRV/UAV bindings for CS_BuildColSignatures.
+        unsafe {
+            let cbs = [Some(self.cbuffer.clone())];
+            self.context.CSSetConstantBuffers(0, Some(&cbs));
+            self.context.CSSetShader(&self.cs_build_col_sigs, None);
+            let srvs = [Some(self.frame_srv.clone())];
+            let uavs = [Some(self.col_sig_uav[out_idx].clone())];
+            self.context.CSSetShaderResources(0, Some(&srvs));
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            self.context
+                .Dispatch(self.full_w.div_ceil(64), self.num_strips, 1);
+            let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+            let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            self.context.CSSetShaderResources(0, Some(&null_srv));
+        }
+        Ok(())
+    }
+
+    fn dispatch_correlate_cols(
+        &self,
+        ref_srv: &ID3D11ShaderResourceView,
+        curr_srv: &ID3D11ShaderResourceView,
+        center_dx: i32,
+        radius_dx: i32,
+    ) -> Result<Vec<StripFlowSample>, CaptureError> {
+        self.upload_cbuffer(center_dx, radius_dx, 0)?;
+        // SAFETY: Valid SRV/UAV bindings and staging readback for `num_strips` samples.
+        unsafe {
+            let cbs = [Some(self.cbuffer.clone())];
+            self.context.CSSetConstantBuffers(0, Some(&cbs));
+            self.context.CSSetShader(&self.cs_correlate_cols, None);
+            let srvs = [None, Some(ref_srv.clone()), Some(curr_srv.clone())];
+            let uavs = [None, Some(self.flow_uav.clone())];
+            self.context.CSSetShaderResources(0, Some(&srvs));
+            self.context
+                .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+            self.context.Dispatch(self.num_strips, 1, 1);
+
+            let null_uavs: [Option<ID3D11UnorderedAccessView>; 2] = [None, None];
+            let null_srvs: [Option<ID3D11ShaderResourceView>; 3] = [None, None, None];
+            self.context
+                .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
+            self.context.CSSetShaderResources(0, Some(&null_srvs));
+
+            self.context
+                .CopyResource(&self.flow_staging, &self.flow_buf);
+        }
+        self.read_flow_samples(self.num_strips as usize)
     }
 
     fn dispatch_build_signatures(&self, out_idx: usize) -> Result<(), CaptureError> {
@@ -568,7 +918,13 @@ impl GpuFlowEngine {
             let raw = std::slice::from_raw_parts(out_map.pData as *const ColorBoxOutput, count);
             let mut results = Vec::with_capacity(count);
             for item in raw {
-                let bg = RgbaColor::new(item.bg_rgba[0], item.bg_rgba[1], item.bg_rgba[2], 1.0);
+                // Shader alpha carries flat-background confidence for safe opaque inpainting.
+                let bg = RgbaColor::new(
+                    item.bg_rgba[0],
+                    item.bg_rgba[1],
+                    item.bg_rgba[2],
+                    item.bg_rgba[3],
+                );
                 let fg = RgbaColor::new(item.fg_rgba[0], item.fg_rgba[1], item.fg_rgba[2], 1.0);
                 results.push((bg, fg));
             }
@@ -909,6 +1265,100 @@ pub fn correlate_strip_signatures_cpu(
             zero_sad,
             variance,
             valid_rows: (y_end - y_start) as f32,
+            pad0: 0.0,
+            pad1: 0.0,
+        });
+    }
+    out
+}
+
+/// Pure CPU reference implementation of the 1px horizontal column-signature correlation
+/// (90-degree twin of `correlate_strip_signatures_cpu`) for deterministic Workstream 6 tests.
+#[cfg(test)]
+pub fn correlate_col_signatures_cpu(
+    ref_sig: &[[f32; 4]],
+    curr_sig: &[[f32; 4]],
+    full_width: usize,
+    num_strips: usize,
+    center_dx: i32,
+    radius_dx: i32,
+) -> Vec<StripFlowSample> {
+    let margin_x = ((full_width as f32) * 0.04).round() as usize;
+    let x_start = margin_x.min(full_width.saturating_sub(32));
+    let x_end = full_width
+        .saturating_sub(margin_x)
+        .max(x_start + 32)
+        .min(full_width);
+    let mut out = Vec::with_capacity(num_strips);
+
+    let eval_sad = |base: usize, dx: i32| -> f32 {
+        let mut sad = 0.0f32;
+        let mut count = 0.0f32;
+        for x in x_start..x_end {
+            let cx = (x as i32) + dx;
+            if cx >= x_start as i32 && cx < x_end as i32 {
+                let r = ref_sig[base + x];
+                let c = curr_sig[base + (cx as usize)];
+                sad += ((r[0] - c[0]).abs()
+                    + (r[1] - c[1]).abs()
+                    + (r[2] - c[2]).abs()
+                    + (r[3] - c[3]).abs())
+                    * 0.25;
+                count += 1.0;
+            }
+        }
+        if count < 24.0 { 999.0 } else { sad / count }
+    };
+
+    for strip in 0..num_strips {
+        let base = strip * full_width;
+        let mut best_sad = 999.0f32;
+        let mut best_dx = center_dx;
+        for dx in (center_dx - radius_dx)..=(center_dx + radius_dx) {
+            let s = eval_sad(base, dx);
+            if s < best_sad {
+                best_sad = s;
+                best_dx = dx;
+            }
+        }
+        let mut second_sad = 999.0f32;
+        for dx in (center_dx - radius_dx)..=(center_dx + radius_dx) {
+            if (dx - best_dx).abs() >= 6 {
+                let s = eval_sad(base, dx);
+                if s < second_sad {
+                    second_sad = s;
+                }
+            }
+        }
+        let mut refined_dx = best_dx as f32;
+        if best_dx > center_dx - radius_dx && best_dx < center_dx + radius_dx {
+            let sp = eval_sad(base, best_dx - 1);
+            let sn = eval_sad(base, best_dx + 1);
+            let denom = 2.0 * (sp - 2.0 * best_sad + sn);
+            if denom > 1e-5 {
+                refined_dx += ((sp - sn) / denom).clamp(-0.5, 0.5);
+            }
+        }
+        let mut sum = 0.0f32;
+        let mut sum_sq = 0.0f32;
+        let mut vc = 0.0f32;
+        for x in (x_start..x_end).step_by(2) {
+            let r = ref_sig[base + x];
+            let m = (r[0] + r[1] + r[2] + r[3]) * 0.25;
+            sum += m;
+            sum_sq += m * m;
+            vc += 1.0;
+        }
+        let mean = sum / vc.max(1.0);
+        let variance = (sum_sq / vc.max(1.0) - mean * mean).max(0.0);
+        let zero_sad = eval_sad(base, 0);
+        out.push(StripFlowSample {
+            dy: refined_dx,
+            sad: best_sad,
+            second_sad,
+            zero_sad,
+            variance,
+            valid_rows: (x_end - x_start) as f32,
             pad0: 0.0,
             pad1: 0.0,
         });
@@ -1659,5 +2109,62 @@ mod tests {
             keyframe_step_for_activity(accumulated + 0.4, accumulated, false),
             None
         );
+    }
+
+    #[test]
+    fn blank_gutter_dead_reckoning_respects_frame_change_guard_and_cap() {
+        let mut est = VelocityEstimator::default();
+        est.record_sample(-20.0, 100);
+        est.record_sample(-20.0, 120);
+        // Regression Guard #3: stationary/unchanged frame must never drift.
+        assert_eq!(est.predict_blank_gutter_step(140, false), None);
+        // Visibly changed blank gutter emits at most 6 decayed predictions with monotonically
+        // decaying per-frame steps (never accelerating with cumulative elapsed time).
+        let mut steps = Vec::new();
+        for i in 1..=10u64 {
+            if let Some(step) = est.predict_blank_gutter_step(120 + i * 16, true) {
+                steps.push(step.abs());
+            }
+        }
+        assert_eq!(steps.len(), 6);
+        for pair in steps.windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 1e-4,
+                "blank-gutter dead-reckoning must decay monotonically, got {steps:?}"
+            );
+        }
+        assert!(est.take_uncertainty_flag());
+    }
+
+    #[test]
+    fn horizontal_column_correlation_tracks_exact_dx_with_zero_drift() {
+        let width = 1280usize;
+        let num_strips = NUM_STRIPS as usize;
+        let max_dx = dynamic_max_dx(width as u32);
+        let make_cols = |shift_x: i32| -> Vec<[f32; 4]> {
+            let mut sig = vec![[0.95f32; 4]; num_strips * width];
+            for strip in 0..num_strips {
+                let base = strip * width;
+                for x in 0..width {
+                    let doc_x = (x as i32) - shift_x;
+                    let col_id = doc_x.div_euclid(24);
+                    let in_col = doc_x.rem_euclid(24);
+                    if (5..18).contains(&in_col) {
+                        let v0 = ((col_id.wrapping_mul(37) + strip as i32 * 13).rem_euclid(17)) as f32 / 24.0;
+                        let v1 = ((col_id.wrapping_mul(53) + in_col * 7).rem_euclid(19)) as f32 / 24.0;
+                        let v2 = ((col_id.wrapping_mul(71) + strip as i32 * 5).rem_euclid(23)) as f32 / 28.0;
+                        let v3 = ((col_id.wrapping_mul(29) + in_col * 11).rem_euclid(13)) as f32 / 22.0;
+                        sig[base + x] = [0.2 + v0, 0.25 + v1, 0.22 + v2, 0.28 + v3];
+                    }
+                }
+            }
+            sig
+        };
+        let s0 = make_cols(0);
+        let s1 = make_cols(-87);
+        let samples = correlate_col_signatures_cpu(&s0, &s1, width, num_strips, 0, max_dx);
+        let mv = aggregate_strip_motion(&samples);
+        assert_eq!(mv.source, MotionSource::GpuOpticalFlow);
+        assert!((mv.dy - (-87.0)).abs() <= 0.5, "got dx={}", mv.dy);
     }
 }

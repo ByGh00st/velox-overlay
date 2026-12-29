@@ -30,6 +30,7 @@ pub enum ModelFormat {
 }
 
 impl ModelFormat {
+    /// Returns the short UI/IPC identifier for this ONNX engine (`"firefox_int8"`, `"opus_int8"`, or `"opus_q4"`).
     pub fn engine_tag(self) -> &'static str {
         match self {
             Self::FirefoxBergamotInt8 => "firefox_int8",
@@ -411,10 +412,12 @@ pub enum OfflineRoute {
 }
 
 impl OfflineRoute {
+    /// Returns `true` when this route is served by either a 1-hop direct pack or a 2-hop English pivot.
     pub fn is_supported(&self) -> bool {
         !matches!(self, Self::Unsupported)
     }
 
+    /// Returns the ordered pair IDs required on disk (1 pair for `Direct`, 2 for `Pivot`, empty for `Unsupported`).
     pub fn required_pairs(&self) -> Vec<&str> {
         match self {
             Self::Direct { pair } => vec![pair.as_str()],
@@ -704,6 +707,7 @@ fn dir_disk_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Returns `true` when all required files for `pair_id` are already installed under `models_root`.
 pub fn is_firefox_pair_installed(models_root: &Path, pair_id: &str) -> bool {
     let Some(spec) = find_firefox_pair(pair_id) else {
         return false;
@@ -754,6 +758,7 @@ pub fn list_firefox_pair_statuses(model_dir: &Path) -> Vec<OfflinePairInfo> {
 }
 
 impl ModelPaths {
+    /// Builds expected file paths for a Mozilla Firefox / Bergamot Student INT8 pack inside `dir`.
     pub fn firefox_from_dir(dir: &Path) -> Self {
         Self {
             format: ModelFormat::FirefoxBergamotInt8,
@@ -767,6 +772,7 @@ impl ModelPaths {
         }
     }
 
+    /// Builds expected file paths for a Xenova/Helsinki-NLP Opus-MT INT8 pack inside `dir`.
     pub fn opus_int8_from_dir(dir: &Path) -> Self {
         Self {
             format: ModelFormat::OpusMtInt8,
@@ -780,6 +786,7 @@ impl ModelPaths {
         }
     }
 
+    /// Builds expected file paths for the legacy `opus-mt-tc-big-en-tr` INT8+Q4 directory layout.
     pub fn legacy_from_dir(dir: &Path) -> Self {
         Self {
             format: ModelFormat::LegacyOpusMtQ4,
@@ -816,6 +823,7 @@ impl ModelPaths {
         }
     }
 
+    /// Returns `true` when every required model, tokenizer, and config file for this format exists on disk.
     pub fn all_present(&self) -> bool {
         let base = self.encoder.parent().unwrap_or(Path::new("."));
         match self.format {
@@ -1048,6 +1056,8 @@ pub(crate) type ProgressContext<'a> = (
     usize,
 );
 
+/// Streams `url` into a temporary `.part` file with optional live progress reporting, verifies
+/// minimum size and pinned SHA-256 (or Hugging Face LFS ETag), and atomically renames into `dest`.
 pub(crate) fn download_verified_atomic_with_progress(
     url: &str,
     dest: &Path,

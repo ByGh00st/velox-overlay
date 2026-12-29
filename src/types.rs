@@ -10,6 +10,7 @@ pub struct RectF {
 }
 
 impl RectF {
+    /// Creates a new rectangle from top-left origin `(x, y)` and dimensions `(width, height)`.
     #[inline]
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
@@ -20,16 +21,19 @@ impl RectF {
         }
     }
 
+    /// Returns the right edge X coordinate (`x + width`).
     #[inline]
     pub fn right(self) -> f32 {
         self.x + self.width
     }
 
+    /// Returns the bottom edge Y coordinate (`y + height`).
     #[inline]
     pub fn bottom(self) -> f32 {
         self.y + self.height
     }
 
+    /// Returns the non-negative area (`width * height`), or `0.0` for degenerate rects.
     #[inline]
     pub fn area(self) -> f32 {
         if self.width <= 0.0 || self.height <= 0.0 {
@@ -39,6 +43,7 @@ impl RectF {
         }
     }
 
+    /// Returns `true` when all coordinates are finite and both dimensions exceed `1.0` px.
     #[inline]
     pub fn is_valid(self) -> bool {
         self.x.is_finite()
@@ -49,6 +54,7 @@ impl RectF {
             && self.height > 1.0
     }
 
+    /// Returns a copy shifted by `(dx, dy)` pixels (no-op if either delta is non-finite).
     #[inline]
     pub fn translated(self, dx: f32, dy: f32) -> Self {
         if !dx.is_finite() || !dy.is_finite() {
@@ -62,6 +68,7 @@ impl RectF {
         }
     }
 
+    /// Expands the rectangle symmetrically outward by `pad_x` horizontally and `pad_y` vertically.
     #[inline]
     pub fn expanded(self, pad_x: f32, pad_y: f32) -> Self {
         Self {
@@ -72,6 +79,7 @@ impl RectF {
         }
     }
 
+    /// Clamps the rectangle inside `[0..max_w, 0..max_h]`, returning `None` if clipped away.
     #[inline]
     pub fn clamp_to_bounds(self, max_w: f32, max_h: f32) -> Option<Self> {
         let left = self.x.clamp(0.0, max_w);
@@ -87,6 +95,7 @@ impl RectF {
         }
     }
 
+    /// Returns the smallest bounding rectangle enclosing both `self` and `other`.
     #[inline]
     pub fn union(self, other: Self) -> Self {
         let left = self.x.min(other.x);
@@ -96,6 +105,7 @@ impl RectF {
         Self::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
     }
 
+    /// Returns the overlapping region between `self` and `other`, or `None` if disjoint.
     #[inline]
     pub fn intersection(self, other: Self) -> Option<Self> {
         let left = self.x.max(other.x);
@@ -111,6 +121,7 @@ impl RectF {
         }
     }
 
+    /// Computes Intersection-over-Union (`[0.0, 1.0]`) between two rectangles.
     #[inline]
     pub fn iou(self, other: Self) -> f32 {
         let inter = self.intersection(other).map_or(0.0, Self::area);
@@ -132,15 +143,17 @@ pub struct RgbaColor {
 }
 
 impl RgbaColor {
-    pub const DARK_BG: Self = Self::new(0.09, 0.10, 0.12, 0.95);
+    pub const DARK_BG: Self = Self::new(0.09, 0.10, 0.12, 1.0);
     pub const LIGHT_TEXT: Self = Self::new(0.9529, 0.9569, 0.9647, 1.0); // #F3F4F6
     pub const DARK_TEXT: Self = Self::new(0.0667, 0.0667, 0.0667, 1.0); // #111111
 
+    /// Creates a normalized sRGB color with components in `[0.0, 1.0]`.
     #[inline]
     pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self { r, g, b, a }
     }
 
+    /// Converts an 8-bit DXGI/Direct2D BGRA pixel into a normalized [`RgbaColor`].
     #[inline]
     pub fn from_bgra_u8(b: u8, g: u8, r: u8, a: u8) -> Self {
         Self {
@@ -174,29 +187,12 @@ impl RgbaColor {
         (hi + 0.05) / (lo + 0.05)
     }
 
-    /// Ensures the foreground color achieves at least WCAG AA (4.5:1) contrast against `bg`,
-    /// while snapping low-chroma or ClearType-tinted near-neutral ink cleanly to `#111111` (light
-    /// background) or `#F3F4F6` (dark background) and preserving genuine saturated links/headings.
+    /// Keeps sampled ink only when it reaches WCAG AAA against the replacement mask.
     #[inline]
     pub fn ensure_contrast(fg: Self, bg: Self) -> Self {
-        let cmax = fg.r.max(fg.g).max(fg.b);
-        let cmin = fg.r.min(fg.g).min(fg.b);
-        let chroma = cmax - cmin;
-        let bg_is_light = bg.luminance() > 0.36;
-
-        // Snap low-chroma / ClearType-fringed near-neutral ink directly to crisp neutral ink.
-        let candidate = if chroma < 0.18 {
-            if bg_is_light {
-                Self::DARK_TEXT
-            } else {
-                Self::LIGHT_TEXT
-            }
-        } else {
-            Self::new(fg.r, fg.g, fg.b, 1.0)
-        };
-
-        if candidate.contrast_ratio(bg) >= 4.5 {
-            return candidate;
+        let sampled = Self::new(fg.r, fg.g, fg.b, 1.0);
+        if sampled.contrast_ratio(bg) >= 7.0 {
+            return sampled;
         }
         let light_ratio = Self::LIGHT_TEXT.contrast_ratio(bg);
         let dark_ratio = Self::DARK_TEXT.contrast_ratio(bg);
@@ -211,6 +207,22 @@ impl RgbaColor {
 impl Default for RgbaColor {
     fn default() -> Self {
         Self::DARK_BG
+    }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::RgbaColor;
+
+    #[test]
+    fn normalizes_low_contrast_sampled_ink_to_wcag_aaa() {
+        let github_bg = RgbaColor::new(13.0 / 255.0, 17.0 / 255.0, 23.0 / 255.0, 1.0);
+        let muted = RgbaColor::new(139.0 / 255.0, 148.0 / 255.0, 158.0 / 255.0, 1.0);
+        let blue = RgbaColor::new(68.0 / 255.0, 147.0 / 255.0, 248.0 / 255.0, 1.0);
+        for ink in [muted, blue] {
+            let preserved = RgbaColor::ensure_contrast(ink, github_bg);
+            assert!(preserved.contrast_ratio(github_bg) >= 7.0);
+        }
     }
 }
 
@@ -238,6 +250,7 @@ impl MotionVector {
         source: MotionSource::None,
     };
 
+    /// Returns the Manhattan (`|dx| + |dy|`) displacement magnitude in physical pixels.
     #[inline]
     pub fn magnitude_l1(self) -> f32 {
         self.dx.abs() + self.dy.abs()
@@ -264,11 +277,16 @@ pub struct TextBlock {
     pub rect: RectF,
     pub line_count: usize,
     pub avg_line_height: f32,
+    pub bubble_bounds: Option<RectF>,
+    /// Optional `(bg_color, fg_color)` sampled directly from the immutable clean CPU BGRA
+    /// capture frame during OCR block merging (avoids live GPU frame race / cloak echo).
+    pub sampled_colors: Option<(RgbaColor, RgbaColor)>,
 }
 
 #[derive(Debug, Clone)]
 pub struct TrackedBlock {
     pub id: u64,
+    pub scan_id: u64,
     pub rect: RectF,
     pub source_hash: u64,
     pub source_text: String,
@@ -276,6 +294,8 @@ pub struct TrackedBlock {
     pub bg_color: RgbaColor,
     pub fg_color: RgbaColor,
     pub avg_line_height: f32,
+    /// Optional detected interior bounds of an enclosing manga speech bubble or narration box.
+    pub bubble_bounds: Option<RectF>,
     /// Precomputed scroll-invariant maximum expansion width relative to `rect.x` against ALL
     /// detected OCR blocks on screen (`0.0` = compute dynamically from `scene.blocks`).
     /// Prevents Wave-1 blocks from resizing/re-wrapping when Wave-2 neighbors arrive.
@@ -288,6 +308,26 @@ pub struct TrackedBlock {
     pub hwnd: isize,
 }
 
+impl TrackedBlock {
+    /// Atomically translates `rect` and every attached sub-geometry (`bubble_bounds`) by `(dx, dy)`
+    /// so speech-bubble bounds can never drift out of sync with their tracked text block.
+    #[inline]
+    pub fn translate_by(&mut self, dx: f32, dy: f32) {
+        self.rect = self.rect.translated(dx, dy);
+        if let Some(bb) = self.bubble_bounds {
+            self.bubble_bounds = Some(bb.translated(dx, dy));
+        }
+    }
+
+    /// Moves `rect` to `(new_x, new_y)` and shifts attached sub-geometries by the exact same delta.
+    #[inline]
+    pub fn set_position(&mut self, new_x: f32, new_y: f32) {
+        let dx = new_x - self.rect.x;
+        let dy = new_y - self.rect.y;
+        self.translate_by(dx, dy);
+    }
+}
+
 /// Cache-line aligned immutable scene snapshot consumed lock-free by the render thread.
 #[repr(align(64))]
 #[derive(Debug, Clone)]
@@ -295,6 +335,7 @@ pub struct OverlayScene {
     pub generation: u64,
     pub enabled: bool,
     pub paused: bool,
+    pub manga_mode: bool,
     pub screen_width: u32,
     pub screen_height: u32,
     pub now_ms: u64,
@@ -311,6 +352,7 @@ impl Default for OverlayScene {
             generation: 0,
             enabled: true,
             paused: false,
+            manga_mode: false,
             screen_width: 1920,
             screen_height: 1080,
             now_ms: 0,
@@ -335,6 +377,7 @@ pub struct TelemetryCounters {
 }
 
 impl TelemetryCounters {
+    /// Captures a relaxed atomic snapshot of live FPS, flow, OCR, NMT, and cache counters.
     pub fn snapshot(&self) -> TelemetrySnapshot {
         TelemetrySnapshot {
             render_fps: self.render_fps_x10.load(Ordering::Relaxed) as f32 / 10.0,
@@ -387,10 +430,10 @@ mod tests {
         let dark_bg = RgbaColor::new(0.08, 0.09, 0.11, 1.0);
         let bad_fg = RgbaColor::new(0.15, 0.16, 0.18, 1.0);
         let fixed = RgbaColor::ensure_contrast(bad_fg, dark_bg);
-        assert!(fixed.contrast_ratio(dark_bg) >= 4.5);
+        assert!(fixed.contrast_ratio(dark_bg) >= 7.0);
 
         let white_bg = RgbaColor::new(0.97, 0.97, 0.97, 1.0);
         let fixed_light = RgbaColor::ensure_contrast(RgbaColor::LIGHT_TEXT, white_bg);
-        assert!(fixed_light.contrast_ratio(white_bg) >= 4.5);
+        assert!(fixed_light.contrast_ratio(white_bg) >= 7.0);
     }
 }

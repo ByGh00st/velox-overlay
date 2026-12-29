@@ -13,8 +13,8 @@ use crate::error::OcrError;
 use crate::ocr::OcrBackend;
 use crate::ocr::onnx_ocr::{
     HF_PPOCR_MOBILE_DET_URL, HF_PPOCR_SERVER_DET_URL, MOBILE_DET_FILENAME, SERVER_DET_FILENAME,
-    SHA256_PPOCR_V5_MOBILE_DET, extract_dbnet_boxes, find_active_content_x_bounds,
-    preprocess_det_bgra_region,
+    SHA256_PPOCR_V5_MOBILE_DET, extract_dbnet_boxes, find_active_content_bounds,
+    merge_tiled_det_boxes, plan_det_tiles, preprocess_det_bgra_tile,
 };
 use crate::ort_env::shared_ort_environment;
 use crate::translate::downloader::download_verified_atomic;
@@ -39,10 +39,12 @@ pub struct MangaOcrPaths {
 }
 
 impl MangaOcrPaths {
+    /// Resolves MangaOCR model paths under `ocr_root` using the default lightweight mobile DBNet detector.
     pub fn from_dir(ocr_root: &Path) -> Self {
         Self::from_dir_with_det(ocr_root, false)
     }
 
+    /// Resolves MangaOCR model paths under `ocr_root`, choosing mobile (`4.6 MB`) or server (`84 MB`) DBNet detector.
     pub fn from_dir_with_det(ocr_root: &Path, high_accuracy_det: bool) -> Self {
         let manga_dir = ocr_root.join("manga-ocr");
         let mobile_det = ocr_root.join(MOBILE_DET_FILENAME);
@@ -62,6 +64,7 @@ impl MangaOcrPaths {
         }
     }
 
+    /// Returns `true` when DBNet detector, ViT encoder, BERT decoder, and `vocab.txt` are all present on disk.
     pub fn is_ready(&self) -> bool {
         fs::metadata(&self.det_onnx)
             .map(|m| m.is_file() && m.len() > 500_000)
@@ -87,6 +90,7 @@ pub fn ensure_manga_ocr_model(
     ensure_manga_ocr_model_with_det(ocr_root, allow_download, false)
 }
 
+/// Ensures MangaOCR ONNX assets and the chosen mobile or high-accuracy DBNet detector are present and verified.
 pub fn ensure_manga_ocr_model_with_det(
     ocr_root: &Path,
     allow_download: bool,
@@ -156,6 +160,7 @@ pub struct MangaOcrBackend {
 }
 
 impl MangaOcrBackend {
+    /// Loads MangaOCR ONNX sessions using the default fast mobile DBNet detector.
     pub fn load(
         ocr_root: &Path,
         allow_download: bool,
@@ -164,6 +169,7 @@ impl MangaOcrBackend {
         Self::load_with_det(ocr_root, allow_download, intra_threads, false)
     }
 
+    /// Loads MangaOCR ONNX sessions with selectable mobile or high-accuracy server DBNet detection.
     pub fn load_with_det(
         ocr_root: &Path,
         allow_download: bool,
@@ -373,10 +379,16 @@ impl OcrBackend for MangaOcrBackend {
         let sessions = guard.as_mut().ok_or(OcrError::NoRecognizerAvailable)?;
         sessions.last_used = Instant::now();
 
-        // 1. Auto-trim uniform reader sidebars & locate speech bubbles via fast mobile DBNet.
-        let (crop_x, crop_w) = find_active_content_x_bounds(width, height, bgra_pixels);
-        let (det_w, det_h, det_input) =
-            preprocess_det_bgra_region(width, height, bgra_pixels, crop_x, crop_w, 1280);
+        // 1. Auto-trim uniform reader sidebars & locate speech bubbles via tiled high-res DBNet.
+        let (crop_x, crop_y, crop_w, crop_h) =
+            find_active_content_bounds(width, height, bgra_pixels);
+        let is_server_det = self
+            .paths
+            .det_onnx
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == SERVER_DET_FILENAME);
+        let det_tiles = plan_det_tiles(crop_x, crop_y, crop_w, crop_h, is_server_det);
         let det_in_name = sessions
             .det
             .inputs()
@@ -384,27 +396,59 @@ impl OcrBackend for MangaOcrBackend {
             .map(|i| i.name().to_string())
             .unwrap_or_else(|| "x".to_string());
 
-        let prob_map: Vec<f32> = {
-            let tensor = TensorRef::from_array_view(det_input.view())
-                .map_err(|_| OcrError::NoRecognizerAvailable)?;
-            let outputs = sessions
-                .det
-                .run(ort::inputs![det_in_name.as_str() => tensor])
-                .map_err(|_| OcrError::NoRecognizerAvailable)?;
-            let first = outputs
-                .values()
-                .next()
-                .ok_or(OcrError::NoRecognizerAvailable)?;
-            let view = first
-                .try_extract_array::<f32>()
-                .map_err(|_| OcrError::NoRecognizerAvailable)?;
-            view.iter().copied().collect()
+        let mut tiled_boxes: Vec<(RectF, usize)> = Vec::new();
+        for (tile_idx, tile) in det_tiles.iter().enumerate() {
+            let (det_w, det_h, det_input) = preprocess_det_bgra_tile(
+                width,
+                height,
+                bgra_pixels,
+                tile.x,
+                tile.y,
+                tile.w,
+                tile.h,
+                tile.scale,
+            );
+            let prob_map: Vec<f32> = {
+                let tensor = TensorRef::from_array_view(det_input.view())
+                    .map_err(|_| OcrError::NoRecognizerAvailable)?;
+                let outputs = sessions
+                    .det
+                    .run(ort::inputs![det_in_name.as_str() => tensor])
+                    .map_err(|_| OcrError::NoRecognizerAvailable)?;
+                let first = outputs
+                    .values()
+                    .next()
+                    .ok_or(OcrError::NoRecognizerAvailable)?;
+                let view = first
+                    .try_extract_array::<f32>()
+                    .map_err(|_| OcrError::NoRecognizerAvailable)?;
+                view.iter().copied().collect()
+            };
+            let det_thresh = if tile.scale >= 2.0 {
+                0.18
+            } else if tile.scale >= 1.35 {
+                0.22
+            } else {
+                0.24
+            };
+            let mut tile_boxes =
+                extract_dbnet_boxes(&prob_map, det_w, det_h, tile.w, tile.h, det_thresh);
+            for b in &mut tile_boxes {
+                b.x += tile.x as f32;
+                b.y += tile.y as f32;
+                tiled_boxes.push((*b, tile_idx));
+            }
+        }
+        let boxes = if det_tiles.len() > 1 {
+            merge_tiled_det_boxes(tiled_boxes)
+        } else {
+            tiled_boxes.into_iter().map(|(r, _)| r).collect()
         };
 
-        let mut boxes = extract_dbnet_boxes(&prob_map, det_w, det_h, crop_w, height, 0.24);
-        for b in &mut boxes {
-            b.x += crop_x as f32;
-        }
+        // Group fragmented DBNet line boxes into speech-bubble bounding crops BEFORE feeding
+        // `kha-white/manga-ocr-base` (ViT 224x224 is trained on complete speech bubbles with
+        // multi-column vertical Japanese + furigana, not isolated single-line DBNet strips).
+        let mut boxes = cluster_dbnet_boxes_into_manga_bubbles(boxes);
 
         // If the user selected a focused single-bubble ROI via Ctrl+Alt+S and DBNet returned nothing,
         // feed the entire selected bubble directly into MangaOCR ViT+BERT!
@@ -413,7 +457,7 @@ impl OcrBackend for MangaOcrBackend {
         }
 
         let mut lines = Vec::with_capacity(boxes.len());
-        for rect in boxes.into_iter().take(48) {
+        for rect in boxes.into_iter().take(96) {
             if let Some(text) =
                 self.recognize_crop_locked(sessions, width, height, bgra_pixels, rect)
             {
@@ -429,22 +473,105 @@ impl OcrBackend for MangaOcrBackend {
     }
 }
 
+/// Clusters adjacent DBNet detections belonging to the same speech bubble into unified bubble
+/// crops so `manga-ocr-base` sees all vertical columns + furigana together instead of fragments.
+pub(crate) fn cluster_dbnet_boxes_into_manga_bubbles(mut boxes: Vec<RectF>) -> Vec<RectF> {
+    if boxes.len() <= 1 {
+        return boxes;
+    }
+    // Sort right-to-left (authentic Japanese manga reading order), then top-to-bottom.
+    boxes.sort_by(|a, b| {
+        b.right()
+            .total_cmp(&a.right())
+            .then_with(|| a.y.total_cmp(&b.y))
+    });
+
+    let mut bubbles: Vec<RectF> = Vec::with_capacity(boxes.len());
+    for rect in boxes {
+        if !rect.is_valid() {
+            continue;
+        }
+        let mut merged_idx: Option<usize> = None;
+        for (i, b) in bubbles.iter().enumerate() {
+            let ref_dim = b
+                .width
+                .min(b.height)
+                .max(rect.width.min(rect.height))
+                .clamp(12.0, 48.0);
+            let h_gap = (rect.x - b.right()).max(b.x - rect.right());
+            let v_gap = (rect.y - b.bottom()).max(b.y - rect.bottom());
+            let v_overlap = (rect.bottom().min(b.bottom()) - rect.y.max(b.y)).max(0.0);
+            let h_overlap = (rect.right().min(b.right()) - rect.x.max(b.x)).max(0.0);
+            let min_h = rect.height.min(b.height).max(1.0);
+            let min_w = rect.width.min(b.width).max(1.0);
+
+            // Adjacent vertical columns inside the same bubble (horizontal gap <= 1.25x col width
+            // with vertical overlap) OR stacked horizontal lines inside the same bubble.
+            let same_vertical_bubble =
+                h_gap <= ref_dim * 1.25 && v_overlap / min_h >= 0.25;
+            let same_horizontal_bubble =
+                v_gap <= ref_dim * 1.15 && h_overlap / min_w >= 0.25;
+
+            if same_vertical_bubble || same_horizontal_bubble {
+                let candidate = b.union(rect);
+                // Keep bubbles reasonably bounded so distinct neighboring panels don't fuse.
+                if candidate.width <= 420.0 && candidate.height <= 480.0 {
+                    merged_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = merged_idx {
+            bubbles[idx] = bubbles[idx].union(rect);
+        } else {
+            bubbles.push(rect);
+        }
+    }
+
+    // Second pass: collapse any transitive bubble overlaps after unioning.
+    let mut i = 0usize;
+    while i < bubbles.len() {
+        let mut j = i + 1;
+        while j < bubbles.len() {
+            let a = bubbles[i];
+            let b = bubbles[j];
+            if a.intersection(b).is_some() {
+                let candidate = a.union(b);
+                if candidate.width <= 420.0 && candidate.height <= 480.0 {
+                    bubbles[i] = candidate;
+                    bubbles.remove(j);
+                    continue;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    bubbles
+}
+
 /// Preprocesses a BGRA crop into MangaOCR's `224x224` ViT input tensor (`[1, 3, 224, 224]`):
-/// converts to Rec.709 grayscale, applies aspect-preserving white letterboxing when elongated
-/// (`aspect > 2.2`, so wide horizontal Japanese bubbles never get squished), and scales to `[-1, 1]`.
+/// converts to Rec.709 grayscale, applies aspect-preserving white letterboxing whenever non-square
+/// (`aspect > 1.35`, preventing Kanji/Kana distortion on tall/wide speech bubbles), adds gentle
+/// border margin, and scales to `[-1, 1]`.
 fn preprocess_manga_vit_crop(src_w: u32, src_h: u32, bgra: &[u8], rect: RectF) -> Array4<f32> {
     const SIZE: usize = 224;
-    let x0 = (rect.x.floor().max(0.0) as usize).min(src_w as usize - 1);
-    let y0 = (rect.y.floor().max(0.0) as usize).min(src_h as usize - 1);
-    let cw = (rect.width.ceil().max(1.0) as usize).min(src_w as usize - x0);
-    let ch = (rect.height.ceil().max(1.0) as usize).min(src_h as usize - y0);
+    let pad = (rect.width.min(rect.height) * 0.12).clamp(3.0, 10.0);
+    let x0 = ((rect.x - pad).floor().max(0.0) as usize).min(src_w as usize - 1);
+    let y0 = ((rect.y - pad).floor().max(0.0) as usize).min(src_h as usize - 1);
+    let x1 = ((rect.right() + pad).ceil() as usize).clamp(x0 + 1, src_w as usize);
+    let y1 = ((rect.bottom() + pad).ceil() as usize).clamp(y0 + 1, src_h as usize);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
 
     let aspect = (cw.max(ch) as f32) / (cw.min(ch).max(1) as f32);
-    let (draw_w, draw_h, off_x, off_y) = if aspect > 2.2 {
-        // Gentle aspect-preserving letterbox (capped to max 2.5x pad so text stays legible).
-        let scale = (SIZE as f32 / cw.max(ch) as f32).min(4.0);
-        let dw = ((cw as f32 * scale).round() as usize).clamp(1, SIZE);
-        let dh = ((ch as f32 * scale).round() as usize).clamp(1, SIZE);
+    let (draw_w, draw_h, off_x, off_y) = if aspect > 1.35 {
+        // Aspect-preserving letterbox into the 224x224 canvas while guaranteeing the minor axis
+        // stays at least 48px wide so thin single-column Japanese bubbles remain legible to ViT.
+        let scale = SIZE as f32 / cw.max(ch) as f32;
+        let dw = ((cw as f32 * scale).round() as usize).clamp(48.min(SIZE), SIZE);
+        let dh = ((ch as f32 * scale).round() as usize).clamp(48.min(SIZE), SIZE);
         (dw, dh, (SIZE - dw) / 2, (SIZE - dh) / 2)
     } else {
         (SIZE, SIZE, 0, 0)
@@ -537,5 +664,18 @@ mod tests {
         assert_eq!(tensor.shape(), &[1, 3, 224, 224]);
         assert!((tensor[[0, 0, 100, 100]] - 1.0).abs() < 1e-4);
         assert!((tensor[[0, 2, 100, 100]] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn clusters_adjacent_vertical_dbnet_columns_into_single_speech_bubble() {
+        let boxes = vec![
+            RectF::new(100.0, 50.0, 22.0, 120.0), // left column of bubble 1
+            RectF::new(128.0, 48.0, 22.0, 124.0), // right column of bubble 1 (6px gap)
+            RectF::new(420.0, 60.0, 24.0, 110.0), // separate bubble 2
+        ];
+        let merged = cluster_dbnet_boxes_into_manga_bubbles(boxes);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|b| b.x <= 100.0 && b.right() >= 150.0));
+        assert!(merged.iter().any(|b| b.x >= 419.0));
     }
 }

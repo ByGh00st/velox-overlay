@@ -96,6 +96,7 @@ pub struct OverlayController {
     active_engine: Arc<RwLock<String>>,
     last_error: Arc<RwLock<Option<String>>>,
     session_online_fallback: AtomicBool,
+    lifecycle_lock: Mutex<()>,
     engine_thread: Mutex<Option<JoinHandle<()>>>,
     model_download_lock: Mutex<()>,
     /// Bounded preview cache holding at most 1 active route (max 1 pair for Direct, 2 for Pivot).
@@ -103,6 +104,7 @@ pub struct OverlayController {
 }
 
 impl OverlayController {
+    /// Initializes a stopped controller by loading `config.json` and probing the active WinRT OCR pack.
     pub fn new() -> Self {
         let cfg = AppConfig::load_or_default().unwrap_or_default();
         let initial_ocr = WinRtOcrBackend::new_for_pair(
@@ -132,6 +134,7 @@ impl OverlayController {
             active_engine: Arc::new(RwLock::new("Beklemede".to_string())),
             last_error: Arc::new(RwLock::new(None)),
             session_online_fallback: AtomicBool::new(false),
+            lifecycle_lock: Mutex::new(()),
             engine_thread: Mutex::new(None),
             model_download_lock: Mutex::new(()),
             preview_offline_cache: Mutex::new(None),
@@ -144,11 +147,19 @@ impl OverlayController {
         self.excluded_host_hwnd.store(raw_hwnd, Ordering::Release);
     }
 
+    /// Returns `true` while the native overlay engine thread is running.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Returns a cloned snapshot of the current persisted [`AppConfig`].
     pub fn config(&self) -> AppConfig {
         self.config.read().clone()
     }
 
+    /// Sanitizes, saves, and applies a new [`AppConfig`], restarting the engine only if engine-relevant settings changed.
     pub fn update_config(&self, mut next: AppConfig) -> Result<AppConfig, AppError> {
+        let _lifecycle = self.lifecycle_lock.lock();
         let previous = self.config.read().clone();
         let previous_monitor = previous.monitor_index;
         let was_running = self.running.load(Ordering::Acquire);
@@ -177,14 +188,16 @@ impl OverlayController {
             prev.unload_now();
         }
 
-        if was_running {
+        if was_running && needs_engine_restart(&previous, &next) {
             self.stop_engine();
             self.start_with_state(was_visible, was_paused)?;
         }
         Ok(next)
     }
 
+    /// Starts the native overlay engine thread with overlay visibility enabled.
     pub fn start(&self) -> Result<(), AppError> {
+        let _lifecycle = self.lifecycle_lock.lock();
         self.start_with_state(true, false)
     }
 
@@ -270,7 +283,9 @@ impl OverlayController {
         Ok(())
     }
 
+    /// Stops the active overlay engine thread and clears session fallback overrides.
     pub fn stop(&self) {
+        let _lifecycle = self.lifecycle_lock.lock();
         self.session_online_fallback.store(false, Ordering::Release);
         self.stop_engine();
     }
@@ -287,6 +302,7 @@ impl OverlayController {
     /// Applies the user's explicit one-session choice to use Ultra-Lite while preserving the
     /// saved Offline preference. The override remains until Stop or a route/mode change.
     pub fn use_online_fallback_for_session(&self) -> Result<(), AppError> {
+        let _lifecycle = self.lifecycle_lock.lock();
         self.session_online_fallback.store(true, Ordering::Release);
         if self.running.load(Ordering::Acquire) {
             let visible = self.visible.load(Ordering::Acquire);
@@ -297,22 +313,26 @@ impl OverlayController {
         Ok(())
     }
 
+    /// Toggles live overlay visibility on or off without tearing down capture threads.
     pub fn toggle_visible(&self) -> bool {
         let next = !self.visible.load(Ordering::Acquire);
         self.visible.store(next, Ordering::Release);
         next
     }
 
+    /// Toggles pause/resume state for screen tracking and OCR scans.
     pub fn toggle_paused(&self) -> bool {
         let next = !self.paused.load(Ordering::Acquire);
         self.paused.store(next, Ordering::Release);
         next
     }
 
+    /// Signals the capture thread to abort any in-flight scan and perform a fresh full-viewport scan.
     pub fn request_rescan(&self) {
         self.force_rescan.store(true, Ordering::Release);
     }
 
+    /// Collects live engine telemetry, model readiness, OCR status, and recent errors for the UI.
     pub fn status(&self) -> EngineStatusDto {
         let cfg = self.config.read().clone();
         let snap = self.telemetry.snapshot();
@@ -420,6 +440,7 @@ impl OverlayController {
         }
     }
 
+    /// Runs a single text translation preview using the configured engine and active glossary.
     pub fn translate_preview(
         &self,
         text: &str,
@@ -454,7 +475,11 @@ impl OverlayController {
                         cfg.nmt_intra_threads,
                         cfg.max_decode_tokens,
                     )?);
-                    let out = loaded.translate_one(text)?;
+                    let wrapped = crate::translate::GlossaryTranslator::wrap(
+                        loaded.clone(),
+                        cfg.glossary.clone(),
+                    );
+                    let out = wrapped.translate_one(text)?;
                     let label = loaded.model_name().to_string();
                     (out, label)
                 } else {
@@ -486,14 +511,18 @@ impl OverlayController {
                             loaded
                         }
                     };
-                    let out = local.translate_one(text)?;
+                    let wrapped = crate::translate::GlossaryTranslator::wrap(
+                        local.clone(),
+                        cfg.glossary.clone(),
+                    );
+                    let out = wrapped.translate_one(text)?;
                     let label = local.model_name().to_string();
                     (out, label)
                 }
             }
             TranslatorMode::Byok => {
                 let key = ByokSecretStore::get_key(cfg.byok_provider);
-                let byok = ContextAwareByokTranslator::new(
+                let byok = ContextAwareByokTranslator::new_with_options(
                     cfg.byok_provider,
                     key,
                     cfg.byok_endpoint.clone(),
@@ -501,15 +530,21 @@ impl OverlayController {
                     src.to_string(),
                     dst.to_string(),
                     cfg.manga_mode,
+                    cfg.translate_sfx,
+                    cfg.glossary.clone(),
                     cfg.byok_context_window,
                 )?;
-                let out = byok.translate_one(text)?;
-                (out, byok.model_name().to_string())
+                let wrapped =
+                    crate::translate::GlossaryTranslator::wrap(Arc::new(byok), cfg.glossary.clone());
+                let out = wrapped.translate_one(text)?;
+                (out, wrapped.model_name().to_string())
             }
             TranslatorMode::UltraLite => {
                 let lite = UltraLiteTranslator::new(src, dst);
-                let out = lite.translate_one(text)?;
-                (out, lite.model_name().to_string())
+                let wrapped =
+                    crate::translate::GlossaryTranslator::wrap(Arc::new(lite), cfg.glossary.clone());
+                let out = wrapped.translate_one(text)?;
+                (out, wrapped.model_name().to_string())
             }
         };
 
@@ -522,11 +557,13 @@ impl OverlayController {
         })
     }
 
+    /// Lists all 32 supported offline INT8 language packs along with local install status and disk size.
     pub fn list_offline_pairs(&self) -> Vec<OfflinePairInfo> {
         let cfg = self.config.read().clone();
         list_firefox_pair_statuses(&cfg.model_dir)
     }
 
+    /// Downloads and SHA-256 verifies a specific offline INT8 pack, seamlessly upgrading a running engine.
     pub fn download_offline_pair(
         &self,
         pair_id: &str,
@@ -557,6 +594,7 @@ impl OverlayController {
             .ok_or_else(|| AppError::Config(format!("unknown offline pair: {pair_id}")))
     }
 
+    /// Downloads all offline INT8 pack(s) required for the currently selected `source_lang -> target_lang` route.
     pub fn download_active_offline_route(
         &self,
         on_progress: Option<&(dyn Fn(DownloadProgressEvent) + Send + Sync)>,
@@ -594,6 +632,7 @@ impl OverlayController {
         Ok(required)
     }
 
+    /// Deletes an installed offline INT8 pack from disk, stopping and restarting the engine if in use.
     pub fn delete_offline_pair(&self, pair_id: &str) -> Result<bool, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
@@ -620,11 +659,13 @@ impl OverlayController {
         Ok(deleted)
     }
 
+    /// Convenience wrapper downloading the active offline route without progress callbacks.
     pub fn download_offline_model(&self) -> Result<String, AppError> {
         let downloaded = self.download_active_offline_route(None)?;
         Ok(downloaded.join(", "))
     }
 
+    /// Downloads the PaddleOCR PP-OCRv5 detector and recognizer pack matching `cfg.source_lang`.
     pub fn download_paddle_ocr_pack(&self) -> Result<String, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
@@ -673,6 +714,7 @@ impl OverlayController {
         Ok(self.status())
     }
 
+    /// Downloads quantized MangaOCR (ViT encoder + BERT decoder + vocab) and its shared DBNet detector.
     pub fn download_manga_ocr_model(&self) -> Result<String, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
@@ -684,6 +726,7 @@ impl OverlayController {
         Ok(paths.encoder_onnx.display().to_string())
     }
 
+    /// Downloads SHA-256 verified Whisper-Tiny ONNX weights for local WASAPI live audio captions.
     pub fn download_whisper_model(
         &self,
         on_progress: Option<&(dyn Fn(DownloadProgressEvent) + Send + Sync)>,
@@ -695,6 +738,7 @@ impl OverlayController {
         Ok(paths.encoder_onnx.display().to_string())
     }
 
+    /// Deletes downloaded Whisper-Tiny ONNX weights from disk, pausing audio captioning if active.
     pub fn delete_whisper_model(&self) -> Result<bool, AppError> {
         let _download_guard = self.model_download_lock.lock();
         let cfg = self.config.read().clone();
@@ -712,27 +756,33 @@ impl OverlayController {
         Ok(deleted)
     }
 
+    /// Enumerates active Windows WASAPI audio playback endpoints for system loopback capture.
     pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
         list_render_audio_devices()
     }
 
+    /// Enumerates visible top-level windows eligible for per-application WASAPI Process Loopback isolation.
     pub fn list_audio_windows(&self) -> Vec<AudioTargetWindow> {
         list_audio_target_windows()
     }
 
+    /// Registers or removes Velox Overlay from the current user's Windows startup registry key.
     pub fn set_autostart(&self, enabled: bool) -> Result<bool, AppError> {
         set_autostart_enabled(enabled)
     }
 
+    /// Enumerates connected displays with physical pixel bounds and PerMonitorV2 DPI scale factors.
     pub fn list_monitors(&self) -> Vec<MonitorDescriptor> {
         list_monitors()
     }
 
+    /// Probes CPU, RAM, GPU, and monitor refresh rate for the active `monitor_index`.
     pub fn hardware_profile(&self) -> HardwareProfile {
         let mon_idx = self.config.read().monitor_index;
         detect_hardware_profile(mon_idx)
     }
 
+    /// Detects host hardware capabilities, applies recommended settings, and persists the tuned config.
     pub fn auto_tune_hardware(&self) -> Result<(AppConfig, HardwareProfile), AppError> {
         let mut cfg = self.config.read().clone();
         let profile = detect_hardware_profile(cfg.monitor_index);
@@ -741,6 +791,7 @@ impl OverlayController {
         Ok((saved, profile))
     }
 
+    /// Launches the interactive rubber-band screen selector and binds OCR capture to the chosen rectangle.
     pub fn select_region_interactive(&self) -> Result<Option<CaptureRegion>, AppError> {
         let mon_idx = self.config.read().monitor_index;
         let selected = select_screen_region(mon_idx)?;
@@ -756,6 +807,7 @@ impl OverlayController {
         Ok(region)
     }
 
+    /// Clears any active capture region so OCR scans the full foreground content viewport again.
     pub fn clear_region(&self) -> Result<AppConfig, AppError> {
         let mut cfg = self.config.read().clone();
         cfg.capture_region = None;
@@ -766,6 +818,7 @@ impl OverlayController {
         Ok(cfg)
     }
 
+    /// Saves or clears a BYOK provider API key in `%LOCALAPPDATA%\velox-overlay\secrets.json`.
     pub fn save_byok_key(
         &self,
         provider: ByokProvider,
@@ -775,9 +828,56 @@ impl OverlayController {
         Ok(ByokSecretStore::status(provider))
     }
 
+    /// Returns masked presence status for a BYOK provider without ever exposing plaintext secrets.
     pub fn get_byok_status(&self, provider: ByokProvider) -> ByokKeyStatus {
         ByokSecretStore::status(provider)
     }
+}
+
+fn needs_engine_restart(prev: &AppConfig, next: &AppConfig) -> bool {
+    // Non-engine UI/logging preferences (`ui_lang`, `diagnostic_logs_enabled`,
+    // `auto_download_model`) do not require tearing down and recreating DXGI/DirectComposition/ONNX.
+    prev.translator_mode != next.translator_mode
+        || prev.ocr_engine != next.ocr_engine
+        || prev.paddle_high_accuracy_det != next.paddle_high_accuracy_det
+        || prev.manga_mode != next.manga_mode
+        || prev.translate_sfx != next.translate_sfx
+        || prev.glossary != next.glossary
+        || prev.subtitle_mode != next.subtitle_mode
+        || prev.audio_caption_mode != next.audio_caption_mode
+        || prev.audio_device_id != next.audio_device_id
+        || prev.audio_target_pid != next.audio_target_pid
+        || prev.audio_target_label != next.audio_target_label
+        || prev.hotkeys != next.hotkeys
+        || prev.source_lang != next.source_lang
+        || prev.target_lang != next.target_lang
+        || prev.byok_provider != next.byok_provider
+        || prev.byok_model != next.byok_model
+        || prev.byok_endpoint != next.byok_endpoint
+        || prev.byok_context_window != next.byok_context_window
+        || prev.monitor_index != next.monitor_index
+        || prev.capture_region != next.capture_region
+        || prev.target_fps != next.target_fps
+        || prev.scroll_velocity_threshold_px.to_bits()
+            != next.scroll_velocity_threshold_px.to_bits()
+        || prev.settle_delay_ms != next.settle_delay_ms
+        || prev.idle_rescan_ms != next.idle_rescan_ms
+        || prev.cache_capacity != next.cache_capacity
+        || prev.max_decode_tokens != next.max_decode_tokens
+        || prev.nmt_intra_threads != next.nmt_intra_threads
+        || prev.idle_unload_secs != next.idle_unload_secs
+        || prev.enable_gpu_optical_flow != next.enable_gpu_optical_flow
+        || prev.low_impact_scheduling != next.low_impact_scheduling
+        || prev.visible_in_capture != next.visible_in_capture
+        || prev.min_font_size.to_bits() != next.min_font_size.to_bits()
+        || prev.max_font_size.to_bits() != next.max_font_size.to_bits()
+        || prev.mask_opacity.to_bits() != next.mask_opacity.to_bits()
+        || prev.fade_in_ms != next.fade_in_ms
+        || prev.model_dir != next.model_dir
+        || prev.ocr_model_dir != next.ocr_model_dir
+        || prev.audio_model_dir != next.audio_model_dir
+        || prev.preferred_ocr_lang != next.preferred_ocr_lang
+        || prev.block_ttl_ms != next.block_ttl_ms
 }
 
 fn configure_local_english_to_turkish(cfg: &mut AppConfig) {
@@ -821,5 +921,24 @@ mod tests {
         assert_eq!(cfg.translator_mode, TranslatorMode::Offline);
         assert_eq!(cfg.ocr_engine, crate::config::OcrEngineMode::PaddleOnnx);
         assert_eq!(cfg.preferred_ocr_lang, "en-US");
+    }
+
+    #[test]
+    fn non_engine_preferences_do_not_trigger_overlay_restart() {
+        let base = AppConfig::default();
+
+        let mut log_only = base.clone();
+        log_only.diagnostic_logs_enabled = !base.diagnostic_logs_enabled;
+        log_only.ui_lang = if base.ui_lang == "tr" {
+            "en".to_string()
+        } else {
+            "tr".to_string()
+        };
+        log_only.auto_download_model = !base.auto_download_model;
+        assert!(!needs_engine_restart(&base, &log_only));
+
+        let mut obs_toggle = base.clone();
+        obs_toggle.visible_in_capture = !base.visible_in_capture;
+        assert!(needs_engine_restart(&base, &obs_toggle));
     }
 }

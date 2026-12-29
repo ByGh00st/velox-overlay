@@ -43,6 +43,7 @@ pub struct WhisperModelPaths {
 }
 
 impl WhisperModelPaths {
+    /// Resolves the expected Whisper-Tiny ONNX encoder, merged Q4 decoder, and vocab paths under `root_dir`.
     pub fn from_dir(root_dir: &Path) -> Self {
         let dir = root_dir.join("whisper-tiny");
         Self {
@@ -52,6 +53,7 @@ impl WhisperModelPaths {
         }
     }
 
+    /// Returns `true` when all Whisper-Tiny ONNX model and vocabulary files exist with valid minimum sizes.
     pub fn is_ready(&self) -> bool {
         file_ok(&self.encoder_onnx, 4_000_000)
             && file_ok(&self.decoder_merged_onnx, 20_000_000)
@@ -154,6 +156,7 @@ pub struct WhisperOnnxRecognizer {
 }
 
 impl WhisperOnnxRecognizer {
+    /// Verifies (and optionally downloads) Whisper-Tiny weights and loads the vocabulary for lazy ONNX execution.
     pub fn load(
         root_dir: &Path,
         allow_download: bool,
@@ -840,11 +843,7 @@ fn is_whisper_hallucination(text: &str, no_speech_prob: f32, avg_logprob: f32) -
             | "teşekkürler"
             | "teşekkür ederim"
     );
-    if is_outro_phrase && (no_speech_prob >= 0.18 || avg_logprob <= -0.35) {
-        return true;
-    }
-
-    false
+    is_outro_phrase && (no_speech_prob >= 0.18 || avg_logprob <= -0.35)
 }
 
 fn argmax_last_token_with_logprob(

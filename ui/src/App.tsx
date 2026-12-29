@@ -189,6 +189,8 @@ export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const configSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const configSaveRevision = useRef(0);
+  const configDebounceTimer = useRef<number | null>(null);
+  const lastCommittedConfig = useRef<AppConfig | null>(null);
   const [status, setStatus] = useState<EngineStatus>(INITIAL_STATUS);
   const [catalog, setCatalog] = useState<LanguageCatalog | null>(null);
   const [monitors, setMonitors] = useState<MonitorDescriptor[]>([]);
@@ -228,6 +230,8 @@ export default function App() {
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [savingKey, setSavingKey] = useState(false);
   const [keySavedNotice, setKeySavedNotice] = useState<string | null>(null);
+  const [glossarySource, setGlossarySource] = useState("");
+  const [glossaryTarget, setGlossaryTarget] = useState("");
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
   const [tuningHardware, setTuningHardware] = useState(false);
   const [autoTuneNotice, setAutoTuneNotice] = useState<string | null>(null);
@@ -253,6 +257,7 @@ export default function App() {
     ])
       .then(([cfg, st, langs, mons, hw, pairs, audioDevs, audioWins]) => {
         if (!active) return;
+        lastCommittedConfig.current = cfg;
         setConfig(cfg);
         setLocalUiLang(cfg.ui_lang === "en" ? "en" : "tr");
         setStatus(st);
@@ -301,21 +306,50 @@ export default function App() {
   }, []);
 
   const persistConfig = useCallback(async (next: AppConfig) => {
+    if (configDebounceTimer.current !== null) {
+      window.clearTimeout(configDebounceTimer.current);
+      configDebounceTimer.current = null;
+    }
     const revision = ++configSaveRevision.current;
     setErrorMsg(null);
     setConfig(next);
     const save = configSaveQueue.current.then(async () => {
       const saved = await veloxApi.saveConfig(next);
+      lastCommittedConfig.current = saved;
       if (revision === configSaveRevision.current) setConfig(saved);
       const st = await veloxApi.getStatus();
       if (revision === configSaveRevision.current) setStatus(st);
     });
     configSaveQueue.current = save.catch((err: unknown) => {
       if (revision === configSaveRevision.current) {
+        if (lastCommittedConfig.current) setConfig(lastCommittedConfig.current);
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     });
     await configSaveQueue.current;
+  }, []);
+
+  const persistConfigDebounced = useCallback(
+    (next: AppConfig, delayMs = 320) => {
+      setErrorMsg(null);
+      setConfig(next);
+      if (configDebounceTimer.current !== null) {
+        window.clearTimeout(configDebounceTimer.current);
+      }
+      configDebounceTimer.current = window.setTimeout(() => {
+        configDebounceTimer.current = null;
+        void persistConfig(next);
+      }, delayMs);
+    },
+    [persistConfig],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (configDebounceTimer.current !== null) {
+        window.clearTimeout(configDebounceTimer.current);
+      }
+    };
   }, []);
 
   const uiLang: UiLang = config ? (config.ui_lang === "en" ? "en" : "tr") : localUiLang;
@@ -323,20 +357,43 @@ export default function App() {
   const readingProfile = config ? readingProfileFor(config) : "web";
 
   const selectReadingProfile = useCallback(
-    (profile: ReadingProfile) => {
+    async (profile: ReadingProfile) => {
       if (!config) return;
       const shared = { ...config, manga_mode: false, subtitle_mode: false, audio_caption_mode: false };
       switch (profile) {
         case "web":
-          void persistConfig({ ...shared, ocr_engine: "win_rt" });
+          void persistConfig({
+            ...shared,
+            ocr_engine: status.paddle_ocr_ready ? "hybrid" : "win_rt",
+          });
           break;
-        case "manga":
+        case "manga": {
+          const targetEngine: OcrEngineMode =
+            config.ocr_engine === "manga_ocr"
+              ? "manga_ocr"
+              : status.paddle_ocr_ready
+                ? "paddle_onnx"
+                : "paddle_onnx";
+          if (targetEngine === "paddle_onnx" && !status.paddle_ocr_ready) {
+            setDownloadingOcr(true);
+            try {
+              await veloxApi.downloadPaddleOcr();
+            } catch (err: unknown) {
+              setErrorMsg(err instanceof Error ? err.message : String(err));
+              setDownloadingOcr(false);
+              // Fall back cleanly to WinRT Manga Mode instead of selecting an uninstalled pack.
+              void persistConfig({ ...shared, manga_mode: true, ocr_engine: "win_rt" });
+              return;
+            }
+            setDownloadingOcr(false);
+          }
           void persistConfig({
             ...shared,
             manga_mode: true,
-            ocr_engine: config.ocr_engine === "manga_ocr" ? "manga_ocr" : "paddle_onnx",
+            ocr_engine: targetEngine,
           });
           break;
+        }
         case "subtitle":
           void persistConfig({ ...shared, subtitle_mode: true, ocr_engine: "win_rt" });
           break;
@@ -345,7 +402,7 @@ export default function App() {
           break;
       }
     },
-    [config, persistConfig],
+    [config, persistConfig, status.paddle_ocr_ready],
   );
 
   const handleSetUiLang = useCallback(
@@ -485,7 +542,7 @@ export default function App() {
   const handleOcrEngineSelect = useCallback(
     async (engine: OcrEngineMode) => {
       if (!config) return;
-      if (engine === "paddle_onnx" && !status.paddle_ocr_ready) {
+      if ((engine === "paddle_onnx" || engine === "hybrid") && !status.paddle_ocr_ready) {
         setDownloadingOcr(true);
         try {
           await veloxApi.downloadPaddleOcr();
@@ -509,7 +566,7 @@ export default function App() {
       void persistConfig({
         ...config,
         ocr_engine: engine,
-        manga_mode: engine !== "win_rt",
+        manga_mode: engine === "manga_ocr" ? true : config.manga_mode,
         subtitle_mode: false,
         audio_caption_mode: false,
       });
@@ -1559,7 +1616,7 @@ export default function App() {
                               className="text-input"
                               value={config.byok_model}
                               onChange={(e) =>
-                                void persistConfig({ ...config, byok_model: e.target.value })
+                                persistConfigDebounced({ ...config, byok_model: e.target.value })
                               }
                             />
                             {config.byok_provider === "ollama" && (
@@ -1591,7 +1648,7 @@ export default function App() {
                               className="text-input"
                               value={config.byok_endpoint}
                               onChange={(e) =>
-                                void persistConfig({ ...config, byok_endpoint: e.target.value })
+                                persistConfigDebounced({ ...config, byok_endpoint: e.target.value })
                               }
                             />
                           </div>
@@ -1610,7 +1667,7 @@ export default function App() {
                             step={1}
                             value={config.byok_context_window}
                             onChange={(e) =>
-                              void persistConfig({
+                              persistConfigDebounced({
                                 ...config,
                                 byok_context_window: Number(e.target.value),
                               })
@@ -1854,8 +1911,8 @@ export default function App() {
                         </div>
                         <div className="toggle-desc">
                           {isEn
-                            ? "Right-to-left vertical speech-bubble grouping and widening."
-                            : "Sağdan sola dikey konuşma balonu gruplama ve genişletme."}
+                            ? "Right-to-left vertical speech-bubble grouping, oval bubble masks, and widening."
+                            : "Sağdan sola dikey konuşma balonu gruplama, oval balon maskesi ve genişletme."}
                         </div>
                       </div>
                       <input
@@ -1864,7 +1921,108 @@ export default function App() {
                         onChange={(e) => selectReadingProfile(e.target.checked ? "manga" : "web")}
                       />
                     </label>
+
+                    <label className="toggle-row">
+                      <div>
+                        <div className="toggle-title">
+                          <Sparkles size={16} />{" "}
+                          {isEn ? "Translate Sound Effects (SFX)" : "Ses Efektlerini (SFX) Çevir"}
+                        </div>
+                        <div className="toggle-desc">
+                          {isEn
+                            ? "Disable to keep background katakana / comic SFX clean on manga artwork."
+                            : "Kapalıyken arka plan katakana / çizgi roman ses efektleri atlanır, çizim temiz kalır."}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={config.translate_sfx ?? true}
+                        onChange={(e) =>
+                          void persistConfig({ ...config, translate_sfx: e.target.checked })
+                        }
+                      />
+                    </label>
                   </div>
+                </section>
+
+                <section className="card">
+                  <h2 className="section-title">
+                    <BookOpen size={16} />{" "}
+                    {isEn ? "Series Glossary (Character Names & Terms)" : "Seri Sözlükçesi (Karakter & Terimler)"}
+                  </h2>
+                  <p className="muted" style={{ marginTop: 0, marginBottom: 12 }}>
+                    {isEn
+                      ? "Enforced across Offline, Ultra-Lite, and BYOK so recurring names and manga terms never drift."
+                      : "Çevrimdışı, Ultra-Lite ve BYOK motorlarında karakter adları ve manga terimleri hep aynı kalır."}
+                  </p>
+                  <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+                    <input
+                      type="text"
+                      className="input"
+                      style={{ flex: "1 1 160px" }}
+                      placeholder={isEn ? "Source term (e.g. Sensei)" : "Kaynak terim (örn. Sensei)"}
+                      value={glossarySource}
+                      onChange={(e) => setGlossarySource(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      className="input"
+                      style={{ flex: "1 1 160px" }}
+                      placeholder={isEn ? "Target translation (e.g. Usta)" : "Hedef çeviri (örn. Usta)"}
+                      value={glossaryTarget}
+                      onChange={(e) => setGlossaryTarget(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={!glossarySource.trim() || !glossaryTarget.trim()}
+                      onClick={() => {
+                        const src = glossarySource.trim();
+                        const dst = glossaryTarget.trim();
+                        if (!src || !dst) return;
+                        const existing = (config.glossary ?? []).filter(
+                          (item) => item.source.toLowerCase() !== src.toLowerCase(),
+                        );
+                        void persistConfig({
+                          ...config,
+                          glossary: [...existing, { source: src, target: dst }],
+                        });
+                        setGlossarySource("");
+                        setGlossaryTarget("");
+                      }}
+                    >
+                      {isEn ? "Add" : "Ekle"}
+                    </button>
+                  </div>
+                  {(config.glossary ?? []).length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {(config.glossary ?? []).map((entry) => (
+                        <span
+                          key={entry.source}
+                          className="chip"
+                          style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                        >
+                          <span>
+                            {entry.source} → {entry.target}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: "0 4px", minHeight: 0, lineHeight: 1 }}
+                            aria-label={`Remove ${entry.source}`}
+                            onClick={() => {
+                              const next = (config.glossary ?? []).filter(
+                                (item) => item.source !== entry.source,
+                              );
+                              void persistConfig({ ...config, glossary: next });
+                            }}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </section>
 
                 <section className="card">
@@ -1889,6 +2047,12 @@ export default function App() {
                           title: "MangaOCR (ViT+BERT)",
                           desc: isEn ? "Japanese vertical bubbles" : "Japonca dikey manga balonları",
                           ready: status.manga_ocr_ready,
+                        },
+                        {
+                          id: "hybrid" as OcrEngineMode,
+                          title: isEn ? "Auto / Hybrid" : "Otomatik / Hibrit",
+                          desc: isEn ? "WinRT fast pass + PaddleOCR assist" : "Hızlı WinRT + gerektiğinde PaddleOCR",
+                          ready: status.paddle_ocr_ready,
                         },
                       ] as const
                     ).map((eng) => (
@@ -2594,7 +2758,7 @@ export default function App() {
                         step={0.05}
                         value={config.mask_opacity}
                         onChange={(e) =>
-                          void persistConfig({ ...config, mask_opacity: Number(e.target.value) })
+                          persistConfigDebounced({ ...config, mask_opacity: Number(e.target.value) })
                         }
                       />
                     </div>
@@ -2611,7 +2775,7 @@ export default function App() {
                         step={0.5}
                         value={config.min_font_size}
                         onChange={(e) =>
-                          void persistConfig({ ...config, min_font_size: Number(e.target.value) })
+                          persistConfigDebounced({ ...config, min_font_size: Number(e.target.value) })
                         }
                       />
                     </div>
@@ -2628,7 +2792,7 @@ export default function App() {
                         step={1}
                         value={config.max_font_size}
                         onChange={(e) =>
-                          void persistConfig({ ...config, max_font_size: Number(e.target.value) })
+                          persistConfigDebounced({ ...config, max_font_size: Number(e.target.value) })
                         }
                       />
                     </div>
@@ -2736,7 +2900,7 @@ export default function App() {
                         max={240}
                         value={config.target_fps}
                         onChange={(e) =>
-                          void persistConfig({ ...config, target_fps: Number(e.target.value) || 60 })
+                          persistConfigDebounced({ ...config, target_fps: Number(e.target.value) || 60 })
                         }
                       />
                     </div>
@@ -2751,7 +2915,7 @@ export default function App() {
                         max={500}
                         value={config.settle_delay_ms}
                         onChange={(e) =>
-                          void persistConfig({
+                          persistConfigDebounced({
                             ...config,
                             settle_delay_ms: Number(e.target.value) || 95,
                           })
@@ -2769,7 +2933,7 @@ export default function App() {
                         max={10000}
                         value={config.idle_rescan_ms}
                         onChange={(e) =>
-                          void persistConfig({
+                          persistConfigDebounced({
                             ...config,
                             idle_rescan_ms: Number(e.target.value) || 2000,
                           })
@@ -2789,7 +2953,7 @@ export default function App() {
                         step={1}
                         value={config.nmt_intra_threads}
                         onChange={(e) =>
-                          void persistConfig({
+                          persistConfigDebounced({
                             ...config,
                             nmt_intra_threads: Number(e.target.value),
                           })

@@ -231,16 +231,19 @@ pub const SUPPORTED_LANGUAGES: &[LanguageInfo] = &[
     },
 ];
 
+/// Looks up metadata for a supported language code (case-insensitive, e.g. `"tr"`, `"zh-CN"`, `"auto"`).
 pub fn find_language(code: &str) -> Option<&'static LanguageInfo> {
     SUPPORTED_LANGUAGES
         .iter()
         .find(|l| l.code.eq_ignore_ascii_case(code))
 }
 
+/// Returns `true` if `code` is a valid source language (including `"auto"`).
 pub fn is_valid_source_lang(code: &str) -> bool {
     find_language(code).is_some()
 }
 
+/// Returns `true` if `code` is a valid translation target language (excludes `"auto"`).
 pub fn is_valid_target_lang(code: &str) -> bool {
     find_language(code).is_some_and(|l| l.selectable_as_target)
 }

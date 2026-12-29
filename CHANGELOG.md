@@ -2,6 +2,28 @@
 
 All notable changes to **Velox Overlay** are documented in this file.
 
+## [1.3.0] - 2026-12-29
+
+### Added
+- **Universal Series Glossary (`glossary`):** Enforce recurring character names, honorifics, and manga/game terminology consistently across **Offline INT8**, **Ultra-Lite**, and **BYOK / Ollama** via `GlossaryTranslator` and BYOK prompt injection, with an interactive editor in the Desktop Control Center.
+- **Manga Sound-Effect (SFX) Toggle (`translate_sfx`):** Toggleable in *Manga & Webtoon Mode* to translate or skip standalone Japanese katakana and Latin comic onomatopoeia (`ゴゴゴ`, `BOOM!!`, etc.) without affecting dialogue bubbles.
+- **Complete Codebase & API Documentation:** Added `docs/CODEBASE_GUIDE.md` (module map, 5-thread concurrency diagram, end-to-end frame lifecycle, and contributor edit map) plus 100% public Rust function `///` documentation across all `src/` and `src-tauri/` modules.
+
+### Improved
+- **MangaOCR Whole-Bubble Clustering & Aspect Preservation:** Groups adjacent DBNet detections into unified right-to-left speech-bubble crops (`cluster_dbnet_boxes_into_manga_bubbles`, up to 96 bubbles) before `224x224` aspect-preserving ViT letterboxing, matching `manga-ocr-base` training distribution instead of feeding fragmented single lines.
+- **PaddleOCR Dark-Bubble Polarity Inversion & Vertical CJK Recovery:** Expands low-confidence retries to medium/large stylized comic lettering (up to 64 crops), automatically detects white-on-black narration boxes for polarity-inverted retries, and retries unrotated orientation on tall vertical CJK strips.
+- **In-Bubble Oval Manga Masks & Typography:** Clamps measured speech-bubble masks strictly inside raycasted bubble walls with smooth oval/capsule corner rounding (`manga_oval_corner_radius`) and `SemiBold` DirectWrite typography.
+- **Comic OCR Cleanup & Page-Level BYOK Prompting:** Repairs comic `l`→`I` pronouns and ALL-CAPS `0`→`O` swaps, preserves valid unit/chapter tokens (`500yen`, `3am`, `Ch1`), collapses elongated comic cries (`NOOOOO!!` → `No!!`, `W-W-WHAAAAT?!` → `What?!`) during multi-language unchanged-echo retries, strips trailing NMT n-gram repetition loops cleanly, normalizes manga punctuation before SentencePiece encoding, raises NMT sentence split chunks to 260 chars, and adds bounded 12–16 bubble BYOK batching with resilient JSON array/object parsing.
+
+### Fixed
+- **Half-Page Translation Stall Elimination (5 State-Machine Fixes):**
+  - Deferred `last_full_clean_sig` promotion (`pending_full_clean_sig`) until `is_final_wave` actually completes cleanly so interrupted multi-wave scans never lock a page half-translated.
+  - Added automatic `incomplete_scan_retry` recovery whenever an NMT wave aborts mid-page or fails delivery.
+  - Upgraded `is_final_wave` channel delivery from a single `250 ms` drop-on-timeout to bounded epoch-checked retries (`10 × 200 ms`).
+  - Fixed `ScrollTracker::reconcile_scan_results_full` clearing `viewport_has_unscanned_gaps` even when `comp_shift_l1 > 24 px` or edge-clipped bubbles were deferred during the scan, and tightened post-scroll full re-snap cadence (`500 px` → `360 px`).
+  - Increased follow-up Offline NMT wave batch size (`8` → `12`) to reduce multi-wave interruption windows on dense pages.
+- **Ultra-Lite HTTP 429 MyMemory Fallback:** Fixed delimiter corruption and hardcoded `"en"` source detection on HTTP 429 by falling back per-item with automatic source-language detection.
+
 ## [1.2.0] - 2026-12-16
 
 ### Added

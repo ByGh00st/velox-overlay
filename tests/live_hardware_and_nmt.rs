@@ -431,6 +431,7 @@ fn live_overlay_window_and_dcomp_render() {
         generation: 1,
         enabled: true,
         paused: false,
+        manga_mode: false,
         screen_width: ow,
         screen_height: oh,
         now_ms: 200,
@@ -438,6 +439,7 @@ fn live_overlay_window_and_dcomp_render() {
         baked_scroll_y: 0.0,
         blocks: vec![TrackedBlock {
             id: 1,
+            scan_id: 0,
             rect: RectF::new(80.0, 80.0, 360.0, 36.0),
             source_hash: 1,
             source_text: "Real-time translation active".to_string(),
@@ -445,6 +447,7 @@ fn live_overlay_window_and_dcomp_render() {
             bg_color: RgbaColor::DARK_BG,
             fg_color: RgbaColor::LIGHT_TEXT,
             avg_line_height: 22.0,
+            bubble_bounds: None,
             max_expand_w: 0.0,
             max_expand_h: 0.0,
             created_at_ms: 0,
@@ -584,6 +587,7 @@ fn live_dcomp_vsync_multi_frame_sync_stress() {
         } else {
             vec![TrackedBlock {
                 id: 1,
+                scan_id: 0,
                 rect: RectF::new(120.0, 120.0 + (frame as f32 * 6.0), 420.0, 44.0),
                 source_hash: 7,
                 source_text: "Frame sync verification".to_string(),
@@ -591,6 +595,7 @@ fn live_dcomp_vsync_multi_frame_sync_stress() {
                 bg_color: RgbaColor::DARK_BG,
                 fg_color: RgbaColor::LIGHT_TEXT,
                 avg_line_height: 22.0,
+                bubble_bounds: None,
                 max_expand_w: 0.0,
                 max_expand_h: 0.0,
                 created_at_ms: 0,
@@ -602,6 +607,7 @@ fn live_dcomp_vsync_multi_frame_sync_stress() {
             generation: frame + 1,
             enabled: true,
             paused: frame == 12,
+            manga_mode: false,
             screen_width: ow,
             screen_height: oh,
             now_ms: frame * 16,
@@ -803,6 +809,7 @@ fn live_phase1_phase2_parity_and_benchmarks() {
             generation: 1,
             enabled: true,
             paused: false,
+            manga_mode: false,
             screen_width: ow,
             screen_height: oh,
             now_ms: 500,
@@ -811,6 +818,7 @@ fn live_phase1_phase2_parity_and_benchmarks() {
             blocks: (0..12)
                 .map(|i| TrackedBlock {
                     id: i + 1,
+                    scan_id: 0,
                     rect: RectF::new(140.0, 80.0 + (i as f32) * 72.0, 640.0, 52.0),
                     source_hash: i + 100,
                     source_text: format!("Paragraph {i} source text"),
@@ -820,6 +828,7 @@ fn live_phase1_phase2_parity_and_benchmarks() {
                     bg_color: RgbaColor::DARK_BG,
                     fg_color: RgbaColor::LIGHT_TEXT,
                     avg_line_height: 20.0,
+                    bubble_bounds: None,
                     max_expand_w: 0.0,
                     max_expand_h: 0.0,
                     created_at_ms: 0,
@@ -1429,6 +1438,7 @@ fn live_dcomp_viewport_clip_and_dwmflush_scroll_latency() {
         generation: 1,
         enabled: true,
         paused: false,
+        manga_mode: false,
         screen_width: ow,
         screen_height: oh,
         now_ms: 200,
@@ -1436,6 +1446,7 @@ fn live_dcomp_viewport_clip_and_dwmflush_scroll_latency() {
         baked_scroll_y: 0.0,
         blocks: vec![TrackedBlock {
             id: 1,
+            scan_id: 0,
             rect: RectF::new(120.0, 200.0, 420.0, 28.0),
             source_hash: 1,
             source_text: "Scroll viewport clipping verified".to_string(),
@@ -1443,6 +1454,7 @@ fn live_dcomp_viewport_clip_and_dwmflush_scroll_latency() {
             bg_color: RgbaColor::DARK_BG,
             fg_color: RgbaColor::LIGHT_TEXT,
             avg_line_height: 18.0,
+            bubble_bounds: None,
             max_expand_w: 0.0,
             max_expand_h: 0.0,
             created_at_ms: 0,
@@ -1932,8 +1944,10 @@ fn live_whisper_onnx_transcribes_real_speech_and_rejects_silence() {
         .expect("no data chunk in WAV");
     let pcm_bytes = &raw[data_pos + 8..];
     let pcm_16k: Vec<f32> = pcm_bytes
-        .chunks_exact(2)
-        .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.0)
         .collect();
 
     let rec =

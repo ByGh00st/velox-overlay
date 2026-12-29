@@ -25,6 +25,7 @@ pub struct UltraLiteTranslator {
 }
 
 impl UltraLiteTranslator {
+    /// Creates a keep-alive HTTPS batch translator for `source_lang -> target_lang` with automatic 429 fallback.
     pub fn new(source_lang: &str, target_lang: &str) -> Self {
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::NativeTls)
@@ -46,7 +47,7 @@ impl UltraLiteTranslator {
         }
     }
 
-    fn request_translate(&self, payload: &str) -> Result<String, TranslateError> {
+    fn request_gtx(&self, payload: &str) -> Result<String, TranslateError> {
         let encoded = percent_encode_utf8(payload);
         let url = format!(
             "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t",
@@ -72,17 +73,21 @@ impl UltraLiteTranslator {
                 })?;
                 parse_gtx_response(&body)
             }
-            Err(ureq::Error::StatusCode(429)) => {
-                // Automatic fallback when Google GTX rate-limits the client IP.
-                self.request_mymemory(payload)
-            }
             Err(other) => Err(map_request_error(other)),
+        }
+    }
+
+    fn request_translate_single(&self, payload: &str) -> Result<String, TranslateError> {
+        match self.request_gtx(payload) {
+            Ok(res) => Ok(res),
+            Err(TranslateError::RateLimited) => self.request_mymemory(payload),
+            Err(other) => Err(other),
         }
     }
 
     fn request_mymemory(&self, payload: &str) -> Result<String, TranslateError> {
         let src = if self.source_lang.eq_ignore_ascii_case("auto") {
-            "en"
+            crate::lang_detect::detect_language(payload).unwrap_or("en")
         } else {
             self.source_lang.as_str()
         };
@@ -136,7 +141,7 @@ impl Translator for UltraLiteTranslator {
         if trimmed.is_empty() {
             return Ok(String::new());
         }
-        self.request_translate(trimmed)
+        self.request_translate_single(trimmed)
     }
 
     fn translate_batch(&self, texts: &[String]) -> Result<Vec<String>, TranslateError> {
@@ -182,7 +187,18 @@ impl UltraLiteTranslator {
             return Ok(());
         }
         let joined = chunk.join(BATCH_DELIM);
-        let translated_joined = self.request_translate(&joined)?;
+        let translated_joined = match self.request_gtx(&joined) {
+            Ok(res) => res,
+            Err(TranslateError::RateLimited) => {
+                // Never feed `[[[VX9]]]` batch-delimited text into MyMemory's 380-byte chunker;
+                // translate each item individually via MyMemory with per-item language detection.
+                for item in chunk {
+                    out.push(self.request_mymemory(item)?);
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         let parts = split_batch_tolerant(&translated_joined);
 
         if parts.len() == chunk.len() {
@@ -198,9 +214,15 @@ impl UltraLiteTranslator {
     }
 }
 
-/// Splits a batch translation response by `[[[VX9]]]` tolerating case changes or spaces
-/// introduced by translation engines (e.g. `[[[ VX9 ]]]`, `[[[vx9]]]`).
+/// Splits a batch translation response by `[[[VX9]]]` tolerating case changes, spaces, or
+/// fullwidth CJK brackets introduced by translation engines (`[[[ VX 9 ]]]`, `［［［VX9］］］`).
 fn split_batch_tolerant(text: &str) -> Vec<String> {
+    let normalized = if text.contains('［') || text.contains('］') {
+        std::borrow::Cow::Owned(text.replace('［', "[").replace('］', "]"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let text = normalized.as_ref();
     let mut parts = Vec::new();
     let mut seg_start = 0usize;
     let mut cursor = 0usize;

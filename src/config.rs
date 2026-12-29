@@ -42,6 +42,8 @@ pub enum OcrEngineMode {
     /// Dedicated Japanese MangaOCR ViT+BERT ONNX model trained on Manga109 for dense furigana,
     /// vertical bubbles, brush fonts, and screentones.
     MangaOcr,
+    /// WinRT first, with PaddleOCR assistance only for empty or fragmented regions.
+    Hybrid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -53,10 +55,12 @@ pub struct CaptureRegion {
 }
 
 impl CaptureRegion {
+    /// Converts this persisted region into a physical-pixel [`crate::types::RectF`].
     pub fn to_rect_f(self) -> crate::types::RectF {
         crate::types::RectF::new(self.x, self.y, self.width, self.height)
     }
 
+    /// Constructs a serializable capture region from a physical-pixel [`crate::types::RectF`].
     pub fn from_rect_f(r: crate::types::RectF) -> Self {
         Self {
             x: r.x,
@@ -65,6 +69,12 @@ impl CaptureRegion {
             height: r.height,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlossaryEntry {
+    pub source: String,
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +94,13 @@ pub struct AppConfig {
     /// Enables vertical right-to-left Manga speech-bubble clustering and bubble widening.
     #[serde(default)]
     pub manga_mode: bool,
+    /// When `true` (default), translates standalone manga sound effects (SFX) as well as dialogue.
+    /// When `false` (MangaSumi-style SFX toggle), skips standalone onomatopoeia to keep art clean.
+    #[serde(default = "default_translate_sfx")]
+    pub translate_sfx: bool,
+    /// Per-series character name and terminology glossary enforced across Offline, UltraLite, and BYOK.
+    #[serde(default)]
+    pub glossary: Vec<GlossaryEntry>,
     /// Enables Cinema & Game Subtitle Mode: fast 200ms lower-band polling, zero camera-pan
     /// velocity suppression, and stable high-contrast subtitle pill rendering for fullscreen
     /// games and movies.
@@ -197,6 +214,8 @@ impl Default for AppConfig {
             ocr_engine: OcrEngineMode::WinRt,
             paddle_high_accuracy_det: false,
             manga_mode: false,
+            translate_sfx: default_translate_sfx(),
+            glossary: Vec::new(),
             subtitle_mode: false,
             audio_caption_mode: false,
             audio_device_id: None,
@@ -214,7 +233,7 @@ impl Default for AppConfig {
             capture_region: None,
             target_fps: 60,
             scroll_velocity_threshold_px: 2.5,
-            settle_delay_ms: 110,
+            settle_delay_ms: 65,
             idle_rescan_ms: 1200,
             cache_capacity: 4_096,
             max_decode_tokens: 128,
@@ -239,10 +258,13 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Returns the persisted JSON config path (`%LOCALAPPDATA%\velox-overlay\config.json`).
     pub fn config_path() -> PathBuf {
         default_app_data_dir().join("config.json")
     }
 
+    /// Loads `config.json` from disk, migrates legacy defaults, sanitizes bounds, or builds an
+    /// auto-tuned hardware profile default on first launch.
     pub fn load_or_default() -> Result<Self, AppError> {
         let path = Self::config_path();
         if !path.exists() {
@@ -264,10 +286,10 @@ impl AppConfig {
                 .join("models")
                 .join("firefox-en-tr-int8");
         }
-        // Migrate overly aggressive legacy scroll settle (35ms caused mid-wheel-scroll OCR churn)
-        // and short 20s idle ONNX unload to stable reading defaults.
+        // Migrate the old 35ms settle that predated edge-strip scans to the faster stable default,
+        // plus the short 20s idle ONNX unload to its current default.
         if cfg.settle_delay_ms <= 45 {
-            cfg.settle_delay_ms = 110;
+            cfg.settle_delay_ms = 65;
         }
         if cfg.idle_unload_secs == 20 {
             cfg.idle_unload_secs = 180;
@@ -276,6 +298,7 @@ impl AppConfig {
         Ok(cfg)
     }
 
+    /// Persists the current configuration to `config.json`, creating parent directories as needed.
     pub fn save(&self) -> Result<(), AppError> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
@@ -290,6 +313,7 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Clamps numeric thresholds, validates language codes/hotkeys, and prunes invalid glossary entries.
     pub fn sanitize(&mut self) {
         if !is_valid_source_lang(&self.source_lang) {
             self.source_lang = default_source_lang();
@@ -307,6 +331,14 @@ impl AppConfig {
             self.capture_region = None;
         }
         self.byok_context_window = self.byok_context_window.min(12);
+        self.glossary.retain(|entry| {
+            !entry.source.trim().is_empty() && !entry.target.trim().is_empty()
+        });
+        for entry in &mut self.glossary {
+            entry.source = entry.source.trim().chars().take(80).collect();
+            entry.target = entry.target.trim().chars().take(80).collect();
+        }
+        self.glossary.truncate(256);
         self.target_fps = self.target_fps.clamp(15, 240);
         self.scroll_velocity_threshold_px = self.scroll_velocity_threshold_px.clamp(0.5, 64.0);
         self.settle_delay_ms = self.settle_delay_ms.clamp(20, 1000);
@@ -346,6 +378,10 @@ fn default_context_window() -> usize {
     5
 }
 
+fn default_translate_sfx() -> bool {
+    true
+}
+
 fn default_ocr_model_dir() -> PathBuf {
     default_app_data_dir().join("ocr-models").join("ppocr-v5")
 }
@@ -354,6 +390,7 @@ fn default_audio_model_dir() -> PathBuf {
     default_app_data_dir().join("audio-models")
 }
 
+/// Returns the root application data directory (`%LOCALAPPDATA%\velox-overlay` on Windows).
 pub fn default_app_data_dir() -> PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         PathBuf::from(local_app_data).join("velox-overlay")

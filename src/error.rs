@@ -27,6 +27,11 @@ pub enum OcrError {
     ModelDownload(#[from] TranslateError),
     #[error("invalid pixel buffer length: expected {expected} bytes, got {actual}")]
     InvalidBufferSize { expected: usize, actual: usize },
+    #[error("Windows OCR {operation} timed out after {timeout_ms} ms")]
+    WinRtTimeout {
+        operation: &'static str,
+        timeout_ms: u64,
+    },
     #[error("WinRT OCR error: {0}")]
     WinRt(#[from] windows::core::Error),
 }

@@ -60,6 +60,16 @@ pub fn is_already_target_language(text: &str, source_lang: &str, target_lang: &s
         .map(|(_, &s)| s)
         .fold(0.0f32, f32::max);
 
+    // English is the common source for GitHub prose. OCR can turn one Latin glyph into `ı` or
+    // expose technical identifiers that accidentally score as Turkish; require multiple
+    // independent Turkish signals before suppressing an explicitly English source line.
+    if source == "en" && target == "tr" {
+        // This must be a terminal decision. Falling through to the generic Turkish score guard
+        // below reclassified ordinary English paragraphs as Turkish despite the explicit source
+        // language (seen on Gutenberg: 483, 295, and 215 character paragraphs were dropped).
+        return has_strong_turkish_evidence(trimmed, target_score, scores[0], best_other_score);
+    }
+
     // When targeting Turkish (`tr`), short Turkish UI labels / chat phrases with zero competing
     // language hits (e.g. `"Masaüstü"`, `"dosyayı derle"`, `"Bilgisayar Tarihini Güncelle"`) OR
     // mixed Turkish+tech titles carrying >= 2 unambiguous Turkish diacritics (`ğ, ş, ç, ö, ü`)
@@ -82,6 +92,99 @@ pub fn is_already_target_language(text: &str, source_lang: &str, target_lang: &s
     let min_score = if word_count <= 3 { 2.0 } else { 3.0 };
 
     target_score >= min_score && target_score > best_other_score * margin
+}
+
+fn has_strong_turkish_evidence(
+    text: &str,
+    target_score: f32,
+    en_score: f32,
+    best_other_score: f32,
+) -> bool {
+    let lower = lowercase_turkish_aware(text);
+    let tokens: Vec<String> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    // Exclude high-frequency ASCII words that collide with common English prose/names (`her`,
+    // `ben`, `var`, `sen`, `ama`, `hem`, `ara`) from standalone Turkish lexical counting so
+    // pure English like `"She told her mother and her sister"` is never misclassified as Turkish.
+    const ENGLISH_AMBIGUOUS_TR: &[&str] = &["her", "var", "ben", "sen", "ama", "hem", "ara", "bul"];
+    let turkish_lexical_words = tokens
+        .iter()
+        .filter(|word| {
+            let ascii = fold_turkish_ascii(word);
+            if ENGLISH_AMBIGUOUS_TR.contains(&ascii.as_str()) {
+                return false;
+            }
+            let accusative_stem = ["yi", "yu", "ya", "ye"]
+                .iter()
+                .find_map(|suffix| ascii.strip_suffix(suffix));
+            TR_WORDS.contains(&word.as_str())
+                || TR_ASCII_WORDS.contains(&ascii.as_str())
+                || accusative_stem
+                    .is_some_and(|stem| TR_WORDS.contains(&stem) || TR_ASCII_WORDS.contains(&stem))
+        })
+        .count();
+    let morphology_signals = tokens
+        .iter()
+        .filter(|word| {
+            let ascii = fold_turkish_ascii(word);
+            // Skip English `-ince` words (`since`, `prince`, `convince`, `province`).
+            if ascii.ends_with("ince") && !word.chars().any(|c| matches!(c, 'ı' | 'İ' | 'ğ' | 'ş' | 'ç' | 'ö' | 'ü')) {
+                return false;
+            }
+            word.chars().count() >= 5
+                && TR_SUFFIXES.iter().any(|suffix| {
+                    word.ends_with(suffix) || ascii.ends_with(suffix)
+                })
+        })
+        .count();
+    let exclusive_diacritics = text
+        .chars()
+        .filter(|c| matches!(c, 'ğ' | 'Ğ' | 'ş' | 'Ş'))
+        .count();
+    let shared_diacritics = text
+        .chars()
+        .filter(|c| matches!(c, 'ç' | 'Ç' | 'ö' | 'Ö' | 'ü' | 'Ü'))
+        .count();
+
+    let min_exclusive = if tokens.len() <= 2
+        && turkish_lexical_words == 0
+        && morphology_signals == 0
+    {
+        2
+    } else {
+        1
+    };
+
+    if exclusive_diacritics >= min_exclusive {
+        return true;
+    }
+    // Single unambiguous Turkish UI word (`"Masaüstü"`, `"Türkçe"`, `"Sıfırla"`, `"Ayarlar"`),
+    // or 2-word Turkish auxiliary verb phrase (`"Dikkat et"`, `"Devam et"`, `"Kabul et"`,
+    // `"Kontrol et"`) where `et`/`ol`/`yap` collides with French `"et"` but English score is 0.
+    if tokens.len() == 1
+        && (shared_diacritics >= 1 && target_score >= 2.5
+            || (turkish_lexical_words >= 1 && best_other_score <= 0.01 && target_score >= 2.0))
+    {
+        return true;
+    }
+    if tokens.len() == 2
+        && turkish_lexical_words >= 1
+        && en_score <= 0.01
+        && matches!(
+            tokens[1].as_str(),
+            "et" | "ol" | "yap" | "ver" | "al" | "kal" | "edin" | "ediniz"
+        )
+    {
+        return true;
+    }
+    let tr_dominates = best_other_score <= 0.01 || target_score > best_other_score * 1.25;
+    tr_dominates
+        && (turkish_lexical_words >= 2
+            || morphology_signals >= 2
+            || (shared_diacritics >= 2 && target_score >= 3.0))
 }
 
 /// Identifies the most likely language code among the 19 supported languages for `text`,
@@ -359,7 +462,14 @@ fn score_latin_languages(text: &str) -> ([f32; 10], usize, usize, usize) {
             scores[0] += 2.2;
         }
         if TR_WORDS.contains(&ws) || TR_ASCII_WORDS.contains(&wa) {
-            scores[1] += 2.5;
+            // Avoid letting English-ambiguous ASCII words (`her`, `var`, `ben`) outscore English
+            // in English prose like `"The prince tried to convince her"`.
+            let tr_weight = if matches!(wa, "her" | "var" | "ben") {
+                1.0
+            } else {
+                2.5
+            };
+            scores[1] += tr_weight;
         }
         if DE_WORDS.contains(&ws) {
             scores[2] += 2.3;
@@ -388,9 +498,14 @@ fn score_latin_languages(text: &str) -> ([f32; 10], usize, usize, usize) {
 
         // High-precision morphological suffixes (require length >= 5 to avoid short-word noise).
         if raw.chars().count() >= 5 {
-            if TR_SUFFIXES
-                .iter()
-                .any(|suf| ws.ends_with(suf) || wa.ends_with(suf))
+            let is_english_ince_false_friend = matches!(
+                wa,
+                "since" | "prince" | "convince" | "province" | "evince" | "mince" | "wince" | "quince"
+            );
+            if !is_english_ince_false_friend
+                && TR_SUFFIXES
+                    .iter()
+                    .any(|suf| ws.ends_with(suf) || wa.ends_with(suf))
             {
                 scores[1] += 1.7;
             }
@@ -590,6 +705,7 @@ const TR_WORDS: &[&str] = &[
     "ekle",
     "kaldır",
     "devam",
+    "dikkat",
     "geri",
     "ileri",
     "önceki",
@@ -1530,6 +1646,26 @@ mod tests {
     }
 
     #[test]
+    fn explicit_english_prose_with_inline_identifiers_is_not_guarded_as_turkish() {
+        for text in [
+            "The ZipFileEntry::with_reader helper checks enforce_header_consistency(true) before returning a valid entry.",
+            "GitHub accepted the patch, but the exact-length read still needs a regression test.",
+            "Unsupported values should remain unchanged until the parser validates the record.",
+        ] {
+            assert!(
+                !is_already_target_language(text, "en", "tr"),
+                "English source must be translated: {text}"
+            );
+            assert!(
+                !is_already_target_language(text, "auto", "tr"),
+                "auto-source English must be translated: {text}"
+            );
+        }
+        assert!(is_already_target_language("Masaüstü", "en", "tr"));
+        assert!(is_already_target_language("dosyayı derle", "en", "tr"));
+    }
+
+    #[test]
     fn universally_prevents_same_language_across_all_major_languages() {
         // English -> English blocked, but English -> Turkish allowed
         assert!(is_already_target_language(
@@ -1649,5 +1785,23 @@ mod tests {
             "auto",
             "hi"
         ));
+    }
+
+    #[test]
+    fn english_manga_sentences_with_her_or_since_are_not_misclassified_as_turkish() {
+        assert!(!is_already_target_language(
+            "Tell her I gave her the book since yesterday",
+            "auto",
+            "tr"
+        ));
+        assert!(!is_already_target_language(
+            "The prince tried to convince her",
+            "auto",
+            "tr"
+        ));
+        // Real Turkish UI words and sentences remain accurately detected.
+        assert!(is_already_target_language("Masaüstü", "auto", "tr"));
+        assert!(is_already_target_language("Türkçe", "auto", "tr"));
+        assert!(is_already_target_language("Sıfırla", "auto", "tr"));
     }
 }

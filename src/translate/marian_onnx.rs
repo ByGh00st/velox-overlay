@@ -64,6 +64,7 @@ struct VocabMaps {
 struct SpmUnigramTokenizer {
     pieces: HashMap<String, (i64, f32)>,
     byte_ids: [i64; 256],
+    has_byte_fallback: bool,
     unk_id: i64,
     max_piece_bytes: usize,
 }
@@ -77,15 +78,23 @@ impl SpmUnigramTokenizer {
         let bytes = std::fs::read(spm_path)?;
         let parsed = parse_sentencepiece_proto(&bytes)?;
         let mut pieces = HashMap::with_capacity(parsed.len());
-        let mut byte_ids = [unk_id; 256];
+        let mut byte_ids = [-1i64; 256];
+        let mut has_byte_fallback = false;
         let mut max_piece_bytes = 1usize;
 
         for (idx, (piece, score, ptype)) in parsed.into_iter().enumerate() {
-            let model_id = src_vocab.get(&piece).copied().unwrap_or(idx as i64);
+            let model_id = if src_vocab.is_empty() {
+                idx as i64
+            } else if let Some(&id) = src_vocab.get(&piece) {
+                id
+            } else {
+                continue;
+            };
             if ptype == 6
                 && let Some(b) = parse_byte_piece(&piece)
             {
                 byte_ids[b as usize] = model_id;
+                has_byte_fallback = true;
                 continue;
             }
             // Type 1 = NORMAL, Type 4 = USER_DEFINED (exclude CONTROL/UNKNOWN/UNUSED).
@@ -99,18 +108,20 @@ impl SpmUnigramTokenizer {
         Ok(Self {
             pieces,
             byte_ids,
+            has_byte_fallback,
             unk_id,
             max_piece_bytes: max_piece_bytes.min(64),
         })
     }
 
     fn encode(&self, text: &str, eos_id: i64) -> Vec<i64> {
-        // SentencePiece `nmt_nfkc` normalizer: trim + collapse whitespace + `▁` prefix.
+        // Normalize typographic quotes, dashes, ellipsis, PDF ligatures, fullwidth ASCII, and
+        // zero-width characters before SentencePiece `nmt_nfkc` normalizer.
         let mut norm = String::with_capacity(text.len() + 8);
         let mut in_ws = false;
         let mut has_any = false;
-        for ch in text.chars() {
-            if ch.is_whitespace() {
+        let mut push_piece_char = |c: char| {
+            if c.is_whitespace() {
                 if has_any {
                     in_ws = true;
                 }
@@ -122,7 +133,69 @@ impl SpmUnigramTokenizer {
                     norm.push('\u{2581}');
                     in_ws = false;
                 }
-                norm.push(ch);
+                norm.push(c);
+            }
+        };
+        for ch in text.chars() {
+            match ch {
+                '\u{200B}' | '\u{00AD}' | '\u{FEFF}' | '♪' | '♫' | '♥' | '♡' | '★' | '☆' => {}
+                '\u{2019}' | '\u{2018}' | '\u{02BC}' => push_piece_char('\''),
+                '\u{201C}' | '\u{201D}' | '「' | '」' | '『' | '』' => push_piece_char('"'),
+                '【' | '〔' => push_piece_char('['),
+                '】' | '〕' => push_piece_char(']'),
+                '〜' | '～' => push_piece_char('~'),
+                '・' => push_piece_char(' '),
+                '‼' => {
+                    push_piece_char('!');
+                    push_piece_char('!');
+                }
+                '⁉' => {
+                    push_piece_char('!');
+                    push_piece_char('?');
+                }
+                '⁈' => {
+                    push_piece_char('?');
+                    push_piece_char('!');
+                }
+                '\u{2011}' | '\u{2212}' => push_piece_char('-'),
+                '\u{2026}' => {
+                    push_piece_char('.');
+                    push_piece_char('.');
+                    push_piece_char('.');
+                }
+                '\u{2014}' | '\u{2013}' => {
+                    push_piece_char(' ');
+                    push_piece_char('-');
+                    push_piece_char(' ');
+                }
+                '\u{FB00}' => {
+                    push_piece_char('f');
+                    push_piece_char('f');
+                }
+                '\u{FB01}' => {
+                    push_piece_char('f');
+                    push_piece_char('i');
+                }
+                '\u{FB02}' => {
+                    push_piece_char('f');
+                    push_piece_char('l');
+                }
+                '\u{FB03}' => {
+                    push_piece_char('f');
+                    push_piece_char('f');
+                    push_piece_char('i');
+                }
+                '\u{FB04}' => {
+                    push_piece_char('f');
+                    push_piece_char('f');
+                    push_piece_char('l');
+                }
+                '\u{FF01}'..='\u{FF5E}' => {
+                    if let Some(ascii) = char::from_u32(ch as u32 - 0xFEE0) {
+                        push_piece_char(ascii);
+                    }
+                }
+                other => push_piece_char(other),
             }
         }
         if norm.is_empty() {
@@ -183,11 +256,15 @@ impl SpmUnigramTokenizer {
         for (s, e, opt_id) in spans {
             if let Some(id) = opt_id {
                 ids.push(id);
-            } else {
+            } else if self.has_byte_fallback {
                 for &b in &norm.as_bytes()[s..e] {
                     let bid = self.byte_ids[b as usize];
                     ids.push(if bid >= 0 { bid } else { self.unk_id });
                 }
+            } else {
+                // Without `<0xXX>` byte-fallback pieces, emit a single `<unk>` per unknown char
+                // instead of 3-4 consecutive `<unk>` tokens that trigger decoder stalls.
+                ids.push(self.unk_id);
             }
         }
         if ids.is_empty() {
@@ -521,6 +598,7 @@ impl MarianOnnxTranslator {
         })
     }
 
+    /// Returns the underlying ONNX model family (`FirefoxBergamotInt8`, `OpusMtInt8`, or `LegacyOpusMtQ4`).
     pub fn format(&self) -> ModelFormat {
         self.format
     }
@@ -553,6 +631,7 @@ impl MarianOnnxTranslator {
         trim_process_working_set();
     }
 
+    /// Returns `true` while ONNX encoder/decoder sessions are currently resident in RAM.
     pub fn is_loaded(&self) -> bool {
         self.sessions.lock().is_some()
     }
@@ -845,11 +924,8 @@ impl MarianOnnxTranslator {
             }
             generated.push(tok as u32);
             next_tok = tok;
-            if generated.len() >= 6
-                && generated[generated.len() - 6..]
-                    .iter()
-                    .all(|&t| t == generated[generated.len() - 1])
-            {
+            if has_trailing_ngram_repetition(&generated) {
+                trim_trailing_ngram_repetition(&mut generated);
                 break;
             }
 
@@ -1126,8 +1202,8 @@ impl MarianOnnxTranslator {
                     } else {
                         generated[b].push(tok as u32);
                         next_tokens[b] = tok;
-                        let g = &generated[b];
-                        if g.len() >= 6 && g[g.len() - 6..].iter().all(|&t| t == g[g.len() - 1]) {
+                        if has_trailing_ngram_repetition(&generated[b]) {
+                            trim_trailing_ngram_repetition(&mut generated[b]);
                             finished[b] = true;
                             next_tokens[b] = self.pad_token_id;
                         }
@@ -1167,7 +1243,15 @@ impl MarianOnnxTranslator {
             return Ok(String::new());
         }
         if self.format == ModelFormat::FirefoxBergamotInt8 {
-            return self.translate_bergamot_seq_locked(sessions, &seq);
+            let chunks = split_source_ids_with_eos(&seq, 112, self.eos_token_id);
+            let mut translated = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                let text = self.translate_bergamot_seq_locked(sessions, &chunk)?;
+                if !text.trim().is_empty() {
+                    translated.push(text);
+                }
+            }
+            return Ok(translated.join(" "));
         }
         let mut out = self.translate_micro_batch_locked(sessions, &[seq])?;
         Ok(out.pop().unwrap_or_default())
@@ -1228,6 +1312,7 @@ pub struct MultiPairOfflineTranslator {
 }
 
 impl MultiPairOfflineTranslator {
+    /// Resolves and initializes a direct 1-hop or automatic 2-hop English pivot offline translator for `source_lang -> target_lang`.
     pub fn load_for_pair(
         model_dir: &Path,
         source_lang: &str,
@@ -1291,10 +1376,12 @@ impl MultiPairOfflineTranslator {
         }
     }
 
+    /// Returns the resolved offline routing plan (`Direct`, `Pivot`, or `Unsupported`).
     pub fn route(&self) -> &OfflineRoute {
         &self.route
     }
 
+    /// Returns how many ONNX pair sessions (`0`, `1`, or `2`) are currently loaded in memory.
     pub fn active_pair_count(&self) -> usize {
         let mut n = usize::from(self.hop1.is_loaded());
         if let Some(ref h2) = self.hop2
@@ -1305,6 +1392,7 @@ impl MultiPairOfflineTranslator {
         n
     }
 
+    /// Pre-loads hop-1 (and hop-2 for pivot routes) ONNX sessions off the critical path.
     pub fn warmup(&self) {
         self.hop1.warmup();
         if let Some(ref h2) = self.hop2 {
@@ -1312,6 +1400,7 @@ impl MultiPairOfflineTranslator {
         }
     }
 
+    /// Unloads idle hop-1/hop-2 ONNX sessions and trims Windows working set once `idle_limit` elapses.
     pub fn maybe_unload_if_idle(&self, idle_limit: Duration) -> bool {
         let u1 = self.hop1.maybe_unload_if_idle(idle_limit);
         let u2 = self
@@ -1321,6 +1410,7 @@ impl MultiPairOfflineTranslator {
         u1 || u2
     }
 
+    /// Immediately evicts all loaded hop-1/hop-2 ONNX sessions and trims process working set.
     pub fn unload_now(&self) {
         self.hop1.unload_now();
         if let Some(ref h2) = self.hop2 {
@@ -1440,7 +1530,7 @@ impl Translator for MarianOnnxTranslator {
     }
 
     fn translate_one(&self, text: &str) -> Result<String, TranslateError> {
-        let chunks = split_text_for_nmt(text, 220);
+        let chunks = split_text_for_nmt(text, 260);
         if chunks.is_empty() {
             return Ok(String::new());
         }
@@ -1470,12 +1560,12 @@ impl Translator for MarianOnnxTranslator {
             return Ok(vec![self.translate_one(&texts[0])?]);
         }
 
-        // Split long multi-sentence paragraphs into sentence-sized chunks (<= 220 chars) so
-        // student NMT models never truncate at 255 tokens or cut off at `max_decode_tokens`.
+        // Split long multi-sentence paragraphs into sentence-sized chunks (<= 260 chars) so
+        // student NMT models keep full speech-bubble context without hitting token truncation.
         let mut chunk_encoded: Vec<(usize, Vec<i64>)> = Vec::with_capacity(texts.len() * 2);
         let mut per_item_parts: Vec<Vec<String>> = vec![Vec::new(); texts.len()];
         for (idx, text) in texts.iter().enumerate() {
-            for chunk in split_text_for_nmt(text, 220) {
+            for chunk in split_text_for_nmt(text, 260) {
                 let ids = self.encode_to_model_ids(&chunk)?;
                 if !ids.is_empty() {
                     chunk_encoded.push((idx, ids));
@@ -1494,9 +1584,11 @@ impl Translator for MarianOnnxTranslator {
 
         if self.format == ModelFormat::FirefoxBergamotInt8 {
             for (orig_idx, ids) in &chunk_encoded {
-                let tr = self.translate_bergamot_seq_locked(sessions, ids)?;
-                if !tr.trim().is_empty() {
-                    per_item_parts[*orig_idx].push(tr);
+                for token_chunk in split_source_ids_with_eos(ids, 112, self.eos_token_id) {
+                    let tr = self.translate_bergamot_seq_locked(sessions, &token_chunk)?;
+                    if !tr.trim().is_empty() {
+                        per_item_parts[*orig_idx].push(tr);
+                    }
                 }
             }
             return Ok(per_item_parts.into_iter().map(|p| p.join(" ")).collect());
@@ -1522,21 +1614,68 @@ impl Translator for MarianOnnxTranslator {
     }
 }
 
-/// Splits long multi-sentence paragraphs into clean sentence-sized chunks (`<= max_chars`)
-/// preserving common English abbreviations (`Mr.`, `Mrs.`, `Dr.`, `St.`, `vs.`, `e.g.`, `i.e.`).
-/// Guarantees zero token truncation and full-paragraph translation fidelity on student NMT models.
+/// Breaks 1-gram (6x) and 2..=4-gram (3x) consecutive decoder repetition loops cleanly.
+#[inline]
+fn has_trailing_ngram_repetition(tokens: &[u32]) -> bool {
+    let n = tokens.len();
+    if n >= 6 && tokens[n - 6..].iter().all(|&t| t == tokens[n - 1]) {
+        return true;
+    }
+    for gram in 2..=4 {
+        if n >= gram * 3 {
+            let a = &tokens[n - gram..];
+            let b = &tokens[n - gram * 2..n - gram];
+            let c = &tokens[n - gram * 3..n - gram * 2];
+            if a == b && b == c {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strips duplicated trailing n-grams down to a single clean occurrence when a decoder
+/// repetition loop triggers, preventing garbled `"ve ve ve ve ve ve"` tails in the overlay.
+fn trim_trailing_ngram_repetition(tokens: &mut Vec<u32>) {
+    let n = tokens.len();
+    if n >= 6 && tokens[n - 6..].iter().all(|&t| t == tokens[n - 1]) {
+        let rep = tokens[n - 1];
+        let mut keep = n;
+        while keep > 1 && tokens[keep - 1] == rep && tokens[keep - 2] == rep {
+            keep -= 1;
+        }
+        tokens.truncate(keep);
+        return;
+    }
+    for gram in 2..=4 {
+        let len = tokens.len();
+        if len >= gram * 3 {
+            let a = &tokens[len - gram..];
+            let b = &tokens[len - gram * 2..len - gram];
+            let c = &tokens[len - gram * 3..len - gram * 2];
+            if a == b && b == c {
+                tokens.truncate(len - gram * 2);
+                return;
+            }
+        }
+    }
+}
+
+/// Splits long multi-sentence paragraphs into clean sentence-sized chunks (`<= max_chars` Unicode
+/// chars) preserving common English abbreviations (`Mr.`, `Mrs.`, `Dr.`, `St.`, `vs.`, `No.`,
+/// `Vol.`, `Ch.`, `Fig.`, `Inc.`, `Ltd.`) and mid-sentence ellipsis (`"I... didn't know!"`).
 pub fn split_text_for_nmt(text: &str, max_chars: usize) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
     let limit = max_chars.max(60);
-    if trimmed.len() <= limit {
+    if trimmed.chars().count() <= limit {
         return vec![trimmed.to_string()];
     }
 
     // Step 1: Split into individual sentences on ASCII (`. `, `! `, `? `, `; `) and Unicode
-    // CJK/Arabic terminators (`。`, `！`, `？`, `؟`), preserving common abbreviations.
+    // CJK/Arabic terminators (`。`, `！`, `？`, `؟`), preserving abbreviations & mid-sentence `...`.
     let mut sentences: Vec<&str> = Vec::new();
     let mut start = 0usize;
     let mut iter = trimmed.char_indices().peekable();
@@ -1545,8 +1684,13 @@ pub fn split_text_for_nmt(text: &str, max_chars: usize) -> Vec<String> {
         let is_unicode_term = matches!(ch, '。' | '！' | '？' | '؟');
         if is_ascii_term || is_unicode_term {
             let mut end = i + ch.len_utf8();
+            let mut dot_run = usize::from(ch == '.');
             while let Some(&(ni, nch)) = iter.peek() {
-                if matches!(nch, '"' | '\'' | ')' | ']' | '」' | '』' | '）') {
+                if ch == '.' && nch == '.' {
+                    end = ni + nch.len_utf8();
+                    dot_run += 1;
+                    iter.next();
+                } else if matches!(nch, '"' | '\'' | ')' | ']' | '」' | '』' | '）') {
                     end = ni + nch.len_utf8();
                     iter.next();
                 } else {
@@ -1554,8 +1698,15 @@ pub fn split_text_for_nmt(text: &str, max_chars: usize) -> Vec<String> {
                 }
             }
             let next_is_ws = iter.peek().is_some_and(|&(_, c)| c.is_whitespace());
-            let is_abbrev = ch == '.' && ends_with_common_abbrev(&trimmed[start..=i]);
-            if (is_unicode_term || next_is_ws) && !is_abbrev {
+            let is_abbrev = ch == '.' && dot_run == 1 && ends_with_common_abbrev(&trimmed[start..=i]);
+            // Preserve mid-sentence ellipsis (`"I... didn't know"`) when followed by lowercase.
+            let mid_sentence_ellipsis = dot_run >= 2
+                && trimmed[end..]
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_lowercase());
+            if (is_unicode_term || next_is_ws) && !is_abbrev && !mid_sentence_ellipsis {
                 let seg = trimmed[start..end].trim();
                 if !seg.is_empty() {
                     sentences.push(seg);
@@ -1578,25 +1729,31 @@ pub fn split_text_for_nmt(text: &str, max_chars: usize) -> Vec<String> {
         }
     }
 
-    // Step 2: Pack consecutive short sentences up to `limit`, and split any overly long single
-    // sentence cleanly on clause punctuation (`,`, `:`, `—`) or whitespace.
+    // Step 2: Pack consecutive short sentences up to `limit` Unicode chars, and split any overly
+    // long single sentence cleanly on clause punctuation (`,`, `:`, `—`) or whitespace.
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut current_chars = 0usize;
     for sent in sentences {
-        if sent.len() > limit {
+        let sent_chars = sent.chars().count();
+        if sent_chars > limit {
             if !current.is_empty() {
                 out.push(std::mem::take(&mut current));
+                current_chars = 0;
             }
             out.extend(split_long_clause(sent, limit));
             continue;
         }
-        if !current.is_empty() && current.len() + 1 + sent.len() > limit {
+        if !current.is_empty() && current_chars + 1 + sent_chars > limit {
             out.push(std::mem::take(&mut current));
+            current_chars = 0;
         }
         if !current.is_empty() {
             current.push(' ');
+            current_chars += 1;
         }
         current.push_str(sent);
+        current_chars += sent_chars;
     }
     if !current.is_empty() {
         out.push(current);
@@ -1604,10 +1761,35 @@ pub fn split_text_for_nmt(text: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
+/// Splits an already encoded source sequence without losing content and puts an EOS marker on
+/// each independent Firefox Bergamot inference. The model is recurrent and accepts one sequence
+/// per call, so bounded token chunks prevent long paragraph tails from monopolizing the worker.
+fn split_source_ids_with_eos(ids: &[i64], max_tokens: usize, eos: i64) -> Vec<Vec<i64>> {
+    let cap = max_tokens.max(2);
+    if ids.len() <= cap {
+        return vec![ids.to_vec()];
+    }
+    let content = ids.strip_suffix(&[eos]).unwrap_or(ids);
+    let content_cap = cap - 1;
+    let mut chunks: Vec<Vec<i64>> = content
+        .chunks(content_cap)
+        .map(|part| {
+            let mut chunk = Vec::with_capacity(part.len() + 1);
+            chunk.extend_from_slice(part);
+            chunk.push(eos);
+            chunk
+        })
+        .collect();
+    if chunks.is_empty() {
+        chunks.push(vec![eos]);
+    }
+    chunks
+}
+
 fn ends_with_common_abbrev(seg: &str) -> bool {
     const ABBREVS: &[&str] = &[
         "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "St.", "Jr.", "Sr.", "vs.", "etc.", "e.g.", "i.e.",
-        "U.S.", "U.K.",
+        "U.S.", "U.K.", "No.", "Vol.", "Ch.", "Fig.", "Inc.", "Ltd.",
     ];
     ABBREVS.iter().any(|a| seg.ends_with(a))
 }
@@ -1985,6 +2167,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn firefox_token_chunks_keep_every_source_id_and_add_terminal_eos() {
+        let source: Vec<i64> = (1..=140).collect();
+        let mut encoded = source.clone();
+        encoded.push(2);
+        let chunks = split_source_ids_with_eos(&encoded, 64, 2);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 64));
+        assert!(chunks.iter().all(|chunk| chunk.last() == Some(&2)));
+        let recovered: Vec<i64> = chunks
+            .iter()
+            .flat_map(|chunk| chunk[..chunk.len() - 1].iter().copied())
+            .collect();
+        assert_eq!(recovered, source);
+        assert_eq!(chunks.len(), 3);
+    }
+
+    #[test]
     fn branchless_argmax_skips_pad_and_length_grouping_isolates_long_paragraphs() {
         let logits = [0.2f32, 9.9, 5.5, 1.0];
         assert_eq!(greedy_argmax_excluding(&logits, 1, 0), 2);
@@ -2030,6 +2228,7 @@ mod tests {
         let spm = SpmUnigramTokenizer {
             pieces,
             byte_ids,
+            has_byte_fallback: true,
             unk_id: 1,
             max_piece_bytes: 16,
         };
@@ -2073,6 +2272,46 @@ mod tests {
         assert_eq!(
             postprocess_decoded_text("한국어  번역  테스트", "ko"),
             "한국어 번역 테스트"
+        );
+    }
+
+    #[test]
+    fn spm_normalizer_rewrites_smart_quotes_dashes_and_ellipsis() {
+        let mut pieces = HashMap::new();
+        for (i, p) in ["▁don't", "▁...", "▁", "-", "▁wait"].iter().enumerate() {
+            pieces.insert((*p).to_string(), (i as i64 + 1, -1.0));
+        }
+        let tok = SpmUnigramTokenizer {
+            pieces,
+            byte_ids: [0; 256],
+            has_byte_fallback: false,
+            unk_id: 0,
+            max_piece_bytes: 16,
+        };
+        let ids = tok.encode("don\u{2019}t\u{200B} \u{2026}\u{2014}wait", 99);
+        assert_eq!(ids.last(), Some(&99));
+        assert!(ids.contains(&1), "smart apostrophe must map to ASCII piece: {ids:?}");
+    }
+
+    #[test]
+    fn repetition_guard_breaks_multigram_loops_and_splitter_keeps_ellipsis_continuations() {
+        assert!(has_trailing_ngram_repetition(&[10, 20, 10, 20, 10, 20]));
+        assert!(has_trailing_ngram_repetition(&[5, 6, 7, 5, 6, 7, 5, 6, 7]));
+        assert!(!has_trailing_ngram_repetition(&[10, 20, 30, 10, 20, 31]));
+
+        let comic = "I... didn't mean to say that at all! Wait for Vol. 2 now.";
+        let chunks = split_text_for_nmt(comic, 180);
+        assert_eq!(chunks.len(), 1, "short comic sentence with ellipsis must stay intact: {chunks:?}");
+        assert_eq!(chunks[0], comic);
+
+        let long_comic = "I... didn't know you were still waiting outside in the pouring rain for Vol. 2 of the manga, honestly! \
+            Please come inside before you catch a cold and tell me what happened on the way here.";
+        let long_chunks = split_text_for_nmt(long_comic, 120);
+        assert!(long_chunks.len() >= 2);
+        assert!(
+            long_chunks[0].starts_with("I... didn't know"),
+            "mid-sentence ellipsis followed by lowercase must not split: {:?}",
+            long_chunks[0]
         );
     }
 }

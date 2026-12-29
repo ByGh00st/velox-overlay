@@ -29,8 +29,13 @@ Connect your own API key or run 100% local multi-language LLMs:
 
 - **Cloud Providers:** DeepL, Google Gemini, OpenAI-compatible endpoints.
 - **1-Click Local Ollama Presets:** `qwen2.5:3b`, `gemma3:4b`, `llama3.2:3b` on `http://127.0.0.1:11434` for 100% offline translation across all 20 languages.
-- **Rolling Dialogue Context (`0–12` lines):** Preserves character pronouns, tone, and continuity across RPG dialogues, visual novels, and manga chapters.
+- **Rolling Dialogue Context (`0–12` lines) & Page-Level Manga Prompting:** Preserves character pronouns, tone, and continuity across RPG dialogues, visual novels, and manga chapters, automatically repairs minor OCR glitches during translation, and chunks dense pages into bounded 12–16 bubble batches with resilient JSON array/object parsing.
 - **Secret Handling:** Keys are stored locally in `%LOCALAPPDATA%\velox-overlay\secrets.json` and are never read back into the WebView UI over IPC.
+
+## 3.5. Universal Series Glossary (`Sözlükçe`) & SFX Toggle
+
+- **Series Glossary (`config.glossary`):** Works uniformly across **Offline INT8**, **Ultra-Lite**, and **BYOK/Ollama** via `GlossaryTranslator` (plus direct prompt injection in BYOK), keeping recurring character names, honorifics, and manga terminology consistent throughout a chapter.
+- **SFX Filter (`config.translate_sfx`):** Toggleable in Manga & Webtoon Mode to either translate or skip standalone katakana / comic sound effects so background artwork stays clean.
 
 ## 4. Universal 19-Language Same-Language Guard
 

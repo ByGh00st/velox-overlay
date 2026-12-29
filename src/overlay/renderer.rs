@@ -25,11 +25,12 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_WHOLE_WORD, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -71,18 +72,24 @@ pub struct FittedBlockMetrics {
 struct LayoutCacheKey {
     text_hash: u64,
     text_len: u32,
-    raw_w_q2: u32,
-    raw_h_q2: u32,
+    raw_w_q1: u32,
+    raw_h_q1: u32,
     line_h_q1: u32,
-    screen_w: u32,
-    screen_h: u32,
+    avail_w_q1: u32,
+    avail_h_q1: u32,
+    bubble_w_q1: u32,
+    bubble_h_q1: u32,
+    manga_mode: bool,
 }
+
+type FormatCacheKey = (u32, bool, bool, bool, bool);
 
 #[derive(Clone)]
 struct CachedBlockLayout {
     box_width: f32,
     box_height: f32,
     center_expand: bool,
+    force_char_wrap: bool,
     layout: IDWriteTextLayout,
 }
 
@@ -110,11 +117,12 @@ pub struct DirectCompositionRenderer {
     target_locale_utf16: Vec<u16>,
     is_rtl: bool,
     paused_label: String,
-    format_cache: RefCell<HashMap<(u32, bool, bool), IDWriteTextFormat>>,
+    format_cache: RefCell<HashMap<FormatCacheKey, IDWriteTextFormat>>,
     layout_cache: RefCell<LruCache<LayoutCacheKey, CachedBlockLayout>>,
 }
 
 impl DirectCompositionRenderer {
+    /// Creates a DirectComposition + Direct2D + DirectWrite renderer using default Turkish (`tr-TR`) locale settings.
     pub fn new(
         hwnd: HWND,
         width: u32,
@@ -137,6 +145,7 @@ impl DirectCompositionRenderer {
         )
     }
 
+    /// Creates a DirectComposition + Direct2D + DirectWrite renderer configured for `target_locale` and RTL direction.
     #[allow(clippy::too_many_arguments)]
     pub fn new_for_locale(
         hwnd: HWND,
@@ -307,7 +316,7 @@ impl DirectCompositionRenderer {
             brush,
             min_font_size,
             max_font_size,
-            fade_in_ms: fade_in_ms.max(1),
+            fade_in_ms,
             target_locale_utf16,
             is_rtl,
             paused_label,
@@ -318,12 +327,12 @@ impl DirectCompositionRenderer {
 
     /// Updates the stationary parent `IDCompositionRectangleClip` so scrolling overlay boxes
     /// clip cleanly at the foreground window's scrollable content viewport (never bleeding over
-    /// browser tabs/address bar or Windows taskbar). Applied atomically on the next `Commit()`.
-    pub fn set_viewport_clip(&self, clip: Option<RectF>, screen_w: f32, screen_h: f32) {
+    /// browser tabs/address bar or Windows taskbar). Returns `true` when the clip rect changed.
+    pub fn set_viewport_clip(&self, clip: Option<RectF>, screen_w: f32, screen_h: f32) -> bool {
         let effective = clip.unwrap_or_else(|| RectF::new(0.0, 0.0, screen_w, screen_h));
         let mut guard = self.last_clip.borrow_mut();
         if *guard == Some(effective) {
-            return;
+            return false;
         }
         // SAFETY: Valid `IDCompositionRectangleClip` & root visual on the owning UI render thread.
         unsafe {
@@ -338,25 +347,32 @@ impl DirectCompositionRenderer {
             let _ = self.dcomp_root_visual.SetClip(&self.dcomp_clip);
         }
         *guard = Some(effective);
+        true
     }
 
-    /// Zero-redraw hardware scroll: shifts the already-composited overlay visual on the GPU
-    /// via integer-pixel-snapped `IDCompositionVisual::SetOffsetX/Y` + `Commit()` in < 0.05 ms
-    /// with ZERO D2D redraws, ZERO `Present()` calls, and ZERO fractional-pixel resampling shimmer.
+    /// Commits pending DirectComposition tree mutations (such as viewport clip changes while idle).
+    pub fn commit_composition(&self) -> Result<(), RenderError> {
+        // SAFETY: Valid DirectComposition device owned by the UI render thread.
+        unsafe {
+            self.dcomp_device.Commit()?;
+        }
+        Ok(())
+    }
+
+    /// Zero-redraw hardware scroll with 0.65px integer hysteresis so values oscillating around
+    /// `.5` never flicker ±1 px across frames.
     pub fn set_scroll_offset(&self, dx: f32, dy: f32) -> Result<(), RenderError> {
-        let sx = dx.round();
-        let sy = dy.round();
-        let key = (sx as i32, sy as i32);
-        {
-            let prev = self.last_offset_px.borrow();
-            if *prev == key {
-                return Ok(());
-            }
+        let prev = *self.last_offset_px.borrow();
+        let next_x = hysteresis_scroll_axis(dx, prev.0);
+        let next_y = hysteresis_scroll_axis(dy, prev.1);
+        let key = (next_x, next_y);
+        if prev == key {
+            return Ok(());
         }
         // SAFETY: Valid DirectComposition visual & device owned by the UI render thread.
         unsafe {
-            self.dcomp_visual.SetOffsetX2(sx)?;
-            self.dcomp_visual.SetOffsetY2(sy)?;
+            self.dcomp_visual.SetOffsetX2(next_x as f32)?;
+            self.dcomp_visual.SetOffsetY2(next_y as f32)?;
             self.dcomp_device.Commit()?;
         }
         *self.last_offset_px.borrow_mut() = key;
@@ -394,8 +410,21 @@ impl DirectCompositionRenderer {
 
             if scene.enabled {
                 let bounds = compute_neighbor_bounds(&scene.blocks, screen_w, screen_h);
-                for (block, &(max_right, max_bottom)) in scene.blocks.iter().zip(bounds.iter()) {
-                    self.draw_block(block, now_ms, screen_w, screen_h, max_right, max_bottom);
+                // Paint every replacement mask first, then all translated glyphs. A later large
+                // or noisy box can no longer erase an earlier clean translation.
+                for (index, paint_mask) in render_pass_order(scene.blocks.len()) {
+                    let block = &scene.blocks[index];
+                    let (max_right, max_bottom) = bounds[index];
+                    self.draw_block(
+                        block,
+                        now_ms,
+                        screen_w,
+                        screen_h,
+                        max_right,
+                        max_bottom,
+                        scene.manga_mode,
+                        paint_mask,
+                    );
                 }
             }
 
@@ -433,8 +462,27 @@ impl DirectCompositionRenderer {
         screen_w: f32,
         screen_h: f32,
     ) -> Result<FittedBlockMetrics, RenderError> {
-        let (rendered_box, font_size, layout) =
-            self.fit_text_and_box(text, rect, avg_line_height, screen_w, screen_h)?;
+        self.measure_fitted_block_for_mode(text, rect, avg_line_height, screen_w, screen_h, false)
+    }
+
+    fn measure_fitted_block_for_mode(
+        &self,
+        text: &str,
+        rect: RectF,
+        avg_line_height: f32,
+        screen_w: f32,
+        screen_h: f32,
+        manga_mode: bool,
+    ) -> Result<FittedBlockMetrics, RenderError> {
+        let (rendered_box, font_size, layout) = self.fit_text_and_box(
+            text,
+            rect,
+            avg_line_height,
+            None,
+            screen_w,
+            screen_h,
+            manga_mode,
+        )?;
         let (text_w, text_h) = measure_layout_extents(&layout);
         let (pad_x, pad_y) = box_padding_for_height(rect.height);
         let avail_w = (rendered_box.width - pad_x * 2.0).max(16.0);
@@ -448,6 +496,7 @@ impl DirectCompositionRenderer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_block(
         &self,
         block: &TrackedBlock,
@@ -456,6 +505,8 @@ impl DirectCompositionRenderer {
         screen_h: f32,
         max_right: f32,
         max_bottom: f32,
+        manga_mode: bool,
+        paint_mask: bool,
     ) {
         if block.translated_text.is_empty() || !block.rect.is_valid() {
             return;
@@ -474,6 +525,8 @@ impl DirectCompositionRenderer {
                     max_text_h,
                     sz,
                     true,
+                    false,
+                    false,
                     false,
                 ) {
                     let (_, mh) = measure_layout_extents(&lay);
@@ -508,49 +561,58 @@ impl DirectCompositionRenderer {
                     radiusX: 10.0,
                     radiusY: 10.0,
                 };
-                let bg = to_d2d_color(RgbaColor::new(0.05, 0.06, 0.09, 0.88), 1.0);
+                let bg = to_d2d_color(RgbaColor::new(0.05, 0.06, 0.09, 1.0), 1.0);
                 let fg = to_d2d_color(block.fg_color, 1.0);
                 // SAFETY: Caller guarantees active `BeginDraw` / `EndDraw` block on UI thread.
                 unsafe {
-                    self.brush.SetColor(&bg);
-                    self.d2d_ctx.FillRoundedRectangle(&rounded, &self.brush);
-                    self.brush.SetColor(&D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.14,
-                    });
-                    self.d2d_ctx
-                        .DrawRoundedRectangle(&rounded, &self.brush, 1.0, None);
-                    self.brush.SetColor(&fg);
-                    // Re-center `layout` (whose maxWidth is `max_text_w`) horizontally inside `pill_w`.
-                    let text_origin_x = left + (pill_w - max_text_w) * 0.5;
-                    let text_origin_y = top + (pill_h - max_text_h) * 0.5;
-                    self.d2d_ctx.DrawTextLayout(
-                        Vector2 {
-                            x: text_origin_x,
-                            y: text_origin_y,
-                        },
-                        &layout,
-                        &self.brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
+                    if paint_mask {
+                        self.brush.SetColor(&bg);
+                        self.d2d_ctx.FillRoundedRectangle(&rounded, &self.brush);
+                        self.brush.SetColor(&D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.14,
+                        });
+                        self.d2d_ctx
+                            .DrawRoundedRectangle(&rounded, &self.brush, 1.0, None);
+                    } else {
+                        self.brush.SetColor(&fg);
+                        // Re-center `layout` (whose maxWidth is `max_text_w`) horizontally inside `pill_w`.
+                        let text_origin_x = left + (pill_w - max_text_w) * 0.5;
+                        let text_origin_y = top + (pill_h - max_text_h) * 0.5;
+                        self.d2d_ctx.DrawTextLayout(
+                            Vector2 {
+                                x: text_origin_x,
+                                y: text_origin_y,
+                            },
+                            &layout,
+                            &self.brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
                 }
             }
             return;
         }
 
         let age_ms = now_ms.saturating_sub(block.created_at_ms);
-        let fade = (0.65 + 0.35 * (age_ms as f32 / self.fade_in_ms as f32)).clamp(0.65, 1.0);
+        let fade = if self.fade_in_ms == 0 {
+            1.0
+        } else {
+            (0.65 + 0.35 * (age_ms as f32 / self.fade_in_ms as f32)).clamp(0.65, 1.0)
+        };
 
         let (fitted_rect, layout) = match self.get_or_fit_cached_layout(
             &block.translated_text,
             block.rect,
             block.avg_line_height,
+            block.bubble_bounds,
             screen_w,
             screen_h,
             max_right,
             max_bottom,
+            manga_mode,
         ) {
             Ok(result) => result,
             Err(error) => {
@@ -566,59 +628,150 @@ impl DirectCompositionRenderer {
             }
         };
 
-        let bg_rect = D2D_RECT_F {
-            left: fitted_rect.x.round(),
-            top: fitted_rect.y.round(),
-            right: fitted_rect.right().round(),
-            bottom: fitted_rect.bottom().round(),
-        };
         let (pad_x, pad_y) = box_padding_for_height(block.rect.height);
-        let rounded = D2D1_ROUNDED_RECT {
-            rect: bg_rect,
-            radiusX: 2.0,
-            radiusY: 2.0,
-        };
+        let avail_w = (fitted_rect.width - pad_x * 2.0).max(16.0);
+        let avail_h = (fitted_rect.height - pad_y * 2.0).max(10.0);
+        let (measured_w, measured_h) = measure_layout_extents(&layout);
+        // Never silently drop a translated block just because layout slightly overflows; only skip
+        // genuinely empty geometry and log any residual overflow once per frame (glyph pass only).
+        if measured_w <= 0.0 || measured_h <= 0.0 {
+            return;
+        }
+        if !paint_mask && !layout_fits(&layout, avail_w, avail_h) {
+            tracing::debug!(
+                block_id = block.id,
+                measured_w,
+                measured_h,
+                avail_w,
+                avail_h,
+                "drawing best-fit translated block with minor overflow"
+            );
+        }
 
-        // 1. Full 1.00 (255) opaque background inpaint for in-place text replacement (`a >= 0.85`)
-        // so original source glyphs NEVER ghost through underneath (even during initial fade-in).
-        let is_solid_inpaint = block.bg_color.a >= 0.85;
-        let effective_bg = if is_solid_inpaint {
-            RgbaColor::new(block.bg_color.r, block.bg_color.g, block.bg_color.b, 1.0)
+        let is_centered_bubble =
+            block.rect.width < block.rect.height * 1.4 || (manga_mode && block.bubble_bounds.is_some());
+        let is_multiline = !is_centered_bubble && block.rect.height > block.avg_line_height * 1.55;
+        let draw_x = (fitted_rect.x + pad_x).round();
+        let draw_y = (fitted_rect.y + pad_y).round();
+        let glyph_rect = aligned_glyph_rect(
+            draw_x,
+            draw_y,
+            avail_w,
+            avail_h,
+            measured_w,
+            measured_h,
+            manga_mode,
+            self.is_rtl,
+            is_multiline,
+        );
+
+        let erase_source_rect = block
+            .rect
+            .expanded(3.0, 2.5)
+            .clamp_to_bounds(screen_w, screen_h)
+            .unwrap_or(block.rect);
+        let effective_max_right = if is_centered_bubble {
+            max_right.max(glyph_rect.right() + pad_x + 2.0)
         } else {
-            block.bg_color
+            max_right
         };
-        let bg = to_d2d_color(effective_bg, if is_solid_inpaint { 1.0 } else { fade });
+        let mut replacement_rect = opaque_replacement_rect(
+            erase_source_rect,
+            glyph_rect.expanded(pad_x + 1.0, pad_y + 1.0),
+            effective_max_right,
+            screen_w - 1.0,
+            screen_h - 1.0,
+        );
+        let has_measured_bubble = manga_mode && block.bubble_bounds.is_some();
+        let radius = if has_measured_bubble {
+            manga_oval_corner_radius(replacement_rect.width, replacement_rect.height)
+        } else if manga_mode {
+            manga_corner_radius(replacement_rect.width, replacement_rect.height)
+        } else {
+            0.0
+        };
+        if has_measured_bubble {
+            // Keep smooth oval/capsule speech-bubble masks strictly inside the detected bubble
+            // walls (MangaSumi-style in-bubble replacement) so corners never bleed over linework.
+            if let Some(bb) = block.bubble_bounds {
+                replacement_rect = replacement_rect
+                    .intersection(bb.expanded(1.0, 1.0))
+                    .unwrap_or(replacement_rect);
+            }
+        } else if manga_mode && radius > 0.0 {
+            let corner_bleed = (radius * 0.35).ceil();
+            replacement_rect = replacement_rect
+                .expanded(corner_bleed, corner_bleed)
+                .clamp_to_bounds(screen_w, screen_h)
+                .unwrap_or(replacement_rect);
+        }
+        let bg_rect = D2D_RECT_F {
+            left: replacement_rect.x.round(),
+            top: replacement_rect.y.round(),
+            right: replacement_rect.right().round(),
+            bottom: replacement_rect.bottom().round(),
+        };
+        // Replacement masks are always fully opaque so the source glyphs cannot ghost through.
+        let (manga_bg, manga_fg) = manga_contrast_colors(block.bg_color, block.fg_color);
+        let effective_bg =
+            opaque_replacement_background(if manga_mode { manga_bg } else { block.bg_color });
+        let bg = to_d2d_color(effective_bg, 1.0);
         // SAFETY: Caller guarantees active `BeginDraw` / `EndDraw` block on UI thread.
         unsafe {
-            self.brush.SetColor(&bg);
-            self.d2d_ctx.FillRoundedRectangle(&rounded, &self.brush);
+            if paint_mask {
+                self.brush.SetColor(&bg);
+                if manga_mode {
+                    self.d2d_ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: bg_rect,
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        &self.brush,
+                    );
+                } else {
+                    self.d2d_ctx.FillRectangle(&bg_rect, &self.brush);
+                }
+            }
 
-            // Ultra-subtle hairline only on semi-transparent video/game backdrops; keep solid web
-            // and document masks borderless so translations sit flush like native page text.
-            if block.bg_color.a < 0.92 {
+            if paint_mask && block.bg_color.a < 0.92 {
+                let border_fg = RgbaColor::ensure_contrast(
+                    if manga_mode { manga_fg } else { block.fg_color },
+                    effective_bg,
+                );
                 let border_color = D2D1_COLOR_F {
-                    r: block.fg_color.r,
-                    g: block.fg_color.g,
-                    b: block.fg_color.b,
+                    r: border_fg.r,
+                    g: border_fg.g,
+                    b: border_fg.b,
                     a: 0.10 * fade,
                 };
                 self.brush.SetColor(&border_color);
-                self.d2d_ctx
-                    .DrawRoundedRectangle(&rounded, &self.brush, 1.0, None);
+                self.d2d_ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: bg_rect,
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    &self.brush,
+                    1.0,
+                    None,
+                );
             }
 
-            // 2. Render overflow-free auto-fitted DirectWrite text centered inside the bubble box.
-            let fg = to_d2d_color(block.fg_color, fade);
-            self.brush.SetColor(&fg);
-            self.d2d_ctx.DrawTextLayout(
-                Vector2 {
-                    x: bg_rect.left + pad_x,
-                    y: bg_rect.top + pad_y,
-                },
-                &layout,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            );
+            if !paint_mask {
+                let requested_fg = if manga_mode { manga_fg } else { block.fg_color };
+                let fg = to_d2d_color(RgbaColor::ensure_contrast(requested_fg, effective_bg), fade);
+                self.brush.SetColor(&fg);
+                self.d2d_ctx.DrawTextLayout(
+                    Vector2 {
+                        x: draw_x,
+                        y: draw_y,
+                    },
+                    &layout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
         }
     }
 
@@ -647,9 +800,16 @@ impl DirectCompositionRenderer {
             });
             self.d2d_ctx.FillRoundedRectangle(&rounded, &self.brush);
 
-            if let Ok(layout) =
-                self.create_text_layout(label, pill_w - 12.0, pill_h, 12.0, true, false)
-            {
+            if let Ok(layout) = self.create_text_layout(
+                label,
+                pill_w - 12.0,
+                pill_h,
+                12.0,
+                true,
+                false,
+                false,
+                false,
+            ) {
                 self.brush.SetColor(&D2D1_COLOR_F {
                     r: 0.98,
                     g: 0.78,
@@ -675,29 +835,45 @@ impl DirectCompositionRenderer {
         text: &str,
         raw_rect: RectF,
         avg_line_height: f32,
+        bubble_bounds: Option<RectF>,
         screen_w: f32,
         screen_h: f32,
         max_right: f32,
         max_bottom: f32,
+        manga_mode: bool,
     ) -> Result<(RectF, IDWriteTextLayout), RenderError> {
-        let avail_w_q = ((max_right - raw_rect.x).max(16.0) / 4.0).round() as u32;
-        let avail_h_q = ((max_bottom - raw_rect.y).max(12.0) / 4.0).round() as u32;
+        let avail_w_q1 = (max_right - raw_rect.x).max(16.0).round() as u32;
+        let avail_h_q1 = (max_bottom - raw_rect.y).max(12.0).round() as u32;
+        let (bubble_w_q1, bubble_h_q1) = bubble_bounds.map_or((0, 0), |b| {
+            (b.width.round().max(0.0) as u32, b.height.round().max(0.0) as u32)
+        });
         let key = LayoutCacheKey {
             text_hash: xxh3_64(text.as_bytes()),
             text_len: text.len() as u32,
-            raw_w_q2: (raw_rect.width / 2.0).round().max(0.0) as u32,
-            raw_h_q2: (raw_rect.height / 2.0).round().max(0.0) as u32,
+            raw_w_q1: raw_rect.width.round().max(0.0) as u32,
+            raw_h_q1: raw_rect.height.round().max(0.0) as u32,
             line_h_q1: avg_line_height.round().max(0.0) as u32,
-            screen_w: avail_w_q,
-            screen_h: avail_h_q,
+            avail_w_q1,
+            avail_h_q1,
+            bubble_w_q1,
+            bubble_h_q1,
+            manga_mode,
         };
 
         if let Some(cached) = self.layout_cache.borrow_mut().get(&key).cloned() {
             let (pad_x, pad_y) = box_padding_for_height(raw_rect.height);
             let base_box = clamp_box_to_screen(raw_rect.expanded(pad_x, pad_y), screen_w, screen_h);
+            let _ = cached.force_char_wrap;
             let placed = if cached.center_expand {
+                // Match `fit_text_and_box_bounded`: center on `bubble_bounds` when available so
+                // Pass 1 (mask) and Pass 2 (glyphs) never diverge on cache hit.
+                let anchor = if manga_mode {
+                    bubble_bounds.unwrap_or(base_box)
+                } else {
+                    base_box
+                };
                 expand_rect_centered_clamped(
-                    base_box,
+                    anchor,
                     cached.box_width,
                     cached.box_height,
                     screen_w,
@@ -716,48 +892,62 @@ impl DirectCompositionRenderer {
                     screen_h,
                 )
             };
-            return Ok((placed, cached.layout));
+            let placed_w_ok = (placed.width - cached.box_width).abs() <= 2.0;
+            let placed_h_ok = (placed.height - cached.box_height).abs() <= 2.0;
+            if placed_w_ok && placed_h_ok {
+                return Ok((placed, cached.layout));
+            }
         }
 
-        let is_narrow_bubble = raw_rect.width < raw_rect.height * 1.4;
-        let (fitted_rect, _font_size, layout) = self.fit_text_and_box_bounded(
+        let is_centered_bubble =
+            raw_rect.width < raw_rect.height * 1.4 || (manga_mode && bubble_bounds.is_some());
+        let (fitted_rect, _font_size, force_char_wrap, layout) = self.fit_text_and_box_bounded(
             text,
             raw_rect,
             avg_line_height,
+            bubble_bounds,
             screen_w,
             screen_h,
             max_right,
             max_bottom,
+            manga_mode,
         )?;
         self.layout_cache.borrow_mut().put(
             key,
             CachedBlockLayout {
                 box_width: fitted_rect.width,
                 box_height: fitted_rect.height,
-                center_expand: is_narrow_bubble,
+                center_expand: is_centered_bubble,
+                force_char_wrap,
                 layout: layout.clone(),
             },
         );
         Ok((fitted_rect, layout))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fit_text_and_box(
         &self,
         text: &str,
         raw_rect: RectF,
         avg_line_height: f32,
+        bubble_bounds: Option<RectF>,
         screen_w: f32,
         screen_h: f32,
+        manga_mode: bool,
     ) -> Result<(RectF, f32, IDWriteTextLayout), RenderError> {
-        self.fit_text_and_box_bounded(
+        let (r, sz, _wrap, lay) = self.fit_text_and_box_bounded(
             text,
             raw_rect,
             avg_line_height,
+            bubble_bounds,
             screen_w,
             screen_h,
             screen_w - 2.0,
             screen_h - 2.0,
-        )
+            manga_mode,
+        )?;
+        Ok((r, sz, lay))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -766,29 +956,26 @@ impl DirectCompositionRenderer {
         text: &str,
         raw_rect: RectF,
         avg_line_height: f32,
+        bubble_bounds: Option<RectF>,
         screen_w: f32,
         screen_h: f32,
         max_right: f32,
         max_bottom: f32,
-    ) -> Result<(RectF, f32, IDWriteTextLayout), RenderError> {
+        manga_mode: bool,
+    ) -> Result<(RectF, f32, bool, IDWriteTextLayout), RenderError> {
         let (pad_x, pad_y) = box_padding_for_height(raw_rect.height);
         let mut base_box = clamp_box_to_screen(raw_rect.expanded(pad_x, pad_y), screen_w, screen_h);
-        // Never allow vertical padding to bleed into a lower neighboring box.
         let allowed_h_cap = (max_bottom - base_box.y).max(raw_rect.height.max(10.0));
         if base_box.height > allowed_h_cap {
             base_box.height = allowed_h_cap;
         }
         let box_w = (base_box.width - pad_x * 2.0).max(16.0);
         let box_h = (base_box.height - pad_y * 2.0).max(10.0);
-        // Align multi-line paragraphs to the top of line 1 (`NEAR`) so line 1 sits flush over the
-        // original paragraph's first line; keep single-line UI labels vertically centered (`CENTER`).
         let is_multiline = raw_rect.height > avg_line_height * 1.55;
-        // Match the browser/app's native glyph height (`0.90 * ocr_line_height`), shrinking down to
-        // `effective_min` inside the exact original rect BEFORE ever expanding box dimensions.
         let font_cap = source_font_size_cap(avg_line_height, self.max_font_size);
-        let effective_min = (avg_line_height * 0.68)
-            .max(1.0)
-            .min(self.min_font_size)
+        // Allow compact boxes to shrink temporarily down to 6.5pt before ever clipping/dropping.
+        let effective_min = (avg_line_height * 0.58)
+            .clamp(6.5, self.min_font_size.max(6.5))
             .min(font_cap);
         let initial_size = (avg_line_height * 0.90).max(effective_min).min(font_cap);
 
@@ -799,64 +986,187 @@ impl DirectCompositionRenderer {
             effective_min,
             initial_size,
             is_multiline,
+            manga_mode,
+            false,
         )?;
         if layout_fits(&layout, box_w, box_h) {
-            return Ok((base_box, font_size, layout));
+            return Ok((base_box, font_size, false, layout));
         }
 
-        let is_narrow_bubble = raw_rect.width < raw_rect.height * 1.4;
-        if !is_narrow_bubble {
-            // Horizontal web/UI line or paragraph: anchor strictly to `(base_box.x, base_box.y)`,
-            // bound rightward expansion by `max_right` and downward expansion by `max_bottom` so
-            // adjacent paragraphs & side-by-side columns NEVER overlap!
-            let max_avail_w = (max_right - base_box.x)
+        // Use centered bubble fitting whenever the box is narrow OR we have explicit interior
+        // `bubble_bounds` in manga mode (so wide oval bubbles utilize their full left/top margin).
+        let is_centered_bubble =
+            raw_rect.width < raw_rect.height * 1.4 || (manga_mode && bubble_bounds.is_some());
+        if !is_centered_bubble {
+            let mut max_avail_w = (max_right - base_box.x)
                 .min(screen_w - base_box.x - 4.0)
                 .max(base_box.width);
+            if manga_mode {
+                max_avail_w = max_avail_w.min((base_box.width * 1.6).max(160.0));
+            }
             let target_w = max_avail_w.max(base_box.width);
             let probe_w = (target_w - pad_x * 2.0).max(16.0);
-            // A single source line must never create a tall empty mask just because its
-            // translation wraps. Expand horizontally within the neighbor budget instead.
-            let probe_h = box_h;
+            let max_avail_h = (max_bottom - base_box.y)
+                .min(screen_h - base_box.y - 4.0)
+                .max(base_box.height);
+
             let (fit_sz, probe_layout) = self.fit_text_layout_with_min(
                 text,
                 probe_w,
-                probe_h,
+                box_h,
                 effective_min,
                 initial_size,
                 is_multiline,
+                manga_mode,
+                false,
             )?;
-            let (measured_w, measured_h) = measure_layout_extents(&probe_layout);
+            let fits_single_h = layout_fits(&probe_layout, probe_w, box_h);
+            let (mut final_sz, mut final_wrap, mut chosen_probe) = if fits_single_h {
+                (fit_sz, false, probe_layout)
+            } else if max_avail_h <= base_box.height + 2.0 {
+                // Neighbor sits right below: try last-resort 6.0pt floor & char-wrap (manga)
+                // before accepting hard clipping on ultra-small 6–9 px text boxes.
+                let emergency_min = effective_min.min(6.0);
+                let (sz_em, lay_em) = self.fit_text_layout_with_min(
+                    text,
+                    probe_w,
+                    box_h,
+                    emergency_min,
+                    fit_sz,
+                    is_multiline,
+                    manga_mode,
+                    manga_mode,
+                )?;
+                (sz_em, manga_mode, lay_em)
+            } else {
+                let probe_h = (max_avail_h - pad_y * 2.0).max(box_h);
+                let (sz2, lay2) = self.fit_text_layout_with_min(
+                    text,
+                    probe_w,
+                    probe_h,
+                    effective_min,
+                    initial_size,
+                    true,
+                    manga_mode,
+                    false,
+                )?;
+                if layout_fits(&lay2, probe_w, probe_h) {
+                    (sz2, false, lay2)
+                } else {
+                    let emergency_min = effective_min.min(6.0);
+                    let (sz3, lay3) = self.fit_text_layout_with_min(
+                        text,
+                        probe_w,
+                        probe_h,
+                        emergency_min,
+                        sz2,
+                        true,
+                        manga_mode,
+                        manga_mode,
+                    )?;
+                    (sz3, manga_mode, lay3)
+                }
+            };
+            if !layout_fits(&chosen_probe, probe_w, (max_avail_h - pad_y * 2.0).max(box_h))
+                && final_sz > 6.0
+            {
+                let (sz4, lay4) = self.fit_text_layout_with_min(
+                    text,
+                    probe_w,
+                    (max_avail_h - pad_y * 2.0).max(box_h),
+                    6.5,
+                    final_sz,
+                    is_multiline || max_avail_h > base_box.height + 2.0,
+                    manga_mode,
+                    final_wrap || manga_mode,
+                )?;
+                final_sz = sz4;
+                final_wrap = final_wrap || manga_mode;
+                chosen_probe = lay4;
+            }
+            let (measured_w, measured_h) = measure_layout_extents(&chosen_probe);
             let final_w = (measured_w + pad_x * 2.0 + 3.0)
                 .max(base_box.width)
                 .min(target_w);
-            let final_h = fitted_mask_height(base_box.height, measured_h, false, base_box.height);
+            let allow_h_expand = !fits_single_h && max_avail_h > base_box.height + 2.0;
+            let final_h = fitted_mask_height(
+                base_box.height,
+                measured_h + pad_y * 2.0 + 2.0,
+                allow_h_expand,
+                max_avail_h,
+            );
             let expanded_box =
                 expand_rect_anchored_clamped(base_box, final_w, final_h, screen_w, screen_h);
             let final_layout = self.create_text_layout(
                 text,
                 (expanded_box.width - pad_x * 2.0).max(16.0),
                 (expanded_box.height - pad_y * 2.0).max(10.0),
-                fit_sz,
+                final_sz,
                 false,
-                is_multiline,
+                is_multiline || allow_h_expand,
+                manga_mode,
+                final_wrap,
             )?;
-            return Ok((expanded_box, fit_sz, final_layout));
+            return Ok((expanded_box, final_sz, final_wrap, final_layout));
         }
 
-        // Narrow vertical/square Manga/Webtoon speech bubble: widen cleanly around bubble center.
-        let target_w = (base_box.width * 1.55)
-            .max(240.0)
-            .min((screen_w - 16.0).max(64.0))
-            .max(base_box.width);
+        // Centered speech bubble (narrow vertical/square OR any manga block with `bubble_bounds`):
+        // constrain to measured interior `bubble_bounds` when available and binary-search font size.
+        let (target_w, target_h) = if let Some(bb) = bubble_bounds {
+            (
+                bb.width.max(base_box.width).min((screen_w - 8.0).max(64.0)),
+                bb.height
+                    .max(base_box.height)
+                    .min((screen_h - 8.0).max(48.0)),
+            )
+        } else if manga_mode {
+            (
+                manga_centered_width_limit(base_box, max_right, screen_w),
+                (max_bottom - base_box.y)
+                    .min(screen_h - 12.0)
+                    .max(base_box.height),
+            )
+        } else {
+            (
+                (base_box.width * 1.55)
+                    .max(240.0)
+                    .min((max_right - base_box.x).max(base_box.width))
+                    .min((screen_w - 16.0).max(64.0))
+                    .max(base_box.width),
+                (max_bottom - base_box.y)
+                    .min(screen_h - 12.0)
+                    .max(base_box.height),
+            )
+        };
         let probe_text_w = (target_w - pad_x * 2.0).max(16.0);
-        let probe_layout = self.create_text_layout(
+        let probe_text_h = (target_h - pad_y * 2.0).max(12.0);
+        let (mut fit_sz, mut probe_layout) = self.fit_text_layout_with_min(
             text,
             probe_text_w,
-            (screen_h - 16.0).max(box_h),
-            font_cap,
+            probe_text_h,
+            effective_min,
+            initial_size.min(font_cap),
             false,
+            manga_mode,
             false,
         )?;
+        let mut force_char_wrap = false;
+        if !layout_fits(&probe_layout, probe_text_w, probe_text_h) {
+            let emergency_min = effective_min.min(6.5);
+            let (sz_w, lay_w) = self.fit_text_layout_with_min(
+                text,
+                probe_text_w,
+                probe_text_h,
+                emergency_min,
+                fit_sz,
+                false,
+                manga_mode,
+                manga_mode,
+            )?;
+            fit_sz = sz_w;
+            probe_layout = lay_w;
+            force_char_wrap = manga_mode;
+        }
         let (measured_w, measured_h) = measure_layout_extents(&probe_layout);
         let final_w = (measured_w + pad_x * 2.0 + 4.0)
             .max(base_box.width)
@@ -865,24 +1175,30 @@ impl DirectCompositionRenderer {
             base_box.height,
             measured_h + pad_y * 2.0 + 4.0,
             true,
-            (screen_h - 12.0).max(base_box.height),
+            target_h,
         );
 
-        let expanded_box =
-            expand_rect_centered_clamped(base_box, final_w, final_h, screen_w, screen_h);
+        let expanded_box = if let Some(bb) = bubble_bounds.filter(|_| manga_mode) {
+            expand_rect_centered_clamped(bb, final_w, final_h, screen_w, screen_h)
+        } else {
+            expand_rect_centered_clamped(base_box, final_w, final_h, screen_w, screen_h)
+        };
         let final_layout = self.create_text_layout(
             text,
             (expanded_box.width - pad_x * 2.0).max(16.0),
             (expanded_box.height - pad_y * 2.0).max(10.0),
-            font_cap,
+            fit_sz,
             false,
             false,
+            manga_mode,
+            force_char_wrap,
         )?;
-        Ok((expanded_box, font_cap, final_layout))
+        Ok((expanded_box, fit_sz, force_char_wrap, final_layout))
     }
 
     /// Binary searches the largest readable font size in `[min_size, initial_size]`
     /// whose DirectWrite layout fits inside `(max_w, max_h)`.
+    #[allow(clippy::too_many_arguments)]
     fn fit_text_layout_with_min(
         &self,
         text: &str,
@@ -891,9 +1207,19 @@ impl DirectCompositionRenderer {
         min_size: f32,
         initial_size: f32,
         is_multiline: bool,
+        manga_mode: bool,
+        force_char_wrap: bool,
     ) -> Result<(f32, IDWriteTextLayout), RenderError> {
-        let layout =
-            self.create_text_layout(text, max_w, max_h, initial_size, false, is_multiline)?;
+        let layout = self.create_text_layout(
+            text,
+            max_w,
+            max_h,
+            initial_size,
+            false,
+            is_multiline,
+            manga_mode,
+            force_char_wrap,
+        )?;
         if layout_fits(&layout, max_w, max_h) {
             return Ok((initial_size, layout));
         }
@@ -902,11 +1228,18 @@ impl DirectCompositionRenderer {
         let mut hi = initial_size;
         let mut best_size = lo;
 
-        // 6 binary-search iterations give ~0.2pt precision in < 40 microseconds.
         for _ in 0..6 {
             let mid = 0.5 * (lo + hi);
-            let candidate =
-                self.create_text_layout(text, max_w, max_h, mid, false, is_multiline)?;
+            let candidate = self.create_text_layout(
+                text,
+                max_w,
+                max_h,
+                mid,
+                false,
+                is_multiline,
+                manga_mode,
+                force_char_wrap,
+            )?;
             if layout_fits(&candidate, max_w, max_h) {
                 best_size = mid;
                 lo = mid;
@@ -915,11 +1248,20 @@ impl DirectCompositionRenderer {
             }
         }
 
-        let final_layout =
-            self.create_text_layout(text, max_w, max_h, best_size, false, is_multiline)?;
+        let final_layout = self.create_text_layout(
+            text,
+            max_w,
+            max_h,
+            best_size,
+            false,
+            is_multiline,
+            manga_mode,
+            force_char_wrap,
+        )?;
         Ok((best_size, final_layout))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_text_layout(
         &self,
         text: &str,
@@ -928,18 +1270,26 @@ impl DirectCompositionRenderer {
         font_size: f32,
         semi_bold: bool,
         is_multiline: bool,
+        manga_mode: bool,
+        force_char_wrap: bool,
     ) -> Result<IDWriteTextLayout, RenderError> {
         let quantized_size_x2 = (font_size * 2.0).floor().max(1.0) as u32;
         let actual_size = (quantized_size_x2 as f32) * 0.5;
-        let fmt_key = (quantized_size_x2, semi_bold, is_multiline);
+        let fmt_key = (
+            quantized_size_x2,
+            semi_bold,
+            is_multiline,
+            manga_mode,
+            force_char_wrap,
+        );
 
         let format = if let Some(cached) = self.format_cache.borrow().get(&fmt_key).cloned() {
             cached
         } else {
-            let weight = if semi_bold {
+            let weight = if semi_bold || manga_mode {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD
             } else {
-                DWRITE_FONT_WEIGHT_MEDIUM
+                DWRITE_FONT_WEIGHT_NORMAL
             };
             // SAFETY: Valid NUL-terminated locale buffer and DirectWrite COM factory.
             let created = unsafe {
@@ -957,19 +1307,23 @@ impl DirectCompositionRenderer {
                     actual_size,
                     locale,
                 )?;
-                format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                let wrapping = if force_char_wrap {
+                    DWRITE_WORD_WRAPPING_WRAP
+                } else {
+                    word_wrapping_for_mode(manga_mode)
+                };
+                format.SetWordWrapping(wrapping)?;
                 if !semi_bold && self.is_rtl {
                     format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
-                    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+                    format.SetTextAlignment(text_alignment_for_mode(manga_mode, true))?;
                 } else {
                     format.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT)?;
-                    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                    format.SetTextAlignment(text_alignment_for_mode(manga_mode, false))?;
                 }
-                if is_multiline {
-                    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-                } else {
-                    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                }
+                format.SetParagraphAlignment(paragraph_alignment_for_mode(
+                    manga_mode,
+                    is_multiline,
+                ))?;
                 format
             };
             self.format_cache
@@ -1028,7 +1382,11 @@ pub(crate) fn compute_rect_neighbor_limits(
         let w_ceiling = if is_narrow_bubble {
             (a.width * 1.7).max(280.0)
         } else {
-            (a.width * 1.45).max(a.width + 80.0)
+            // OCR rectangles on prose are often only as wide as a short recognized fragment.
+            // The previous `+80 px` floor let a 40–60 px fragment paint a long opaque streak
+            // through the surrounding paragraph. Give translation a small breathing margin;
+            // font fitting handles the rest inside the measured source bounds.
+            a.width + (a.width * 0.45).clamp(18.0, 96.0)
         };
         let h_ceiling = (a.height * 2.4).max(a.height + 72.0);
         let max_expand_w = (max_right - a.x).max(a.width).min(w_ceiling);
@@ -1120,6 +1478,147 @@ fn layout_fits(layout: &IDWriteTextLayout, max_w: f32, max_h: f32) -> bool {
     h <= max_h + 2.0 && w <= max_w + 4.0
 }
 
+/// Opaque replacement geometry covers the original source pixels and the measured DirectWrite
+/// glyph extent. Horizontal expansion stops cleanly at neighboring columns without shrinking
+/// below `source` itself.
+fn opaque_replacement_rect(
+    source: RectF,
+    text: RectF,
+    max_right: f32,
+    screen_w: f32,
+    screen_h: f32,
+) -> RectF {
+    let mut union = source.union(text);
+    let right_limit = max_right.min(screen_w - 1.0).max(source.right());
+    union.width = (union.right().min(right_limit) - union.x).max(source.width.max(1.0));
+    union.x = union.x.max(0.0);
+    union.y = union.y.max(0.0);
+    union.width = union.width.min((screen_w - union.x).max(1.0));
+    union.height = union.height.min((screen_h - union.y).max(1.0));
+    union
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aligned_glyph_rect(
+    draw_x: f32,
+    draw_y: f32,
+    avail_w: f32,
+    avail_h: f32,
+    measured_w: f32,
+    measured_h: f32,
+    manga_mode: bool,
+    is_rtl: bool,
+    is_multiline: bool,
+) -> RectF {
+    let gx = if manga_mode {
+        draw_x + ((avail_w - measured_w) * 0.5).max(0.0)
+    } else if is_rtl {
+        draw_x + (avail_w - measured_w).max(0.0)
+    } else {
+        draw_x
+    };
+    let gy = if manga_mode || !is_multiline {
+        draw_y + ((avail_h - measured_h) * 0.5).max(0.0)
+    } else {
+        draw_y
+    };
+    RectF::new(gx, gy, measured_w.max(0.0), measured_h.max(0.0))
+}
+
+#[inline]
+fn hysteresis_scroll_axis(target: f32, prev: i32) -> i32 {
+    if (target - prev as f32).abs() < 0.65 {
+        prev
+    } else {
+        target.round() as i32
+    }
+}
+
+#[inline]
+fn opaque_replacement_background(color: RgbaColor) -> RgbaColor {
+    RgbaColor::new(color.r, color.g, color.b, 1.0)
+}
+
+fn manga_contrast_colors(bg: RgbaColor, _fg: RgbaColor) -> (RgbaColor, RgbaColor) {
+    let luminance = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+    if luminance < 0.28 {
+        (
+            RgbaColor::new(0.08, 0.08, 0.08, 1.0),
+            RgbaColor::new(1.0, 1.0, 1.0, 1.0),
+        )
+    } else if luminance <= 0.70 {
+        (
+            RgbaColor::new(0.95, 0.95, 0.95, 1.0),
+            RgbaColor::new(0.0, 0.0, 0.0, 1.0),
+        )
+    } else {
+        (bg, RgbaColor::new(0.0, 0.0, 0.0, 1.0))
+    }
+}
+
+fn manga_corner_radius(width: f32, height: f32) -> f32 {
+    (width.min(height) * 0.12).clamp(2.0, 6.0)
+}
+
+/// Smooth oval/capsule corner radius for speech bubbles whose interior walls were measured by
+/// raycasting, preventing rectangular corners from poking outside curved manga balloons.
+fn manga_oval_corner_radius(width: f32, height: f32) -> f32 {
+    (width.min(height) * 0.34).clamp(6.0, 28.0)
+}
+
+fn manga_centered_width_limit(base: RectF, max_right: f32, screen_w: f32) -> f32 {
+    let center_x = base.x + base.width * 0.5;
+    let right_barrier = ((max_right - center_x) * 2.0).max(base.width);
+    let left_screen_barrier = ((center_x - 4.0) * 2.0).max(base.width);
+    (base.width * 1.6)
+        .max(160.0)
+        .min(right_barrier)
+        .min(left_screen_barrier)
+        .min((screen_w - 16.0).max(64.0))
+        .max(base.width)
+}
+
+fn text_alignment_for_mode(
+    manga_mode: bool,
+    is_rtl: bool,
+) -> windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT {
+    if manga_mode {
+        DWRITE_TEXT_ALIGNMENT_CENTER
+    } else if is_rtl {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    }
+}
+
+fn paragraph_alignment_for_mode(
+    manga_mode: bool,
+    is_multiline: bool,
+) -> windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT {
+    if manga_mode || !is_multiline {
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    } else {
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+    }
+}
+
+fn word_wrapping_for_mode(
+    manga_mode: bool,
+) -> windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING {
+    if manga_mode {
+        DWRITE_WORD_WRAPPING_WHOLE_WORD
+    } else {
+        DWRITE_WORD_WRAPPING_WRAP
+    }
+}
+
+fn render_pass_order(block_count: usize) -> Vec<(usize, bool)> {
+    (0..block_count)
+        .map(|index| (index, true))
+        .chain((0..block_count).map(|index| (index, false)))
+        .collect()
+}
+
 fn clamp_box_to_screen(rect: RectF, screen_w: f32, screen_h: f32) -> RectF {
     let x = rect.x.clamp(2.0, (screen_w - 20.0).max(2.0));
     let w = rect.width.min((screen_w - x - 2.0).max(16.0)).max(16.0);
@@ -1170,7 +1669,14 @@ pub(crate) fn expand_rect_centered_clamped(
     let cx = base.x + base.width * 0.5;
     let cy = base.y + base.height * 0.5;
     let x = (cx - w * 0.5).clamp(4.0, (screen_w - w - 4.0).max(4.0));
-    let y = (cy - h * 0.5).clamp(4.0, (screen_h - h - 4.0).max(4.0));
+    let raw_y = cy - h * 0.5;
+    // Preserve negative off-top scroll coordinates so partially scrolled manga bubbles glide off
+    // smoothly under the viewport clip instead of detaching and piling up at `y = 4.0`.
+    let y = if raw_y < 4.0 && base.y < 4.0 {
+        raw_y.max(-h)
+    } else {
+        raw_y.clamp(4.0, (screen_h - h - 4.0).max(4.0))
+    };
     RectF::new(x, y, w, h)
 }
 
@@ -1187,6 +1693,108 @@ fn to_d2d_color(c: RgbaColor, fade: f32) -> D2D1_COLOR_F {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manga_uses_centered_whole_word_layout_and_rounded_opaque_masks() {
+        assert_eq!(
+            text_alignment_for_mode(true, false),
+            DWRITE_TEXT_ALIGNMENT_CENTER
+        );
+        assert_eq!(
+            text_alignment_for_mode(true, true),
+            DWRITE_TEXT_ALIGNMENT_CENTER
+        );
+        assert_eq!(
+            paragraph_alignment_for_mode(true, true),
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        assert_eq!(
+            word_wrapping_for_mode(true),
+            DWRITE_WORD_WRAPPING_WHOLE_WORD
+        );
+        assert!((manga_corner_radius(80.0, 40.0) - 4.8).abs() < 1e-4);
+        let (gray_mask, text) =
+            manga_contrast_colors(RgbaColor::new(0.40, 0.40, 0.40, 0.4), RgbaColor::LIGHT_TEXT);
+        assert_eq!(gray_mask.a, 1.0);
+        assert!(
+            gray_mask.r >= 0.90,
+            "mid-gray bubble bleed (0.40) must stay off-white, not black: {gray_mask:?}"
+        );
+        assert!(gray_mask.contrast_ratio(text) >= 7.0);
+        let (dark_mask, dark_text) =
+            manga_contrast_colors(RgbaColor::new(0.18, 0.18, 0.18, 1.0), RgbaColor::DARK_TEXT);
+        assert!(dark_mask.r <= 0.12 && dark_text.r >= 0.95);
+    }
+
+    #[test]
+    fn manga_box_expansion_stops_at_neighbor_and_screen_barriers() {
+        let base = RectF::new(1200.0, 250.0, 120.0, 48.0);
+        let width = manga_centered_width_limit(base, 1340.0, 1920.0);
+        let expanded = expand_rect_centered_clamped(base, width, 70.0, 1920.0, 1080.0);
+        assert!(expanded.right() <= 1340.0 + 1e-3);
+        assert!(expanded.x >= 4.0);
+    }
+
+    #[test]
+    fn collision_render_order_paints_all_masks_before_any_label() {
+        let order = render_pass_order(3);
+        assert_eq!(
+            order,
+            vec![
+                (0, true),
+                (1, true),
+                (2, true),
+                (0, false),
+                (1, false),
+                (2, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn whole_word_wrapping_keeps_turkish_suffixes_and_punctuation_attached() {
+        assert_eq!(
+            word_wrapping_for_mode(true),
+            DWRITE_WORD_WRAPPING_WHOLE_WORD
+        );
+        assert_eq!(
+            "Tüm durak lambalarını izleyin!".split_whitespace().nth(2),
+            Some("lambalarını")
+        );
+        assert_eq!(
+            "Gerçekten, dikkatli ol, tamam mı?"
+                .split_whitespace()
+                .next(),
+            Some("Gerçekten,")
+        );
+    }
+
+    #[test]
+    fn neighbor_collision_limits_keep_expanded_masks_out_of_adjacent_boxes() {
+        let a = RectF::new(100.0, 100.0, 180.0, 40.0);
+        let b = RectF::new(350.0, 110.0, 90.0, 32.0);
+        let blocks = [a, b].map(|rect| TrackedBlock {
+            id: 1,
+            scan_id: 1,
+            rect,
+            source_hash: 1,
+            source_text: String::new(),
+            translated_text: "translation".into(),
+            bg_color: RgbaColor::DARK_BG,
+            fg_color: RgbaColor::LIGHT_TEXT,
+            avg_line_height: 18.0,
+            bubble_bounds: None,
+            max_expand_w: 0.0,
+            max_expand_h: 0.0,
+            created_at_ms: 0,
+            last_seen_ms: 0,
+            hwnd: 0,
+        });
+        let bounds = compute_neighbor_bounds(&blocks, 1920.0, 1080.0);
+        let a_expanded =
+            expand_rect_anchored_clamped(a, bounds[0].0 - a.x, a.height, 1920.0, 1080.0);
+        assert!(a_expanded.right() <= b.x - 4.0 + 1e-3);
+    }
 
     #[test]
     fn page_font_ceiling_tracks_source_glyph_height_and_mask_stays_on_translated_union() {
@@ -1233,6 +1841,7 @@ mod tests {
 
         let block_a = TrackedBlock {
             id: 1,
+            scan_id: 0,
             rect: rect_a,
             source_hash: 1,
             source_text: "Paragraph A".to_string(),
@@ -1240,6 +1849,7 @@ mod tests {
             bg_color: RgbaColor::DARK_BG,
             fg_color: RgbaColor::LIGHT_TEXT,
             avg_line_height: 18.0,
+            bubble_bounds: None,
             max_expand_w: limits[0].0,
             max_expand_h: limits[0].1,
             created_at_ms: 0,
@@ -1248,6 +1858,7 @@ mod tests {
         };
         let block_b = TrackedBlock {
             id: 2,
+            scan_id: 0,
             rect: rect_b,
             source_hash: 2,
             source_text: "Paragraph B".to_string(),
@@ -1255,6 +1866,7 @@ mod tests {
             bg_color: RgbaColor::DARK_BG,
             fg_color: RgbaColor::LIGHT_TEXT,
             avg_line_height: 18.0,
+            bubble_bounds: None,
             max_expand_w: limits[1].0,
             max_expand_h: limits[1].1,
             created_at_ms: 0,
@@ -1283,6 +1895,48 @@ mod tests {
         let right = RectF::new(220.0, 200.0, 100.0, 24.0);
         let limits = compute_rect_neighbor_limits(&[left, right], 1920.0, 1080.0);
         assert!(left.x + limits[0].0 <= right.x - 4.0 + f32::EPSILON);
+    }
+
+    #[test]
+    fn opaque_mask_covers_source_and_text_union_with_neighbor_clearance() {
+        let source = RectF::new(100.0, 80.0, 140.0, 18.0);
+        let text = RectF::new(105.0, 80.0, 185.0, 20.0);
+        let mask = opaque_replacement_rect(source, text, 291.0, 800.0, 600.0);
+        assert!(mask.x <= source.x && mask.y <= source.y);
+        assert!(mask.right() >= source.right() && mask.right() >= text.right());
+        assert!(mask.right() <= 291.0);
+        assert_eq!(
+            opaque_replacement_background(RgbaColor::new(0.05, 0.06, 0.09, 0.2)).a,
+            1.0
+        );
+    }
+
+    #[test]
+    fn short_prose_blocks_expand_within_calibrated_budget() {
+        let short = RectF::new(100.0, 100.0, 52.0, 13.0);
+        let wide = RectF::new(100.0, 200.0, 640.0, 18.0);
+        let limits = compute_rect_neighbor_limits(&[short, wide], 1920.0, 1080.0);
+
+        assert!(limits[0].0 >= short.width + 18.0 && limits[0].0 <= short.width + 24.0 + 1e-3);
+        assert!(limits[1].0 <= wide.width + 96.0 + 1e-3);
+    }
+
+    #[test]
+    fn centered_manga_glyph_rect_and_erasure_never_shrink_below_source() {
+        let src = RectF::new(100.0, 200.0, 120.0, 40.0);
+        let glyph = aligned_glyph_rect(102.0, 201.0, 150.0, 40.0, 80.0, 20.0, true, false, false);
+        assert!((glyph.x - 137.0).abs() < 1e-3);
+        assert!((glyph.y - 211.0).abs() < 1e-3);
+        let mask = opaque_replacement_rect(src.expanded(3.0, 2.5), glyph, 110.0, 1920.0, 1080.0);
+        assert!(mask.width >= src.expanded(3.0, 2.5).width - 1e-3);
+    }
+
+    #[test]
+    fn scroll_offset_hysteresis_suppresses_half_pixel_jitter() {
+        assert_eq!(hysteresis_scroll_axis(10.48, 10), 10);
+        assert_eq!(hysteresis_scroll_axis(10.52, 10), 10);
+        assert_eq!(hysteresis_scroll_axis(10.70, 10), 11);
+        assert_eq!(hysteresis_scroll_axis(9.30, 10), 9);
     }
 
     #[test]

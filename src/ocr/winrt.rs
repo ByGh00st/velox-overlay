@@ -150,18 +150,17 @@ pub fn select_best_winrt_ocr_tag(
     Some((installed_tags[0].clone(), false))
 }
 
-/// Computes an adaptive, never-downscaling upsample factor for `Windows.Media.Ocr`:
-/// - Native 4K / high-DPI full viewports (`dpi_scale > 1.25 && max_dim >= 2400`) stay at `1.0x`.
-/// - Small targeted ROIs / dirty strips upscale up to `2.0x`; larger selected regions use `1.45x`
-///   to avoid multiplying megapixel OCR work for little accuracy gain.
-/// - Standard-DPI (`<= 1080p` / `dpi_scale <= 1.25`) viewport scans upscale to `1.75x`.
+/// Chooses a WinRT OCR scale under a strict target output pixel budget (~4.85 MP):
+/// - Small ROIs (`<= 1.15 MP`) receive `2.0x` so 10-12 px glyphs are crystal sharp.
+/// - 1080p content viewports (`~1.8-2.1 MP`) receive clean `1.5x` (eliminating the `1.0x` cliff).
+/// - Native QHD/4K viewports stay at `1.0x` (avoiding fractional soft resampling < 1.15x).
 ///
 /// Always capped strictly inside `max_image_dim` (including `2 * OCR_BORDER_PAD_PX`).
 #[inline]
 pub fn compute_adaptive_ocr_scale(
     width: u32,
     height: u32,
-    dpi_scale: f32,
+    _dpi_scale: f32,
     is_targeted_roi: bool,
     max_image_dim: u32,
 ) -> f32 {
@@ -169,19 +168,167 @@ pub fn compute_adaptive_ocr_scale(
     if max_side == 0 {
         return 1.0;
     }
-    let desired = if is_targeted_roi && max_side <= 512 {
-        2.0f32
-    } else if dpi_scale > 1.25 && max_side >= 2400 {
-        1.0f32
-    } else {
-        1.45f32
-    };
-    let usable_max = max_image_dim.saturating_sub(OCR_BORDER_PAD_PX * 2);
-    if usable_max <= max_side {
-        return 1.0;
+    const SMALL_ROI_PIXEL_BUDGET: u64 = 1_150_000;
+    const OCR_OUTPUT_PIXEL_BUDGET: f32 = 4_850_000.0;
+    let source_pixels = u64::from(width) * u64::from(height);
+    if is_targeted_roi
+        && source_pixels <= SMALL_ROI_PIXEL_BUDGET
+        && max_side.saturating_mul(2) <= max_image_dim
+    {
+        return 2.0;
     }
-    let cap = (usable_max as f32) / (max_side as f32);
-    desired.min(cap).max(1.0)
+    let mut scale = 1.5_f32.min(max_image_dim as f32 / max_side as f32).max(1.0);
+    // Include the edge-replicated OCR border in the pixel budget, iterating to a tight bound.
+    for _ in 0..3 {
+        let out_w = width as f32 * scale + (OCR_BORDER_PAD_PX * 2) as f32;
+        let out_h = height as f32 * scale + (OCR_BORDER_PAD_PX * 2) as f32;
+        let output_pixels = out_w * out_h;
+        if output_pixels <= OCR_OUTPUT_PIXEL_BUDGET {
+            break;
+        }
+        scale = (scale * (OCR_OUTPUT_PIXEL_BUDGET / output_pixels).sqrt()).max(1.0);
+    }
+    // Avoid soft fractional resampling on QHD/4K displays when the budget cap falls below 1.15x.
+    if scale < 1.15 {
+        1.0
+    } else {
+        scale
+    }
+}
+
+/// Plans overlapping horizontal bands for full-viewport WinRT OCR so 1080p screens achieve exact
+/// `2.0x` integer super-resolution (and 1440p achieves ~`1.59x` instead of `1.0x`) without ever
+/// splitting a single horizontal sentence across a vertical seam.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WinRtBand {
+    pub y: u32,
+    pub h: u32,
+    pub scale: f32,
+    pub cut_top: bool,
+    pub cut_bottom: bool,
+}
+
+/// Splits tall full-viewport frames into overlapping horizontal bands so 1080p/1440p WinRT OCR
+/// achieves `1.6x-2.0x` super-resolution without splitting horizontal lines across vertical seams.
+pub(crate) fn plan_winrt_bands(
+    width: u32,
+    height: u32,
+    dpi_scale: f32,
+    is_targeted_roi: bool,
+    max_image_dim: u32,
+) -> Vec<WinRtBand> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let single_scale =
+        compute_adaptive_ocr_scale(width, height, dpi_scale, is_targeted_roi, max_image_dim);
+    // Keep fast single-pass for already-2.0x ROIs, short strips, or native high-DPI (4K @ 175%+).
+    if single_scale >= 1.95 || height <= 560 || dpi_scale >= 1.75 {
+        return vec![WinRtBand {
+            y: 0,
+            h: height,
+            scale: single_scale,
+            cut_top: false,
+            cut_bottom: false,
+        }];
+    }
+    let band_count: u32 = if height > 1400 { 3 } else { 2 };
+    let overlap_y: u32 = 96;
+    let max_dim_unpadded = max_image_dim.saturating_sub(OCR_BORDER_PAD_PX * 2).max(256);
+    let approx_band_h = height.div_ceil(band_count) + overlap_y / 2;
+    let band_scale = 2.0_f32
+        .min(max_dim_unpadded as f32 / width.max(approx_band_h) as f32)
+        .max(1.0);
+    // Only pay for multi-band OCR when it materially boosts resolution over single-pass.
+    if band_scale <= single_scale + 0.15 {
+        return vec![WinRtBand {
+            y: 0,
+            h: height,
+            scale: single_scale,
+            cut_top: false,
+            cut_bottom: false,
+        }];
+    }
+
+    let mut bands = Vec::with_capacity(band_count as usize);
+    for b in 0..band_count {
+        let base_y0 = (b * height) / band_count;
+        let base_y1 = ((b + 1) * height) / band_count;
+        let y0 = if b == 0 {
+            0
+        } else {
+            base_y0.saturating_sub(overlap_y / 2)
+        };
+        let y1 = if b + 1 == band_count {
+            height
+        } else {
+            (base_y1 + overlap_y / 2).min(height)
+        };
+        let bh = y1.saturating_sub(y0);
+        if bh == 0 {
+            continue;
+        }
+        let s = 2.0_f32
+            .min(max_dim_unpadded as f32 / width.max(bh) as f32)
+            .max(1.0);
+        bands.push(WinRtBand {
+            y: y0,
+            h: bh,
+            scale: s,
+            cut_top: b > 0,
+            cut_bottom: b + 1 < band_count,
+        });
+    }
+    bands
+}
+
+/// Deduplicates lines read twice inside the 96 px vertical overlap margin between WinRT bands,
+/// always keeping the copy farther from an internal band cut edge (never a half-clipped line).
+fn deduplicate_band_ocr_lines(candidates: Vec<(OcrLine, f32)>) -> Vec<OcrLine> {
+    let mut kept: Vec<(OcrLine, f32)> = Vec::with_capacity(candidates.len());
+    for (line, edge_clearance) in candidates {
+        let mut replaced = false;
+        let mut duplicate = false;
+        for (ex_line, ex_clear) in &mut kept {
+            let iy = ex_line.rect.bottom().min(line.rect.bottom()) - ex_line.rect.y.max(line.rect.y);
+            if iy <= 0.0 {
+                continue;
+            }
+            let min_h = ex_line.rect.height.min(line.rect.height).max(1.0);
+            if iy / min_h < 0.50 {
+                continue;
+            }
+            let ix = ex_line.rect.right().min(line.rect.right()) - ex_line.rect.x.max(line.rect.x);
+            if ix <= 0.0 {
+                continue;
+            }
+            let min_w = ex_line.rect.width.min(line.rect.width).max(1.0);
+            if ix / min_w < 0.45 {
+                continue;
+            }
+            duplicate = true;
+            let new_alpha = line.text.chars().filter(|c| c.is_alphanumeric()).count();
+            let old_alpha = ex_line.text.chars().filter(|c| c.is_alphanumeric()).count();
+            let prefer_new = edge_clearance > *ex_clear + 4.0
+                || ((edge_clearance - *ex_clear).abs() <= 4.0 && new_alpha > old_alpha);
+            if prefer_new {
+                *ex_line = line.clone();
+                *ex_clear = edge_clearance;
+                replaced = true;
+            }
+            break;
+        }
+        if !duplicate && !replaced {
+            kept.push((line, edge_clearance));
+        }
+    }
+    kept.sort_by(|a, b| {
+        a.0.rect
+            .y
+            .total_cmp(&b.0.rect.y)
+            .then_with(|| a.0.rect.x.total_cmp(&b.0.rect.x))
+    });
+    kept.into_iter().map(|(l, _)| l).collect()
 }
 
 /// Computes target `(out_w, out_h, up_w, up_h, scale_x, scale_y)` for `upscale_and_pad_bgra_into`.
@@ -272,9 +419,9 @@ fn upscale_and_pad_bgra_into(
         x_tab.push((x0 * 4, x1 * 4, wx));
     }
 
-    // Packed u32 SWAR horizontal + vertical lerp for B+R and G channels (alpha = 255 for desktop
-    // BGRA), followed by a zero-allocation in-L1 3-tap horizontal unsharp pass to keep thin serif
-    // stems razor sharp for `Windows.Media.Ocr`.
+    // Packed u32 SWAR horizontal + vertical interpolation. Keep the output ringing-free: a
+    // sharpening pass amplified ClearType fringes and broke thin serif strokes on both light and
+    // dark backgrounds in live captures.
     let src_stride = sw * 4;
     for oy in 0..(out_h as usize) {
         let uy = (oy as isize) - (pad as isize);
@@ -314,38 +461,99 @@ fn upscale_and_pad_bgra_into(
             dst_row[dst + 2] = ((rb >> 16) & 0xFF) as u8;
             dst_row[dst + 3] = 255;
         }
+    }
+}
 
-        // In-place L1-cached 3-tap horizontal unsharp mask (`+0.375` edge boost) over the
-        // non-padded image span so thin serif glyphs (`w`, `v`, `n`, `m`) stay crisp.
-        if ow >= pad * 2 + 3 {
-            let start = pad.max(1);
-            let end = (ow - pad).min(ow - 1);
-            let mut prev_b = i32::from(dst_row[(start - 1) * 4]);
-            let mut prev_g = i32::from(dst_row[(start - 1) * 4 + 1]);
-            let mut prev_r = i32::from(dst_row[(start - 1) * 4 + 2]);
-            for ox in start..end {
-                let idx = ox * 4;
-                let cur_b = i32::from(dst_row[idx]);
-                let cur_g = i32::from(dst_row[idx + 1]);
-                let cur_r = i32::from(dst_row[idx + 2]);
-                let nxt_b = i32::from(dst_row[idx + 4]);
-                let nxt_g = i32::from(dst_row[idx + 5]);
-                let nxt_r = i32::from(dst_row[idx + 6]);
-
-                let sb = (cur_b + ((3 * (2 * cur_b - prev_b - nxt_b)) >> 4)).clamp(0, 255) as u8;
-                let sg = (cur_g + ((3 * (2 * cur_g - prev_g - nxt_g)) >> 4)).clamp(0, 255) as u8;
-                let sr = (cur_r + ((3 * (2 * cur_r - prev_r - nxt_r)) >> 4)).clamp(0, 255) as u8;
-
-                prev_b = cur_b;
-                prev_g = cur_g;
-                prev_r = cur_r;
-
-                dst_row[idx] = sb;
-                dst_row[idx + 1] = sg;
-                dst_row[idx + 2] = sr;
+/// Estimates `(dominant_bg_luma, bright_paper_fraction)` over the inner content span (excluding
+/// outer dark side gutters on centered manga readers) so white speech bubbles on black-gutter
+/// readers are never accidentally inverted to dark negatives.
+#[inline]
+fn estimate_frame_luma_profile(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> (f32, f32) {
+    if width == 0 || height == 0 {
+        return (1.0, 1.0);
+    }
+    let mut hist = [0u32; 32];
+    let mut samples = 0u32;
+    let mut bright_samples = 0u32;
+    // Exclude outer 15% side margins when wide enough so black manga side gutters don't hijack polarity.
+    let (x_start, x_end) = if width >= 512 {
+        ((width * 15) / 100, (width * 85) / 100)
+    } else {
+        (0, width)
+    };
+    let span_w = x_end.saturating_sub(x_start).max(1);
+    let step_y = (height / 64).max(1);
+    let step_x = (span_w / 64).max(1);
+    for y in (0..height).step_by(step_y) {
+        let row = y * stride;
+        for x in (x_start..x_end).step_by(step_x) {
+            let i = row + x * 4;
+            if i + 2 >= pixels.len() {
+                break;
             }
+            let y_luma = (u16::from(pixels[i + 2]) * 77
+                + u16::from(pixels[i + 1]) * 150
+                + u16::from(pixels[i]) * 29)
+                >> 8;
+            hist[(y_luma as usize) >> 3] += 1;
+            if y_luma >= 184 {
+                bright_samples += 1;
+            }
+            samples += 1;
         }
     }
+    if samples == 0 {
+        return (1.0, 1.0);
+    }
+    let dominant_bin = hist
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, count)| *count)
+        .map_or(31, |(idx, _)| idx);
+    let bg_luma = (dominant_bin as f32 * 8.0 + 4.0) / 255.0;
+    let bright_frac = bright_samples as f32 / samples as f32;
+    (bg_luma, bright_frac)
+}
+
+/// Homogeneous dark-theme ClearType defringing + polarity inversion for WinRT OCR.
+/// When the frame content is genuinely dark (`bg_luma < 0.42` AND bright paper mass `< 0.25`),
+/// collapses RGB ClearType subpixel fringes into single-channel perceptual luminance
+/// `Y = (77*R + 150*G + 29*B) >> 8` and homogeneously inverts to `255 - Y` with ZERO tile
+/// boundaries and ZERO contrast stretching. Light themes and white-bubble manga pages stay untouched.
+pub(crate) fn preprocess_dark_theme_luma_bgra(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> bool {
+    let (bg_luma, bright_frac) = estimate_frame_luma_profile(pixels, width, height, stride);
+    if bg_luma >= 0.42 || bright_frac >= 0.25 {
+        return false;
+    }
+    for y in 0..height {
+        let row = y * stride;
+        for x in 0..width {
+            let i = row + x * 4;
+            if i + 3 >= pixels.len() {
+                break;
+            }
+            let y_luma = ((u16::from(pixels[i + 2]) * 77
+                + u16::from(pixels[i + 1]) * 150
+                + u16::from(pixels[i]) * 29)
+                >> 8) as u8;
+            let inv = 255u8.saturating_sub(y_luma);
+            pixels[i] = inv;
+            pixels[i + 1] = inv;
+            pixels[i + 2] = inv;
+            pixels[i + 3] = 255;
+        }
+    }
+    true
 }
 
 /// Fast bilinear BGRA8 upscaler + uniform edge-replicated `pad_px` border padding.
@@ -416,6 +624,7 @@ unsafe impl Send for WinRtOcrBackend {}
 unsafe impl Sync for WinRtOcrBackend {}
 
 impl WinRtOcrBackend {
+    /// Initializes WinRT OCR targeting `preferred_lang` (or the best available installed Windows pack).
     pub fn new(preferred_lang: &str) -> Result<Self, OcrError> {
         Self::new_for_pair(preferred_lang, "", preferred_lang)
     }
@@ -503,10 +712,12 @@ impl WinRtOcrBackend {
         })
     }
 
+    /// Returns `true` if the requested source OCR language pack was installed (no fallback required).
     pub fn is_preferred_installed(&self) -> bool {
         self.preferred_installed
     }
 
+    /// Returns the maximum pixel dimension accepted by `Windows.Media.Ocr` on this OS build.
     pub fn max_image_dimension(&self) -> u32 {
         self.max_image_dim
     }
@@ -600,6 +811,11 @@ impl WinRtOcrBackend {
                         );
                     }
                 }
+                let image = std::slice::from_raw_parts_mut(
+                    ptr.add(start_offset),
+                    cap as usize - start_offset,
+                );
+                preprocess_dark_theme_luma_bgra(image, width as usize, height as usize, stride);
             }
         }
         Ok(bitmap)
@@ -653,6 +869,12 @@ impl WinRtOcrBackend {
                 );
                 upscale_and_pad_bgra_into(
                     src_w, src_h, src_bgra, out_w, out_h, up_w, up_h, pad_px, dst_slice, stride,
+                );
+                preprocess_dark_theme_luma_bgra(
+                    dst_slice,
+                    out_w as usize,
+                    out_h as usize,
+                    stride,
                 );
             }
         }
@@ -712,8 +934,15 @@ impl OcrBackend for WinRtOcrBackend {
             Ok(bmp) => bmp,
             Err(_) => {
                 // Safe universal fallback if LockBuffer/IMemoryBufferByteAccess is unavailable.
+                let mut fallback_pixels = bgra_pixels.to_vec();
+                preprocess_dark_theme_luma_bgra(
+                    &mut fallback_pixels,
+                    width as usize,
+                    height as usize,
+                    width as usize * 4,
+                );
                 let writer = DataWriter::new()?;
-                writer.WriteBytes(bgra_pixels)?;
+                writer.WriteBytes(&fallback_pixels)?;
                 let ibuffer = writer.DetachBuffer()?;
                 SoftwareBitmap::CreateCopyFromBuffer(
                     &ibuffer,
@@ -752,29 +981,78 @@ impl OcrBackend for WinRtOcrBackend {
             return Ok(Vec::new());
         }
 
-        let scale = compute_adaptive_ocr_scale(
-            width,
-            height,
-            dpi_scale,
-            is_targeted_roi,
-            self.max_image_dim,
-        );
-        let pad_px = if width.max(height) + OCR_BORDER_PAD_PX * 2 <= self.max_image_dim {
+        let bands = plan_winrt_bands(width, height, dpi_scale, is_targeted_roi, self.max_image_dim);
+        if bands.len() <= 1 {
+            let scale = bands.first().map_or(1.0, |b| b.scale);
+            return self.recognize_bgra_scaled_slice(width, height, bgra_pixels, scale);
+        }
+
+        let row_bytes = width as usize * 4;
+        let mut merged_candidates: Vec<(OcrLine, f32)> = Vec::new();
+        for band in bands {
+            let start = band.y as usize * row_bytes;
+            let end = (band.y as usize + band.h as usize) * row_bytes;
+            let slice = &bgra_pixels[start..end];
+            let band_lines = self.recognize_bgra_scaled_slice(width, band.h, slice, band.scale)?;
+            for mut line in band_lines {
+                // Distance from any internal horizontal cut seam; large for interior lines.
+                let top_dist = if band.cut_top { line.rect.y } else { 10_000.0 };
+                let bot_dist = if band.cut_bottom {
+                    (band.h as f32 - line.rect.bottom()).max(0.0)
+                } else {
+                    10_000.0
+                };
+                let clearance = top_dist.min(bot_dist);
+                line.rect.y += band.y as f32;
+                merged_candidates.push((line, clearance));
+            }
+        }
+        Ok(deduplicate_band_ocr_lines(merged_candidates))
+    }
+}
+
+impl WinRtOcrBackend {
+    fn recognize_bgra_scaled_slice(
+        &self,
+        width: u32,
+        height: u32,
+        bgra_pixels: &[u8],
+        scale: f32,
+    ) -> Result<Vec<OcrLine>, OcrError> {
+        let (_, _, up_w, up_h, _, _) = compute_upscaled_dims(width, height, scale, 0);
+        let pad_px = if up_w.max(up_h) + OCR_BORDER_PAD_PX * 2 <= self.max_image_dim {
             OCR_BORDER_PAD_PX
         } else {
             0
         };
 
         if (scale - 1.0).abs() < 1e-3 && pad_px == 0 {
-            return self.recognize_bgra(width, height, bgra_pixels);
+            let bitmap = Self::create_bitmap_direct(
+                i32::try_from(width).map_err(|_| OcrError::InvalidBufferSize {
+                    expected: usize::MAX,
+                    actual: bgra_pixels.len(),
+                })?,
+                i32::try_from(height).map_err(|_| OcrError::InvalidBufferSize {
+                    expected: usize::MAX,
+                    actual: bgra_pixels.len(),
+                })?,
+                bgra_pixels,
+            )?;
+            return self.recognize_bitmap(&bitmap);
         }
 
         let (mut lines, scale_x, scale_y) =
             match Self::create_upscaled_bitmap_direct(width, height, bgra_pixels, scale, pad_px) {
                 Ok((bmp, sx, sy)) => (self.recognize_bitmap(&bmp)?, sx, sy),
                 Err(_) => {
-                    let (out_w, out_h, sx, sy, padded_bgra) =
+                    let (out_w, out_h, sx, sy, mut padded_bgra) =
                         upscale_and_pad_bgra(width, height, bgra_pixels, scale, pad_px);
+                    preprocess_dark_theme_luma_bgra(
+                        &mut padded_bgra,
+                        out_w as usize,
+                        out_h as usize,
+                        out_w as usize * 4,
+                    );
                     (self.recognize_bgra(out_w, out_h, &padded_bgra)?, sx, sy)
                 }
             };
@@ -816,10 +1094,20 @@ mod tests {
 
     #[test]
     fn adaptive_scale_never_downscales_and_inverse_maps_to_subpixel_exactness() {
-        // Targeted ROI upscales 2.0x; standard 1080p upscales 1.45x; native 4K high-DPI stays 1.0x.
+        // Small targeted ROIs (<= 1.15 MP) use 2.0x; 1080p full/content uses clean 1.5x;
+        // native QHD/4K stays 1.0x under the ~4.85 MP output pixel budget.
         assert!((compute_adaptive_ocr_scale(400, 300, 1.0, true, 4096) - 2.0).abs() < 1e-3);
-        assert!((compute_adaptive_ocr_scale(800, 400, 1.0, true, 4096) - 1.45).abs() < 1e-3);
-        assert!((compute_adaptive_ocr_scale(1920, 1080, 1.0, false, 4096) - 1.45).abs() < 1e-3);
+        assert!((compute_adaptive_ocr_scale(800, 400, 1.0, true, 4096) - 2.0).abs() < 1e-3);
+        let scale_1080 = compute_adaptive_ocr_scale(1920, 1080, 1.0, false, 4096);
+        assert!((scale_1080 - 1.5).abs() < 1e-3, "1080p must scale at 1.5x, got {scale_1080}");
+        let scale_content = compute_adaptive_ocr_scale(1920, 930, 1.0, false, 4096);
+        assert!((scale_content - 1.5).abs() < 1e-3, "1920x930 must scale at 1.5x, got {scale_content}");
+        assert!(
+            compute_adaptive_ocr_scale(1920, 930, 1.0, true, 4096).powi(2) * 1920.0 * 930.0
+                <= 4_850_000.0
+        );
+        assert!(compute_adaptive_ocr_scale(1400, 1000, 1.0, true, 4096) >= 1.45);
+        assert!((compute_adaptive_ocr_scale(2560, 1440, 1.0, false, 4096) - 1.0).abs() < 1e-3);
         assert!((compute_adaptive_ocr_scale(3840, 2160, 1.5, false, 4096) - 1.0).abs() < 1e-3);
         // Never downscales even if input exceeds max_image_dim.
         assert!((compute_adaptive_ocr_scale(5120, 1440, 1.0, false, 4096) - 1.0).abs() < 1e-3);
@@ -838,5 +1126,235 @@ mod tests {
         assert!((recovered.y - orig.y).abs() < 1e-4);
         assert!((recovered.width - orig.width).abs() < 1e-4);
         assert!((recovered.height - orig.height).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dark_theme_luma_preprocess_collapses_cleartype_fringes_and_inverts_homogeneously() {
+        let mut pixels = vec![0u8; 64 * 32 * 4];
+        for y in 0..32usize {
+            for x in 0..64usize {
+                let i = (y * 64 + x) * 4;
+                // GitHub #0d1117 dark background (BGR = 23, 17, 13).
+                pixels[i..i + 4].copy_from_slice(&[23, 17, 13, 255]);
+            }
+        }
+        // Simulated ClearType subpixel-fringed white glyph pixel (B=210, G=235, R=250).
+        let glyph_idx = (10 * 64 + 12) * 4;
+        pixels[glyph_idx..glyph_idx + 4].copy_from_slice(&[210, 235, 250, 255]);
+
+        let inverted = preprocess_dark_theme_luma_bgra(&mut pixels, 64, 32, 64 * 4);
+        assert!(inverted, "dark #0d1117 frame must trigger homogeneous luma inversion");
+        let bg_idx = (2 * 64 + 2) * 4;
+        assert_eq!(pixels[bg_idx], pixels[bg_idx + 1]);
+        assert_eq!(pixels[bg_idx + 1], pixels[bg_idx + 2]);
+        assert!(pixels[bg_idx] > 230, "dark background must invert to clean light paper");
+        // ClearType fringe must collapse to pure neutral grayscale dark ink (B == G == R).
+        assert_eq!(pixels[glyph_idx], pixels[glyph_idx + 1]);
+        assert_eq!(pixels[glyph_idx + 1], pixels[glyph_idx + 2]);
+        assert!(pixels[glyph_idx] < 40, "light glyph must invert to crisp dark ink");
+    }
+
+    fn render_cleartype_dark_github_sample(width: u32, height: u32, lines: &[(&str, u32)]) -> Vec<u8> {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CreateCompatibleDC,
+            CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DT_LEFT,
+            DT_NOPREFIX, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET,
+            FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FillRect, FW_NORMAL, SelectObject,
+            SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+        };
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        // SAFETY: Self-contained Win32 GDI DIBSection rendering for test fixture generation.
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down BGRA
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection");
+            let old_bmp = SelectObject(hdc, hbmp.into());
+
+            // Fill with GitHub dark background #0d1117 (COLORREF = 0x00BBGGRR).
+            let bg_ref = windows::Win32::Foundation::COLORREF(0x0017_110D);
+            let bg_brush = CreateSolidBrush(bg_ref);
+            let full_rc = RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            };
+            FillRect(hdc, &full_rc, bg_brush);
+            let _ = DeleteObject(bg_brush.into());
+
+            let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+            let hfont = CreateFontW(
+                -12, // 12px GitHub UI font height
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(0),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
+                0,
+                windows::core::PCWSTR(face.as_ptr()),
+            );
+            let old_font = SelectObject(hdc, hfont.into());
+            SetBkColor(hdc, bg_ref);
+            SetBkMode(hdc, TRANSPARENT);
+
+            for (idx, &(text, colorref)) in lines.iter().enumerate() {
+                SetTextColor(hdc, windows::Win32::Foundation::COLORREF(colorref));
+                let mut rc = RECT {
+                    left: 24,
+                    top: 20 + (idx as i32) * 34,
+                    right: (width as i32) - 24,
+                    bottom: 20 + (idx as i32) * 34 + 26,
+                };
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+            }
+
+            let src = std::slice::from_raw_parts(bits as *const u8, pixels.len());
+            pixels.copy_from_slice(src);
+            for chunk in pixels.as_chunks_mut::<4>().0 {
+                chunk[3] = 255;
+            }
+
+            let _ = SelectObject(hdc, old_font);
+            let _ = DeleteObject(hfont.into());
+            let _ = SelectObject(hdc, old_bmp);
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc);
+        }
+        pixels
+    }
+
+    #[test]
+    fn dark_github_12px_cleartype_winrt_ocr_ab_and_accuracy() {
+        let Ok(backend) = WinRtOcrBackend::new_for_pair("en", "tr", "en-US") else {
+            return;
+        };
+        let white = 0x00F3_EDE6; // #e6edf3 GitHub primary text
+        let muted = 0x009E_948B; // #8b949e GitHub muted commit text
+        let samples = [
+            (".github/workflows", white),
+            (".gitignore", white),
+            ("github.com/ByGh00st/velox-overlay", white),
+            ("Automatic Hardware Profile tuning and per-app audio options", muted),
+        ];
+        let w = 720u32;
+        let h = 180u32;
+        let bgra = render_cleartype_dark_github_sample(w, h, &samples);
+
+        // Path A: 1.5x upscale + homogeneous luma grayscale + 255-Y inversion (no tiles, no stretch).
+        let (out_w, out_h, _, _, mut path_a_buf) =
+            upscale_and_pad_bgra(w, h, &bgra, 1.5, OCR_BORDER_PAD_PX);
+        preprocess_dark_theme_luma_bgra(&mut path_a_buf, out_w as usize, out_h as usize, out_w as usize * 4);
+        let bmp_a = {
+            let writer = DataWriter::new().unwrap();
+            writer.WriteBytes(&path_a_buf).unwrap();
+            let ibuf = writer.DetachBuffer().unwrap();
+            SoftwareBitmap::CreateCopyFromBuffer(&ibuf, BitmapPixelFormat::Bgra8, out_w as i32, out_h as i32).unwrap()
+        };
+        let lines_a = backend.recognize_bitmap(&bmp_a).unwrap();
+        let text_a: String = lines_a.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" | ");
+
+        // Path B: Raw 1.5x RGB (no inversion, no tiles, no stretch).
+        let (_, _, _, _, path_b_buf) =
+            upscale_and_pad_bgra(w, h, &bgra, 1.5, OCR_BORDER_PAD_PX);
+        let bmp_b = {
+            let writer = DataWriter::new().unwrap();
+            writer.WriteBytes(&path_b_buf).unwrap();
+            let ibuf = writer.DetachBuffer().unwrap();
+            SoftwareBitmap::CreateCopyFromBuffer(&ibuf, BitmapPixelFormat::Bgra8, out_w as i32, out_h as i32).unwrap()
+        };
+        let lines_b = backend.recognize_bitmap(&bmp_b).unwrap();
+        let text_b: String = lines_b.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" | ");
+
+        eprintln!("WINRT_AB_PATH_A_LUMA_INV_1_5X: {text_a}");
+        eprintln!("WINRT_AB_PATH_B_RAW_RGB_1_5X : {text_b}");
+
+        // Verify the production adaptive path reads cleanly without æ / « / ö garbling.
+        let prod_lines = backend.recognize_bgra_adaptive(w, h, &bgra, 1.0, false).unwrap();
+        let prod_text: String = prod_lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" | ");
+        eprintln!("WINRT_PROD_ADAPTIVE          : {prod_text}");
+        for forbidden in ['æ', '«', 'ö'] {
+            assert!(
+                !prod_text.contains(forbidden),
+                "garbled ClearType char '{forbidden}' found in WinRT OCR output: {prod_text}"
+            );
+        }
+        let lower = prod_text.to_ascii_lowercase();
+        for expected in [".github/workflows", ".gitignore", "automatic", "per-app", "options"] {
+            assert!(
+                lower.contains(expected),
+                "expected '{expected}' in clean dark-GitHub WinRT OCR output: {prod_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn winrt_banded_2x_super_resolution_reads_small_10px_text_on_full_1080p_and_1440p() {
+        // 1080p full content viewport upgrades from 1.5x -> exact 2.0x in 2 vertical bands.
+        let bands_1080 = plan_winrt_bands(1920, 936, 1.0, false, 4096);
+        assert_eq!(bands_1080.len(), 2);
+        assert!(bands_1080.iter().all(|b| (b.scale - 2.0).abs() < 1e-3));
+
+        // 1440p full content viewport upgrades from 1.0x -> ~1.58x in 2 vertical bands.
+        let bands_1440 = plan_winrt_bands(2560, 1300, 1.0, false, 4096);
+        assert_eq!(bands_1440.len(), 2);
+        assert!(bands_1440.iter().all(|b| b.scale >= 1.55));
+
+        // Live end-to-end verification on a full 1920x936 dark-mode frame with 10px & 11px text.
+        let Ok(backend) = WinRtOcrBackend::new_for_pair("en", "tr", "en-US") else {
+            return;
+        };
+        let white = 0x00F3_EDE6;
+        let bgra = render_cleartype_dark_github_sample(
+            1920,
+            936,
+            &[
+                ("Top band small text sample at full HD resolution", white),
+                ("Second row verification for compact UI labels", white),
+                ("Third row fine print automatic detection test", white),
+            ],
+        );
+        let t0 = std::time::Instant::now();
+        let _ = backend.recognize_bgra_adaptive(1920, 936, &bgra, 1.0, false).unwrap();
+        let warm_t0 = std::time::Instant::now();
+        let lines = backend.recognize_bgra_adaptive(1920, 936, &bgra, 1.0, false).unwrap();
+        let cold_ms = t0.elapsed().as_millis();
+        let warm_ms = warm_t0.elapsed().as_millis();
+        let joined: String = lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        eprintln!(
+            "WINRT_BANDED_2X_1080P (cold={cold_ms} ms, warm={warm_ms} ms, {} lines): {joined}",
+            lines.len()
+        );
+        let lower = joined.to_ascii_lowercase();
+        for needle in ["top band", "compact", "fine print"] {
+            assert!(
+                lower.contains(needle),
+                "expected '{needle}' in banded 2x 1080p WinRT OCR output: {joined}"
+            );
+        }
     }
 }

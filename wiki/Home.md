@@ -6,6 +6,7 @@ Welcome to the official technical documentation for **Velox Overlay** — a hard
 
 | Guide | What You Will Find |
 | :--- | :--- |
+| **[Codebase & Architecture Guide](../docs/CODEBASE_GUIDE.md)** | Developer map of every module in `src/`, `src-tauri/`, and `ui/`, 5-thread concurrency diagram, frame lifecycle, and where-to-edit guide |
 | **[Architecture & Pipeline](Architecture-and-Pipeline.md)** | `WDA_EXCLUDEFROMCAPTURE` (+ 2-VSync OBS/Discord cloak), 1px 8-strip keyframe HLSL flow with integer-snapped `0.75 px` hysteresis, middle-click autoscroll (`⇕`) & cruise-scan, ClearType-free HLSL color consensus, and hysteresis box locking |
 | **[Translation Engines & Models](Translation-Engines-and-Models.md)** | **32 on-demand INT8 ONNX packs** (`24 Firefox INT8` + `8 Opus-MT INT8`) + **240 EN-pivot pairs = 272 offline pairs** (`~22–36 MB` active RAM), Fast Online Ultra-Lite, Context-Aware BYOK / Local Ollama, SHA-256 verification, and strengthened universal 19-language same-language guard |
 | **[OCR & Language Support](OCR-and-Language-Support.md)** | Sharpened Hermite + unsharp SWAR WinRT OCR upscaling + `16 px` border padding, missing Windows OCR pack dashboard banner, PaddleOCR PP-OCRv5 ONNX, MangaOCR ViT+BERT ONNX, and all 20 supported languages (CJK & Arabic RTL) |

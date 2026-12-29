@@ -50,6 +50,13 @@ float rgb_to_luma(float3 rgb) {
     return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
+bool is_table_divider(float3 rgb) {
+    // GitHub's 1px #30363d separators must not vote as the surrounding page background.
+    return abs(rgb.r - 0.188f) < 0.045f
+        && abs(rgb.g - 0.212f) < 0.045f
+        && abs(rgb.b - 0.239f) < 0.045f;
+}
+
 // ---------------------------------------------------------------------------
 // Pass 1: 1:1 Full-Vertical Multi-Strip 4-Quadrant Contrast-Aware Row Signature
 // Encodes 4 independent horizontal sub-column ink/luma projections `(q0, q1, q2, q3)`
@@ -280,10 +287,212 @@ void CS_CorrelateStrips(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 }
 
 // ---------------------------------------------------------------------------
+// Pass 1b: 1:1 Full-Horizontal Multi-Strip 4-Quadrant Column Signature (Workstream 6)
+// On-demand 90-degree twin of CS_BuildRowSignatures for horizontal manga/webtoon scrolling.
+// Dispatch(ceil(full_width / 64), num_strips, 1)
+// ---------------------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void CS_BuildColSignatures(uint3 tid : SV_DispatchThreadID) {
+    uint x = tid.x;
+    uint strip = tid.y;
+    if (x >= full_width || strip >= num_strips) {
+        return;
+    }
+
+    float y0 = float(y_margin_top);
+    float y1 = float(max(int(full_height) - int(y_margin_bot), int(y_margin_top) + 32));
+    float usable_h = max(y1 - y0, float(num_strips * 4));
+    float strip_h = usable_h / float(num_strips);
+    float strip_y0 = y0 + float(strip) * strip_h;
+    float quad_h = strip_h * 0.25f;
+    int max_y = int(full_height) - 1;
+
+    float q_out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    [unroll]
+    for (int qi = 0; qi < 4; ++qi) {
+        float acc = 0.0f;
+        float lo = 1.0f;
+        float hi_l = 0.0f;
+        float qy0 = strip_y0 + float(qi) * quad_h;
+        [unroll]
+        for (int s = 0; s < 6; ++s) {
+            float t = (float(s) + 0.5f) / 6.0f;
+            int sy = clamp(int(qy0 + quad_h * t), 0, max_y);
+            float3 rgb = g_curr_bgra.Load(int3(int(x), sy, 0)).rgb;
+            float l = rgb_to_luma(rgb);
+            acc += l;
+            lo = min(lo, l);
+            hi_l = max(hi_l, l);
+        }
+        float avg = acc / 6.0f;
+        float blend = saturate((avg - 0.35f) / 0.30f);
+        float extreme = lerp(hi_l, lo, blend);
+        q_out[qi] = 0.55f * avg + 0.45f * extreme;
+    }
+
+    g_out_sig[strip * full_width + x] = float4(q_out[0], q_out[1], q_out[2], q_out[3]);
+}
+
+float eval_col_strip_sad(uint strip_base, int x_start, int x_end, int dx, int step) {
+    float sad = 0.0f;
+    float count = 0.0f;
+    for (int x = x_start; x < x_end; x += step) {
+        int cx = x + dx;
+        if (cx >= x_start && cx < x_end) {
+            float4 r = g_ref_sig[strip_base + uint(x)];
+            float4 c = g_curr_sig[strip_base + uint(cx)];
+            float4 d = abs(r - c);
+            sad += (d.x + d.y + d.z + d.w) * 0.25f;
+            count += 1.0f;
+        }
+    }
+    if (count < 24.0f) {
+        return 999.0f;
+    }
+    return sad / count;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2b: Parallel 1px Horizontal Multi-Strip Column-Signature Correlation (Workstream 6)
+// Dispatch(num_strips, 1, 1) — writes horizontal displacement `dx` into `StripFlowSample.dy`.
+// ---------------------------------------------------------------------------
+[numthreads(128, 1, 1)]
+void CS_CorrelateColStrips(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint strip = gid.x;
+    uint lane = gtid.x;
+    if (strip >= num_strips) {
+        return;
+    }
+
+    uint strip_base = strip * full_width;
+    int w = int(full_width);
+    int margin_x = int(float(full_width) * 0.04f);
+    int x_start = clamp(margin_x, 0, max(w - 32, 0));
+    int x_end   = clamp(w - margin_x, x_start + 32, w);
+
+    int radius = max(search_radius_dy, 1);
+    int coarse_step = (radius > 32) ? 2 : 1;
+    int col_stride = (radius > 32) ? 2 : 1;
+    int total_cands = (2 * radius) / coarse_step + 1;
+
+    float local_best_sad = 999.0f;
+    int   local_best_dx = search_center_dy;
+    float local_second_sad = 999.0f;
+    int   local_second_dx = search_center_dy;
+
+    for (int idx = int(lane); idx < total_cands; idx += 128) {
+        int dx = search_center_dy - radius + idx * coarse_step;
+        float s = eval_col_strip_sad(strip_base, x_start, x_end, dx, col_stride);
+        if (s < local_best_sad) {
+            if (abs(dx - local_best_dx) >= 6) {
+                local_second_sad = local_best_sad;
+                local_second_dx = local_best_dx;
+            }
+            local_best_sad = s;
+            local_best_dx = dx;
+        } else if (s < local_second_sad && abs(dx - local_best_dx) >= 6) {
+            local_second_sad = s;
+            local_second_dx = dx;
+        }
+    }
+
+    gs_best_sad[lane] = local_best_sad;
+    gs_best_dy[lane] = local_best_dx;
+    gs_second_sad[lane] = local_second_sad;
+    gs_second_dy[lane] = local_second_dx;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0) {
+        float best_sad = 999.0f;
+        int best_dx = search_center_dy;
+        for (int i = 0; i < 128; ++i) {
+            if (gs_best_sad[i] < best_sad) {
+                best_sad = gs_best_sad[i];
+                best_dx = gs_best_dy[i];
+            }
+        }
+        gs_coarse_best_dy = best_dx;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    int coarse_dx = gs_coarse_best_dy;
+    int min_dx = search_center_dy - radius;
+    int max_dx = search_center_dy + radius;
+    if (lane < 9u) {
+        int dx = coarse_dx + int(lane) - 4;
+        if (dx >= min_dx && dx <= max_dx) {
+            gs_fine_sad[lane] = eval_col_strip_sad(strip_base, x_start, x_end, dx, 1);
+        } else {
+            gs_fine_sad[lane] = 999.0f;
+        }
+    } else if (lane == 9u) {
+        gs_zero_sad = eval_col_strip_sad(strip_base, x_start, x_end, 0, 1);
+    } else if (lane == 10u) {
+        float sum = 0.0f;
+        float sum_sq = 0.0f;
+        float vcount = 0.0f;
+        for (int x = x_start; x < x_end; x += 2) {
+            float4 r = g_ref_sig[strip_base + uint(x)];
+            float m = (r.x + r.y + r.z + r.w) * 0.25f;
+            sum += m;
+            sum_sq += m * m;
+            vcount += 1.0f;
+        }
+        float mean = sum / max(vcount, 1.0f);
+        gs_variance = max(0.0f, (sum_sq / max(vcount, 1.0f)) - mean * mean);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0) {
+        int best_slot = 4;
+        float fine_best_sad = gs_fine_sad[4];
+        for (int k = 1; k <= 7; ++k) {
+            if (gs_fine_sad[k] < fine_best_sad) {
+                fine_best_sad = gs_fine_sad[k];
+                best_slot = k;
+            }
+        }
+        int fine_best_dx = coarse_dx + best_slot - 4;
+
+        float second_sad = 999.0f;
+        for (int j = 0; j < 128; ++j) {
+            if (abs(gs_best_dy[j] - fine_best_dx) >= 6 && gs_best_sad[j] < second_sad) {
+                second_sad = gs_best_sad[j];
+            }
+            if (abs(gs_second_dy[j] - fine_best_dx) >= 6 && gs_second_sad[j] < second_sad) {
+                second_sad = gs_second_sad[j];
+            }
+        }
+
+        float refined_dx = float(fine_best_dx);
+        float s_prev = gs_fine_sad[best_slot - 1];
+        float s_next = gs_fine_sad[best_slot + 1];
+        if (s_prev < 900.0f && s_next < 900.0f) {
+            float denom = 2.0f * (s_prev - 2.0f * fine_best_sad + s_next);
+            if (denom > 1e-5f) {
+                float frac = clamp((s_prev - s_next) / denom, -0.5f, 0.5f);
+                refined_dx += frac;
+            }
+        }
+
+        StripFlowSample out_s;
+        out_s.dy = refined_dx;
+        out_s.sad = fine_best_sad;
+        out_s.second_sad = second_sad;
+        out_s.zero_sad = gs_zero_sad;
+        out_s.variance = gs_variance;
+        out_s.valid_rows = float(x_end - x_start);
+        out_s.pad0 = 0.0f;
+        out_s.pad1 = 0.0f;
+        g_flow_out[strip] = out_s;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pass 3: Mode/Histogram Perimeter Background + ClearType-Immune Interior Ink
 // 1 thread per active OCR text box.
-// - Background: 16-bin luminance histogram mode over 36 perimeter samples so
-//   tight adjacent black text on white pages never averages into muddy gray.
+// - Background: 16-bin luminance histogram mode over 48 dual-ring perimeter samples (±2px / ±5px)
+//   so tight black manga borders or adjacent lines never pollute the bubble background color.
 // - Foreground: 12x6 interior ink consensus rejecting 1px ClearType RGB fringes
 //   and minority accent links/dots; snaps near-neutral text to #111111 / #F3F4F6.
 // ---------------------------------------------------------------------------
@@ -306,66 +515,64 @@ void CS_SampleBoxColors(uint3 tid : SV_DispatchThreadID) {
         bin_rgb[b] = float3(0.0f, 0.0f, 0.0f);
     }
 
-    int top_y = clamp(int(box.y) - 2, 0, max_y);
-    int bot_y = clamp(int(box.y + box.height) + 2, 0, max_y);
-    int left_x = clamp(int(box.x) - 2, 0, max_x);
-    int right_x = clamp(int(box.x + box.width) + 2, 0, max_x);
-
-    // 12 top + 12 bottom perimeter samples
-    for (int i = 0; i < 12; ++i) {
-        float t = (float(i) + 0.5f) / 12.0f;
-        int sx = clamp(int(box.x + box.width * t), 0, max_x);
-
-        float3 ct = g_curr_bgra.Load(int3(sx, top_y, 0)).rgb;
-        int bt = clamp(int(rgb_to_luma(ct) * 15.99f), 0, 15);
-        bin_count[bt] += 1.0f;
-        bin_rgb[bt] += ct;
-
-        float3 cb = g_curr_bgra.Load(int3(sx, bot_y, 0)).rgb;
-        int bb = clamp(int(rgb_to_luma(cb) * 15.99f), 0, 15);
-        bin_count[bb] += 1.0f;
-        bin_rgb[bb] += cb;
-    }
-
-    // 4 left + 4 right perimeter samples
-    for (int j = 0; j < 4; ++j) {
-        float t = (float(j) + 0.5f) / 4.0f;
-        int sy = clamp(int(box.y + box.height * t), 0, max_y);
-
-        float3 cl = g_curr_bgra.Load(int3(left_x, sy, 0)).rgb;
-        int bl = clamp(int(rgb_to_luma(cl) * 15.99f), 0, 15);
-        bin_count[bl] += 1.0f;
-        bin_rgb[bl] += cl;
-
-        float3 cr = g_curr_bgra.Load(int3(right_x, sy, 0)).rgb;
-        int br = clamp(int(rgb_to_luma(cr) * 15.99f), 0, 15);
-        bin_count[br] += 1.0f;
-        bin_rgb[br] += cr;
-    }
-
-    // 4 corner samples (least likely to hit adjacent vertical text lines)
-    int cx[4] = { left_x, right_x, left_x, right_x };
-    int cy[4] = { top_y, top_y, bot_y, bot_y };
+    // Dual-ring perimeter sampling (±2px inner + ±5px outer, 48 samples total) so thin black
+    // manga bubble outlines or adjacent dark text lines never drag the background mode down.
+    int offsets[2] = { 2, 5 };
     [unroll]
-    for (int k = 0; k < 4; ++k) {
-        float3 cc = g_curr_bgra.Load(int3(cx[k], cy[k], 0)).rgb;
-        int bc = clamp(int(rgb_to_luma(cc) * 15.99f), 0, 15);
-        bin_count[bc] += 1.0f;
-        bin_rgb[bc] += cc;
+    for (int ri = 0; ri < 2; ++ri) {
+        int off = offsets[ri];
+        int top_y = clamp(int(box.y) - off, 0, max_y);
+        int bot_y = clamp(int(box.y + box.height) + off, 0, max_y);
+        int left_x = clamp(int(box.x) - off, 0, max_x);
+        int right_x = clamp(int(box.x + box.width) + off, 0, max_x);
+
+        // 8 top + 8 bottom samples per ring
+        for (int i = 0; i < 8; ++i) {
+            float t = (float(i) + 0.5f) / 8.0f;
+            int sx = clamp(int(box.x + box.width * t), 0, max_x);
+
+            float3 ct = g_curr_bgra.Load(int3(sx, top_y, 0)).rgb;
+            int bt = clamp(int(rgb_to_luma(ct) * 15.99f), 0, 15);
+            if (!is_table_divider(ct)) { bin_count[bt] += 1.0f; bin_rgb[bt] += ct; }
+
+            float3 cb = g_curr_bgra.Load(int3(sx, bot_y, 0)).rgb;
+            int bb = clamp(int(rgb_to_luma(cb) * 15.99f), 0, 15);
+            if (!is_table_divider(cb)) { bin_count[bb] += 1.0f; bin_rgb[bb] += cb; }
+        }
+
+        // 2 left + 2 right samples per ring
+        for (int j = 0; j < 2; ++j) {
+            float t = (float(j) + 0.5f) / 2.0f;
+            int sy = clamp(int(box.y + box.height * t), 0, max_y);
+
+            float3 cl = g_curr_bgra.Load(int3(left_x, sy, 0)).rgb;
+            int bl = clamp(int(rgb_to_luma(cl) * 15.99f), 0, 15);
+            if (!is_table_divider(cl)) { bin_count[bl] += 1.0f; bin_rgb[bl] += cl; }
+
+            float3 cr = g_curr_bgra.Load(int3(right_x, sy, 0)).rgb;
+            int br = clamp(int(rgb_to_luma(cr) * 15.99f), 0, 15);
+            if (!is_table_divider(cr)) { bin_count[br] += 1.0f; bin_rgb[br] += cr; }
+        }
+
+        // 4 corner samples per ring
+        int cx[4] = { left_x, right_x, left_x, right_x };
+        int cy[4] = { top_y, top_y, bot_y, bot_y };
+        [unroll]
+        for (int k = 0; k < 4; ++k) {
+            float3 cc = g_curr_bgra.Load(int3(cx[k], cy[k], 0)).rgb;
+            int bc = clamp(int(rgb_to_luma(cc) * 15.99f), 0, 15);
+            if (!is_table_divider(cc)) { bin_count[bc] += 1.0f; bin_rgb[bc] += cc; }
+        }
     }
 
-    // Find dominant 3-bin mode cluster (`[b-1..b+1]`) across the 36 perimeter samples.
+    // Find dominant 3-bin mode cluster (`[b-1..b+1]`) across the 48 perimeter samples.
+    // Slightly favor the brighter flat background cluster when counts are nearly tied (<= 2)
+    // so thin dark comic borders never win over white speech-bubble interiors.
     float best_cluster_count = -1.0f;
+    float best_cluster_luma = -1.0f;
     float3 best_cluster_rgb = float3(1.0f, 1.0f, 1.0f);
-    float light_cluster_count = 0.0f;
-    float3 light_cluster_rgb = float3(0.0f, 0.0f, 0.0f);
-
     [unroll]
     for (int b = 0; b < 16; ++b) {
-        if (b >= 12) {
-            light_cluster_count += bin_count[b];
-            light_cluster_rgb += bin_rgb[b];
-        }
         float csum = bin_count[b];
         float3 rsum = bin_rgb[b];
         if (b > 0) {
@@ -376,17 +583,15 @@ void CS_SampleBoxColors(uint3 tid : SV_DispatchThreadID) {
             csum += bin_count[b + 1];
             rsum += bin_rgb[b + 1];
         }
-        if (csum > best_cluster_count) {
+        float cluma = (csum > 0.0f) ? rgb_to_luma(rsum / csum) : -1.0f;
+        if (csum > best_cluster_count + 2.0f || (abs(csum - best_cluster_count) <= 2.0f && cluma > best_cluster_luma)) {
             best_cluster_count = csum;
+            best_cluster_luma = cluma;
             best_cluster_rgb = rsum;
         }
     }
 
-    // If a clean light/white paper background (`luma >= 0.75`, bins 12..15) occupies >= 35% of
-    // the perimeter, prefer it over any dark adjacent text stroke cluster invading top/bottom.
-    float3 bg = (light_cluster_count >= 12.5f)
-        ? (light_cluster_rgb / max(light_cluster_count, 1.0f))
-        : (best_cluster_rgb / max(best_cluster_count, 1.0f));
+    float3 bg = best_cluster_rgb / max(best_cluster_count, 1.0f);
     float bg_luma = rgb_to_luma(bg);
 
     // Interior 12x6 ink consensus: reject 1px ClearType RGB fringes and minority links/dots.
@@ -445,15 +650,18 @@ void CS_SampleBoxColors(uint3 tid : SV_DispatchThreadID) {
         } else if (neutral_count >= 1.0f) {
             float3 avg_n = neutral_sum / neutral_count;
             float n_luma = rgb_to_luma(avg_n);
-            // Keep clean neutral grayscale (eliminates residual ClearType color tint).
-            best_fg = (bg_luma > 0.5f)
-                ? float3(min(n_luma, 0.16f), min(n_luma, 0.16f), min(n_luma, 0.16f))
-                : float3(max(n_luma, 0.88f), max(n_luma, 0.88f), max(n_luma, 0.88f));
+            // Preserve the sampled neutral ink luminance (muted secondary text is meaningful).
+            best_fg = avg_n;
         }
     }
 
+    // The winning perimeter cluster estimates how much of the surrounding area is a flat
+    // background. On illustrated/textured pages a wide white box can erase artwork, so pass
+    // this confidence through alpha for the renderer's mask-opacity policy.
+    float bg_confidence = best_cluster_count / 48.0f;
+
     ColorBoxOutput res;
-    res.bg_rgba = float4(bg, 1.0f);
+    res.bg_rgba = float4(bg, saturate(bg_confidence));
     res.fg_rgba = float4(best_fg, 1.0f);
     g_color_out[idx] = res;
 }

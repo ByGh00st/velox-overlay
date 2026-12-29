@@ -127,6 +127,7 @@ fn backup_path(path: &std::path::Path, index: usize) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Installs the global `tracing` subscriber with a rotating opt-in diagnostic file writer (`velox.log`).
 pub fn initialize() {
     let log_dir = velox_overlay::config::default_app_data_dir();
     let _ = fs::create_dir_all(&log_dir);
@@ -143,12 +144,16 @@ pub fn initialize() {
     }
 }
 
+/// Enables or disables verbose `debug`-level file diagnostics dynamically at runtime.
 pub fn set_enabled(enabled: bool) {
     if let Some(log) = DIAGNOSTIC_LOG.get() {
         log.set_enabled(enabled);
     }
     if let Some(filter) = FILTER_HANDLE.get() {
-        let level = if enabled { "info" } else { "warn" };
+        // Diagnostics include per-scan OCR/merge/render traces; keep them available when the
+        // user explicitly enables file logging. The writer remains disabled and WARN-only by
+        // default, so DEBUG events are neither formatted to disk nor written while opted out.
+        let level = if enabled { "debug" } else { "warn" };
         let _ = filter.reload(EnvFilter::new(level));
     }
     if enabled {
@@ -156,6 +161,7 @@ pub fn set_enabled(enabled: bool) {
     }
 }
 
+/// Returns `true` when diagnostic file logging is currently enabled.
 pub fn is_enabled() -> bool {
     DIAGNOSTIC_LOG
         .get()

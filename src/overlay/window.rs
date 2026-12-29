@@ -26,10 +26,12 @@ pub struct OverlayWindow {
 }
 
 impl OverlayWindow {
+    /// Creates a transparent click-through overlay window covering the primary monitor (`index = 0`).
     pub fn create_primary() -> Result<Self, RenderError> {
         Self::create_for_monitor(0)
     }
 
+    /// Creates a PerMonitorV2-aligned, click-through topmost `HWND` covering `monitor_index` with `WDA_EXCLUDEFROMCAPTURE`.
     pub fn create_for_monitor(monitor_index: u32) -> Result<Self, RenderError> {
         // Ensure 1:1 physical pixel alignment with DXGI Desktop Duplication on 125%/150%/200%
         // scaled displays and mixed-DPI dual-monitor desktops.
@@ -112,19 +114,22 @@ impl OverlayWindow {
         })
     }
 
+    /// Returns the native Win32 window handle owned by this overlay.
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
 
+    /// Returns the physical `(width, height)` pixel dimensions of the overlay window.
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
     /// Toggles Windows display affinity between `WDA_NONE` (visible in Discord, OBS, and
     /// screenshots) and `WDA_EXCLUDEFROMCAPTURE` (hidden from capture, visible only on monitor).
-    pub fn set_capture_visible(&self, visible_in_capture: bool) {
+    /// Returns `true` iff `SetWindowDisplayAffinity` succeeded.
+    pub fn set_capture_visible(&self, visible_in_capture: bool) -> bool {
         if self.hwnd.0.is_null() {
-            return;
+            return false;
         }
         let affinity = if visible_in_capture {
             WDA_NONE
@@ -133,12 +138,16 @@ impl OverlayWindow {
         };
         // SAFETY: `self.hwnd` is a valid top-level window owned by the calling UI thread.
         unsafe {
-            if let Err(err) = SetWindowDisplayAffinity(self.hwnd, affinity) {
-                tracing::warn!(
-                    visible_in_capture,
-                    error = %err,
-                    "SetWindowDisplayAffinity update failed"
-                );
+            match SetWindowDisplayAffinity(self.hwnd, affinity) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        visible_in_capture,
+                        error = %err,
+                        "SetWindowDisplayAffinity update failed"
+                    );
+                    false
+                }
             }
         }
     }

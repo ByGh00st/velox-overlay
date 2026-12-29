@@ -59,13 +59,26 @@ async fn save_config(
     }
     let diagnostics_enabled = config.diagnostic_logs_enabled;
     let ctrl = Arc::clone(&state.0);
-    let saved = tauri::async_runtime::spawn_blocking(move || {
+    let previous_diagnostics = ctrl.config().diagnostic_logs_enabled;
+    // Apply diagnostic log gate BEFORE `update_config` so any engine restart immediately logs
+    // its startup/capture telemetry instead of losing startup traces when toggling logs ON.
+    diagnostic_log::set_enabled(diagnostics_enabled);
+    let result = tauri::async_runtime::spawn_blocking(move || {
         ctrl.update_config(config).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("save_config join error: {e}"))??;
-    diagnostic_log::set_enabled(diagnostics_enabled);
-    Ok(saved)
+    .map_err(|e| format!("save_config join error: {e}"));
+    match result {
+        Ok(Ok(saved)) => Ok(saved),
+        Ok(Err(err)) => {
+            diagnostic_log::set_enabled(previous_diagnostics);
+            Err(err)
+        }
+        Err(err) => {
+            diagnostic_log::set_enabled(previous_diagnostics);
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -527,7 +540,7 @@ fn main() {
                     "show" => show_or_recreate_main_window(app),
                     "toggle" => {
                         let ctrl = app.state::<ManagedController>();
-                        if ctrl.0.status().running {
+                        if ctrl.0.is_running() {
                             ctrl.0.toggle_visible();
                         } else {
                             let _ = ctrl.0.start();
@@ -611,7 +624,7 @@ fn main() {
         // while keeping the tray + native DirectComposition overlay alive in the background.
         if let RunEvent::ExitRequested { api, .. } = event
             && !quit_flag_run.load(Ordering::Acquire)
-            && ctrl_run.status().running
+            && ctrl_run.is_running()
         {
             api.prevent_exit();
             ctrl_run.set_excluded_host_hwnd(0);

@@ -54,6 +54,7 @@ pub fn detect_hardware_profile(monitor_index: u32) -> HardwareProfile {
     )
 }
 
+/// Builds a [`HardwareProfile`] from raw metrics, approximating physical core count from logical threads.
 pub fn build_profile_from_metrics(
     cpu_logical_cores: u32,
     total_ram_gb: f32,
@@ -74,6 +75,8 @@ pub fn build_profile_from_metrics(
     )
 }
 
+/// Builds a recommended [`HardwareProfile`] (`high`, `balanced`, or `lite`) from exact CPU topology,
+/// RAM, GPU tier, and monitor refresh rate.
 pub fn build_profile_from_metrics_with_topology(
     cpu_physical_cores: u32,
     cpu_logical_cores: u32,

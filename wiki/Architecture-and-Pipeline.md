@@ -50,6 +50,8 @@ Five coordinated mechanisms keep overlays color-accurate and rock-solid while re
 3. **Hysteresis Deadband (`stabilize_block_geometry`):** On static, hover, or dirty-rect re-scans, micro-jitter (`<= 5 px` position or `<= 8×5 px` size) on an unchanged block freezes its `rect`, `avg_line_height`, and expansion limits completely.
 4. **Post-Scroll Single-Snap Alignment + `< 1.5 px` Settle Deadband:** When scrolling settles (`~110 ms` after motion stops), a full-viewport re-snap pass resolves already-translated blocks from the L1 `xxh3_64` cache (`< 0.01 ms`, zero NMT cost), ignores `< 1.5 px` sub-pixel wobble, and skips redundant follow-up full scans once motion is quiet.
 5. **Full-Paragraph Enclosing Dirty ROIs:** Spatial dirty-rect clustering (`cluster_dirty_rects`) prevents distant micro-updates (such as a blinking cursor + taskbar clock) from triggering full-screen scans, and automatically expands any localized `ScanRoi` to fully enclose intersected multi-line paragraphs so hover repaints never slice a paragraph in half.
+6. **Incomplete-Wave Completion Recovery & Gap Preservation:** Full-screen clean-frame signatures (`pending_full_clean_sig`) are promoted to `last_full_clean_sig` only after `is_final_wave` completes cleanly with minimal scroll tail (`<= 24 px`) and no dropped edge-clipped blocks. Any interrupted multi-wave scan arms `incomplete_scan_retry`, guaranteeing a page never stalls half-translated.
+7. **In-Bubble Oval Manga Masking:** When `manga_mode` measures interior speech-bubble walls (`probe_manga_bubble_bounds`), `DirectCompositionRenderer` draws smooth oval/capsule masks clamped inside the bubble perimeter with `SemiBold` typography so corners never bleed over artwork.
 
 ## 4. Zero-Waste Static Idle Behavior
 

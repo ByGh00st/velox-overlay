@@ -417,6 +417,7 @@ pub struct VadChunker {
 }
 
 impl VadChunker {
+    /// Initializes an adaptive voice-activity chunker with dynamic noise-floor tracking and 200 ms pre-roll.
     pub fn new() -> Self {
         Self {
             // Base 0.010 RMS (~ -40 dBFS) floor; dynamically raised above ambient movie soundtracks

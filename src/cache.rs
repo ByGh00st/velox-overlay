@@ -19,6 +19,7 @@ pub struct TranslationCache {
 }
 
 impl TranslationCache {
+    /// Creates a bounded LRU translation cache holding up to `capacity` normalized entries.
     pub fn new(capacity: usize) -> Self {
         let cap = NonZeroUsize::new(capacity.max(1)).expect("capacity >= 1");
         Self {
@@ -28,12 +29,14 @@ impl TranslationCache {
         }
     }
 
+    /// Normalizes whitespace in `text` and computes its 64-bit `xxh3_64` cache key.
     pub fn hash_text(text: &str) -> (u64, String) {
         let normalized = normalize_cache_key(text);
         let hash = xxh3_64(normalized.as_bytes());
         (hash, normalized)
     }
 
+    /// Looks up a cached translation by whitespace-normalized source text, updating hit/miss telemetry.
     pub fn get(&self, source: &str) -> Option<String> {
         let (hash, normalized) = Self::hash_text(source);
         let mut guard = self.inner.lock();
@@ -47,6 +50,7 @@ impl TranslationCache {
         None
     }
 
+    /// Inserts or updates a translation entry in the L1 cache and returns its `xxh3_64` key.
     pub fn insert(&self, source: &str, translated: String) -> u64 {
         let (hash, normalized) = Self::hash_text(source);
         let mut guard = self.inner.lock();
@@ -60,10 +64,12 @@ impl TranslationCache {
         hash
     }
 
+    /// Evicts every entry currently stored in the L1 cache.
     pub fn clear(&self) {
         self.inner.lock().clear();
     }
 
+    /// Returns cumulative `(cache_hits, cache_misses)` counters.
     pub fn stats(&self) -> (u64, u64) {
         (
             self.hits.load(Ordering::Relaxed),
@@ -71,10 +77,12 @@ impl TranslationCache {
         )
     }
 
+    /// Returns the number of cached entries currently retained.
     pub fn len(&self) -> usize {
         self.inner.lock().len()
     }
 
+    /// Returns `true` when the cache holds zero entries.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

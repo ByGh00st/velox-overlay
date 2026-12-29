@@ -185,6 +185,7 @@ pub struct DxgiDuplicator {
 }
 
 impl DxgiDuplicator {
+    /// Initializes DXGI Desktop Duplication (or GDI-to-VRAM fallback) for `monitor_index`.
     pub fn new(monitor_index: u32) -> Result<Self, CaptureError> {
         // DXGI DuplicateOutput requires Per-Monitor DPI awareness v2 on scaled displays.
         // SAFETY: Process-wide DPI awareness declaration; safe to call before DXGI init.
@@ -372,6 +373,7 @@ impl DxgiDuplicator {
         tex.ok_or(CaptureError::InvalidDimensions { width, height })
     }
 
+    /// Recreates the DXGI output duplicator after `DXGI_ERROR_ACCESS_LOST` or display mode changes.
     pub fn recreate(&mut self) -> Result<(), CaptureError> {
         self.release_held_frame();
         let (backend, width, height) = Self::create_backend(&self.device, self.monitor_index)?;
@@ -399,6 +401,7 @@ impl DxgiDuplicator {
         }
     }
 
+    /// Returns the human-readable name of the active capture backend (`DXGI` or `GDI Fallback`).
     pub fn backend_name(&self) -> &'static str {
         match self.backend {
             CaptureBackend::Dxgi(_) => "DXGI Desktop Duplication",
@@ -406,6 +409,7 @@ impl DxgiDuplicator {
         }
     }
 
+    /// Returns `true` when backed by a hardware D3D11 GPU rather than software WARP.
     pub fn is_hardware_gpu(&self) -> bool {
         self.is_hardware_gpu
     }
@@ -415,18 +419,22 @@ impl DxgiDuplicator {
         self.staging_tex = None;
     }
 
+    /// Returns the underlying D3D11 device shared with [`crate::capture::gpu_flow::GpuFlowEngine`].
     pub fn device(&self) -> &ID3D11Device {
         &self.device
     }
 
+    /// Returns the immediate D3D11 device context used for GPU frame copies and staging readback.
     pub fn context(&self) -> &ID3D11DeviceContext {
         &self.context
     }
 
+    /// Returns the persistent GPU VRAM texture containing the latest acquired desktop frame.
     pub fn frame_texture(&self) -> &ID3D11Texture2D {
         &self.frame_texture
     }
 
+    /// Returns the captured monitor's physical `(width, height)` pixel dimensions.
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }

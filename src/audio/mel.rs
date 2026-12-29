@@ -23,6 +23,7 @@ pub struct WhisperMelExtractor {
 }
 
 impl WhisperMelExtractor {
+    /// Precomputes the Hann window, 400-point DFT twiddle factors, and 80-band Whisper mel filterbank.
     pub fn new() -> Self {
         let mut hann = [0.0f32; N_FFT];
         for (i, slot) in hann.iter_mut().enumerate() {

@@ -7,7 +7,7 @@ export type ByokProvider =
   | "open_ai_compatible"
   | "ollama";
 
-export type OcrEngineMode = "win_rt" | "paddle_onnx" | "manga_ocr";
+export type OcrEngineMode = "win_rt" | "paddle_onnx" | "manga_ocr" | "hybrid";
 
 export interface CaptureRegion {
   x: number;
@@ -56,11 +56,18 @@ export interface HotkeyConfig {
   hard_shutdown: string;
 }
 
+export interface GlossaryEntry {
+  source: string;
+  target: string;
+}
+
 export interface AppConfig {
   translator_mode: TranslatorMode;
   ocr_engine: OcrEngineMode;
   paddle_high_accuracy_det?: boolean;
   manga_mode: boolean;
+  translate_sfx?: boolean;
+  glossary?: GlossaryEntry[];
   subtitle_mode: boolean;
   audio_caption_mode: boolean;
   audio_device_id?: string | null;

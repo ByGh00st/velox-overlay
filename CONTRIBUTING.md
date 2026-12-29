@@ -2,6 +2,8 @@
 
 Thank you for your interest in contributing to **Velox Overlay**!
 
+Before making changes, read the **[Codebase & Architecture Guide](docs/CODEBASE_GUIDE.md)** for the full module map, 5-thread runtime diagram, frame lifecycle, and "where to edit" reference. You can also generate local API docs with `cargo doc --no-deps --lib --open`.
+
 ## Development Prerequisites (Windows 10 2004+ / Windows 11)
 
 - **Rust 2024 toolchain** (`rustup update stable` with `clippy`)
